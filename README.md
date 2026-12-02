@@ -299,6 +299,12 @@ the public root certificates built into the miner (no system OpenSSL needed); `-
 <pem>` adds an extra certificate authority for a private pool. `--backup-pool` accepts both
 schemes.
 
+**Compressed pool traffic.** The miner asks every pool for zstd-compressed job headers and sends
+zstd-compressed proofs to pools that accept them. A pool that offers neither is served exactly as
+before (hex job headers, base64 or hex proofs), and the miner falls back by itself if a pool
+mishandles either. `--no-notify-zstd` and `--no-proof-zstd` (or `KERYX_NOTIFY_ZSTD=0`,
+`KERYX_PROOF_ZSTD=0`) switch the two off. Details: [docs/STRATUM_ZSTD.md](docs/STRATUM_ZSTD.md).
+
 Add `--cuda-device N` to run a single GPU, a tier flag (`--very-high`, …) to pin all cards to one tier, or `--force-model` to set a model per card (see [Model tiers](#model-tiers) below).
 
 ### Inference on multi-GPU rigs
@@ -593,6 +599,8 @@ At startup the miner logs which mode is active: `PoM resident tree: ON` or `PoM 
 | `KERYX_INFERENCE_GPU` | auto | Pin OPoI inference to a specific CUDA ordinal (see note in *Automatic per-card selection*). |
 | `KERYX_ZERO_DUP` | auto | AMD: share the inference model with Vulkan mining by default. `off` disables sharing and may reserve the inference card; `force` explicitly requests sharing. RDNA1 remains excluded. |
 | `KERYX_POM_BACKEND` | auto | AMD mining workers: `opencl` or `vulkan`. Auto selects Vulkan on gfx906 and RDNA2/3/4. H15 requires Vulkan; the inference card's sharing policy remains separate. RDNA1 is excluded. |
+| `KERYX_NOTIFY_ZSTD=0` | on | Do not ask pools for zstd-compressed job headers (same as `--no-notify-zstd`). |
+| `KERYX_PROOF_ZSTD=0` | on | Never submit zstd-compressed proofs (same as `--no-proof-zstd`); base64 or hex is used instead. |
 | `KERYX_RESIDENT_TREE=1` | off | Back-compat equivalent of `--resident-tree` (the CLI flag is preferred; `--no-resident-tree` overrides it). |
 
 ## Roadmap

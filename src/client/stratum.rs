@@ -456,30 +456,212 @@ pub struct ShareStats {
 
 static SHARE_STATS: OnceLock<Arc<ShareStats>> = OnceLock::new();
 
-/// Subscribe-result entry by which a pool announces that it accepts base64 proofs.
+/// Subscribe-result entry by which a pool announces a proof encoding it accepts.
 const PROOF_ENCODING_KEY: &str = "keryx.proof_encoding";
 const PROOF_ENCODING_B64: &str = "b64";
+const PROOF_ENCODING_ZSTD: &str = "zstd";
 /// Tag that marks a base64 proof in `mining.submit` params[5]; hex never contains ':'.
 const PROOF_B64_PREFIX: &str = "b64:";
+/// Tag that marks a zstd-compressed, base64-encoded proof in `mining.submit` params[5].
+const PROOF_ZSTD_PREFIX: &str = "zstd:";
+/// zstd level for proofs. A proof is mostly hash material: level 3 is ~3 % smaller and slower.
+const PROOF_ZSTD_LEVEL: i32 = 1;
+/// Ordinary share verdicts (stale, duplicate, low difficulty) in a row, with no accepted share in
+/// between, after which an encoded submit is treated as refused anyway. Such a verdict normally says
+/// nothing about the encoding, but a pool could use one of those codes for a proof it cannot read.
+const PROOF_ENCODING_SOFT_FAIL_LIMIT: u32 = 5;
+
+/// Subscribe parameter that asks the pool for compressed job headers, and the entry by which the
+/// pool confirms it.
+const NOTIFY_ENCODING_KEY: &str = "keryx.notify_encoding";
+const NOTIFY_ENCODING_ZSTD: &str = "zstd";
+/// Tag that marks a zstd-compressed, base64-encoded header in `mining.notify` params[1].
+const NOTIFY_ZSTD_PREFIX: &str = "zstd:";
+/// Upper bound for a decompressed job header. Real headers are 5-52 KB; the bound keeps a hostile
+/// pool or a man in the middle from sending a tiny frame that expands without limit.
+const NOTIFY_HEADER_MAX: usize = 1 << 20;
+/// Undecodable zstd headers in a row after which the connection is dropped and the pool is no
+/// longer asked for compressed headers.
+const NOTIFY_ZSTD_BAD_LIMIT: u32 = 3;
+
+static NOTIFY_ZSTD_OFF: AtomicBool = AtomicBool::new(false);
+static PROOF_ZSTD_OFF: AtomicBool = AtomicBool::new(false);
+
+/// `--no-notify-zstd`: never ask a pool for compressed job headers.
+pub fn disable_notify_zstd() {
+    NOTIFY_ZSTD_OFF.store(true, Ordering::SeqCst);
+}
+
+/// `--no-proof-zstd`: never submit zstd proofs.
+pub fn disable_proof_zstd() {
+    PROOF_ZSTD_OFF.store(true, Ordering::SeqCst);
+}
+
+fn env_switched_off(name: &str) -> bool {
+    matches!(
+        std::env::var(name).ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0") | Some("false") | Some("off") | Some("no")
+    )
+}
+
+fn notify_zstd_enabled() -> bool {
+    !NOTIFY_ZSTD_OFF.load(Ordering::SeqCst) && !env_switched_off("KERYX_NOTIFY_ZSTD")
+}
+
+fn proof_zstd_enabled() -> bool {
+    !PROOF_ZSTD_OFF.load(Ordering::SeqCst) && !env_switched_off("KERYX_PROOF_ZSTD")
+}
+
+/// Pools that are no longer asked for compressed job headers in this process: they sent three
+/// undecodable ones in a row, answered the request with an error, or twice left a subscribe that
+/// carried it unanswered while answering a plain one (see `NotifyProbe`).
+static NOTIFY_ZSTD_REFUSED_BY: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// A connection that ends before the subscribe is answered has two possible causes: the pool
+/// cannot parse the extra parameter, or the pool (or the path to it) was simply down, as during a
+/// pool restart. The second must not cost the miner its compressed headers, so one such failure
+/// only makes the next attempt subscribe the plain way. The pool is written off when that pattern —
+/// request unanswered, plain subscribe answered right after — has been seen
+/// `NOTIFY_PROBE_STRIKES` times with no answered request in between.
+#[derive(Default)]
+struct NotifyProbe {
+    /// The last subscribe with the request got no answer; the next attempt goes without it.
+    suspect: bool,
+    strikes: u32,
+}
+const NOTIFY_PROBE_STRIKES: u32 = 2;
+static NOTIFY_PROBES: std::sync::Mutex<Vec<(String, NotifyProbe)>> = std::sync::Mutex::new(Vec::new());
+
+fn with_probe<R>(pool: &str, f: impl FnOnce(&mut NotifyProbe) -> R) -> Option<R> {
+    let mut all = NOTIFY_PROBES.lock().ok()?;
+    let at = match all.iter().position(|(p, _)| p == pool) {
+        Some(i) => i,
+        None => {
+            all.push((pool.to_string(), NotifyProbe::default()));
+            all.len() - 1
+        }
+    };
+    Some(f(&mut all[at].1))
+}
+
+/// A subscribe to `pool` ended; `asked` says whether it carried the request, `answered` whether
+/// the pool sent a subscribe result.
+fn note_subscribe_outcome(pool: &str, asked: bool, answered: bool) {
+    let give_up = with_probe(pool, |probe| match (asked, answered) {
+        // The request works here.
+        (true, true) => {
+            *probe = NotifyProbe::default();
+            false
+        }
+        (true, false) => {
+            probe.suspect = true;
+            info!("Connection closed before the subscribe was answered — the next attempt will not ask for zstd job headers.");
+            false
+        }
+        // The plain subscribe got through right after the request did not.
+        (false, true) if probe.suspect => {
+            probe.suspect = false;
+            probe.strikes += 1;
+            probe.strikes >= NOTIFY_PROBE_STRIKES
+        }
+        // The plain subscribe failed as well: the pool was unreachable, not unwilling.
+        (false, false) => {
+            probe.suspect = false;
+            false
+        }
+        (false, true) => false,
+    })
+    .unwrap_or(false);
+    if give_up && list_pool(&NOTIFY_ZSTD_REFUSED_BY, pool) {
+        warn!("Pool repeatedly answers only the subscribe without the zstd job header request — no longer asking it.");
+    }
+}
+
+fn listed(list: &std::sync::Mutex<Vec<String>>, pool: &str) -> bool {
+    list.lock().map(|v| v.iter().any(|p| p == pool)).unwrap_or(false)
+}
+
+/// Adds `pool` to `list`; true if it was not there yet.
+fn list_pool(list: &std::sync::Mutex<Vec<String>>, pool: &str) -> bool {
+    match list.lock() {
+        Ok(mut v) if !v.iter().any(|p| p == pool) => {
+            v.push(pool.to_string());
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether the subscribe for `pool` should carry `keryx.notify_encoding=zstd`.
+fn notify_zstd_wanted(pool: &str) -> bool {
+    notify_zstd_enabled()
+        && !listed(&NOTIFY_ZSTD_REFUSED_BY, pool)
+        && !with_probe(pool, |probe| probe.suspect).unwrap_or(false)
+}
+
+/// Why a `mining.notify` header field could not be turned into header bytes.
+#[derive(Debug, PartialEq, Eq)]
+enum NotifyHeaderError {
+    /// A `zstd:` field that is not base64, not one zstd frame, or larger than the bound.
+    Zstd(String),
+    /// A field without the tag that is not hex.
+    Hex(String),
+}
+
+/// Decodes `mining.notify` params[1] of a v4 job: `"zstd:" + base64(zstd frame)` or plain hex. Both
+/// give the raw prost `RpcBlockHeader` bytes. The form is read from the field itself, never from
+/// what the pool confirmed at subscribe: a pool may send plain hex for any single job.
+/// Returns the bytes and whether the field was compressed.
+fn decode_notify_header(field: &str) -> Result<(Vec<u8>, bool), NotifyHeaderError> {
+    match field.strip_prefix(NOTIFY_ZSTD_PREFIX) {
+        Some(b64) => {
+            let frame = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64)
+                .map_err(|e| NotifyHeaderError::Zstd(format!("not base64: {e}")))?;
+            // `decompress` fails rather than produce more than the bound.
+            let bytes = zstd::bulk::decompress(&frame, NOTIFY_HEADER_MAX)
+                .map_err(|e| NotifyHeaderError::Zstd(format!("not a zstd frame of at most {NOTIFY_HEADER_MAX} bytes: {e}")))?;
+            if bytes.is_empty() {
+                // An empty input "decompresses" to nothing, and nothing decodes as a default header.
+                return Err(NotifyHeaderError::Zstd("empty header".into()));
+            }
+            Ok((bytes, true))
+        }
+        None => hex::decode(field).map(|b| (b, false)).map_err(|e| NotifyHeaderError::Hex(e.to_string())),
+    }
+}
+
+/// How one proof was sent, for the fallback when the pool answers with an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProofEnc {
+    Zstd,
+    B64,
+}
 
 /// Per-connection proof encoding for `mining.submit` params[5].
 ///
-/// Hex (2 bytes per proof byte) is the default and what every pool understands. A pool that lists
-/// `["keryx.proof_encoding","b64"]` in its `mining.subscribe` result accepts `"b64:" + base64` instead
-/// (RFC 4648 standard alphabet, padded), a third smaller: ~650 KB instead of ~975 KB per H15 proof.
-/// Any error returned for a base64 submit switches the connection back to hex for good, so a
-/// mis-advertising pool can never strand the miner.
+/// Hex (2 bytes per proof byte) is the default and what every pool understands. A pool lists the
+/// encodings it accepts as `["keryx.proof_encoding", <name>]` entries in its `mining.subscribe`
+/// result, and the miner picks the smallest one offered:
+///   - `zstd`: `"zstd:" + base64(one zstd frame)`, 8-11 % smaller than base64 on real proofs;
+///   - `b64`: `"b64:" + base64` (RFC 4648 standard alphabet, padded), a third smaller than hex.
+/// A refused zstd proof moves the pool to base64, a refused base64 proof moves it to hex, each for
+/// the rest of the process, so a mis-advertising pool can never strand the miner.
 #[derive(Default)]
 pub struct ProofEncoding {
-    /// Pool address of this connection; a base64 rejection is remembered per address.
+    /// Pool address of this connection; a refusal is remembered per address.
     pool: String,
+    zstd: AtomicBool,
     b64: AtomicBool,
-    b64_ids: std::sync::Mutex<HashSet<u32>>,
+    ids: std::sync::Mutex<HashMap<u32, ProofEnc>>,
+    /// Ordinary share verdicts for encoded submits since the last accepted share.
+    soft_fails: AtomicU32,
 }
 
-/// Pools that rejected a base64 submit during this process. They are only ever sent hex from then
-/// on, even after a reconnect re-advertises base64 — otherwise a pool that advertises but rejects
-/// (or rejects with an error code that forces a reconnect) would put the miner in a reconnect loop.
+/// Pools that refused a zstd / a base64 submit during this process. They are never sent that
+/// encoding again, even after a reconnect re-advertises it — otherwise a pool that advertises but
+/// refuses (or refuses with an error code that forces a reconnect) would put the miner in a
+/// reconnect loop.
+static ZSTD_REFUSED_BY: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 static B64_REFUSED_BY: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 impl ProofEncoding {
@@ -487,31 +669,60 @@ impl ProofEncoding {
         ProofEncoding { pool: pool.to_string(), ..Default::default() }
     }
 
-    fn refused_here(&self) -> bool {
-        B64_REFUSED_BY.lock().map(|v| v.iter().any(|p| p == &self.pool)).unwrap_or(false)
-    }
-
     /// Called with the subscription list of every `mining.subscribe` result.
     fn absorb_subscribe(&self, subscriptions: &[(String, String)]) {
-        let offered = subscriptions.iter().any(|(k, v)| k == PROOF_ENCODING_KEY && v == PROOF_ENCODING_B64);
-        if offered && self.refused_here() {
-            info!("Pool advertises base64 proofs but rejected one earlier in this session — keeping hex proofs.");
-            return;
+        let offers = |name: &str| subscriptions.iter().any(|(k, v)| k == PROOF_ENCODING_KEY && v == name);
+
+        if offers(PROOF_ENCODING_B64) {
+            if listed(&B64_REFUSED_BY, &self.pool) {
+                info!("Pool advertises base64 proofs but refused one earlier in this session — not using them.");
+            } else {
+                self.b64.store(true, Ordering::SeqCst);
+            }
         }
-        if offered && !self.b64.swap(true, Ordering::SeqCst) {
+        if offers(PROOF_ENCODING_ZSTD) {
+            if !proof_zstd_enabled() {
+                info!("Pool accepts zstd proofs, but they are switched off on this miner (--no-proof-zstd / KERYX_PROOF_ZSTD=0).");
+            } else if listed(&ZSTD_REFUSED_BY, &self.pool) {
+                info!("Pool advertises zstd proofs but refused one earlier in this session — not using them.");
+            } else {
+                self.zstd.store(true, Ordering::SeqCst);
+            }
+        }
+        if self.zstd.load(Ordering::SeqCst) {
+            info!("Pool accepts zstd proofs ({}={}) — submitting proofs zstd-compressed on this connection.", PROOF_ENCODING_KEY, PROOF_ENCODING_ZSTD);
+        } else if self.b64.load(Ordering::SeqCst) {
             info!("Pool accepts base64 proofs ({}={}) — submitting proofs base64-encoded on this connection.", PROOF_ENCODING_KEY, PROOF_ENCODING_B64);
         }
     }
 
-    /// Encode a proof for params[5] and remember base64 submit ids for the fallback.
-    fn encode(&self, msg_id: u32, proof: &[u8]) -> String {
-        if self.b64.load(Ordering::SeqCst) {
-            if let Ok(mut ids) = self.b64_ids.lock() {
-                if ids.len() > 4096 {
-                    ids.clear(); // unanswered ids from a pool that never replies; bound the set
-                }
-                ids.insert(msg_id);
+    fn remember(&self, msg_id: u32, enc: ProofEnc) {
+        if let Ok(mut ids) = self.ids.lock() {
+            if ids.len() > 4096 {
+                ids.clear(); // unanswered ids from a pool that never replies; bound the map
             }
+            ids.insert(msg_id, enc);
+        }
+    }
+
+    /// Encode a proof for params[5] and remember how `msg_id` was sent, for the fallback.
+    fn encode(&self, msg_id: u32, proof: &[u8]) -> String {
+        if self.zstd.load(Ordering::SeqCst) {
+            // One-shot compression: the frame header then states the proof's size, which the pool
+            // requires so that it can tell a truncated frame from a complete one.
+            match zstd::bulk::compress(proof, PROOF_ZSTD_LEVEL) {
+                Ok(frame) => {
+                    self.remember(msg_id, ProofEnc::Zstd);
+                    let mut out = String::with_capacity(PROOF_ZSTD_PREFIX.len() + frame.len().div_ceil(3) * 4);
+                    out.push_str(PROOF_ZSTD_PREFIX);
+                    base64::Engine::encode_string(&base64::engine::general_purpose::STANDARD, &frame, &mut out);
+                    return out;
+                }
+                Err(e) => warn!("zstd could not compress a proof ({e}); sending this one uncompressed."),
+            }
+        }
+        if self.b64.load(Ordering::SeqCst) {
+            self.remember(msg_id, ProofEnc::B64);
             let mut out = String::with_capacity(PROOF_B64_PREFIX.len() + proof.len().div_ceil(3) * 4);
             out.push_str(PROOF_B64_PREFIX);
             base64::Engine::encode_string(&base64::engine::general_purpose::STANDARD, proof, &mut out);
@@ -521,25 +732,54 @@ impl ProofEncoding {
         }
     }
 
-    /// A reply for `msg_id` arrived. Returns true if it was a base64 submit.
-    fn answered(&self, msg_id: u32) -> bool {
-        self.b64_ids.lock().map(|mut ids| ids.remove(&msg_id)).unwrap_or(false)
+    /// A reply for `msg_id` arrived. Returns how that submit was encoded, if it was not hex.
+    fn answered(&self, msg_id: u32) -> Option<ProofEnc> {
+        self.ids.lock().ok().and_then(|mut ids| ids.remove(&msg_id))
     }
 
-    /// An error for a base64 submit: hex for the rest of this connection AND for every later
-    /// connection to the same pool in this process.
-    fn reject_b64(&self, code: &ErrorCode, error: &str) {
-        if let Ok(mut v) = B64_REFUSED_BY.lock() {
-            if !v.iter().any(|p| p == &self.pool) {
-                v.push(self.pool.clone());
+    /// The pool accepted the share sent as `msg_id`.
+    fn accepted(&self, msg_id: u32) {
+        if self.answered(msg_id).is_some() {
+            self.soft_fails.store(0, Ordering::SeqCst);
+        }
+    }
+
+    /// An error reply for a submit sent as `enc`. Returns true if it is taken as a refusal of the
+    /// encoding: the pool then gets the next plainer encoding for the rest of this connection AND
+    /// on every later connection in this process (zstd -> base64 -> hex).
+    ///
+    /// Stale, duplicate and low-difficulty verdicts are ordinary share results that every pool
+    /// returns now and then, so one of them does not cost the encoding; only a run of
+    /// `PROOF_ENCODING_SOFT_FAIL_LIMIT` without a single accepted share does.
+    fn rejected(&self, enc: ProofEnc, code: &ErrorCode, error: &str) -> bool {
+        let ordinary = matches!(code, ErrorCode::JobNotFound | ErrorCode::DuplicateShare | ErrorCode::LowDifficultyShare);
+        if ordinary && self.soft_fails.fetch_add(1, Ordering::SeqCst) + 1 < PROOF_ENCODING_SOFT_FAIL_LIMIT {
+            return false;
+        }
+        self.soft_fails.store(0, Ordering::SeqCst);
+        match enc {
+            ProofEnc::Zstd => {
+                list_pool(&ZSTD_REFUSED_BY, &self.pool);
+                if self.zstd.swap(false, Ordering::SeqCst) {
+                    warn!(
+                        "Pool returned an error for a zstd proof submit ({:?}: {}) — using {} proofs for this pool from now on.",
+                        code,
+                        error,
+                        if self.b64.load(Ordering::SeqCst) { "base64" } else { "hex" }
+                    );
+                }
+            }
+            ProofEnc::B64 => {
+                list_pool(&B64_REFUSED_BY, &self.pool);
+                if self.b64.swap(false, Ordering::SeqCst) {
+                    warn!(
+                        "Pool returned an error for a base64 proof submit ({:?}: {}) — using hex proofs for this pool from now on.",
+                        code, error
+                    );
+                }
             }
         }
-        if self.b64.swap(false, Ordering::SeqCst) {
-            warn!(
-                "Pool returned an error for a base64 proof submit ({:?}: {}) — using hex proofs for this pool from now on.",
-                code, error
-            );
-        }
+        true
     }
 }
 
@@ -826,21 +1066,40 @@ pub struct StratumHandler {
     /// Generation token for process-wide display state; stale detached handlers cannot overwrite
     /// the status of a newer pool connection.
     runtime_generation: u64,
+    /// Id of this connection's `mining.subscribe` and whether the pool has answered it.
+    subscribe_id: Option<u32>,
+    subscribe_answered: bool,
+    /// The subscribe carried `keryx.notify_encoding=zstd`.
+    notify_zstd_asked: bool,
+    /// Undecodable zstd job headers in a row on this connection.
+    notify_zstd_bad: u32,
+    /// zstd job headers decoded on this connection (the first one is logged).
+    notify_zstd_seen: u64,
 }
 
 #[async_trait(?Send)]
 impl Client for StratumHandler {
     async fn register(&mut self) -> Result<(), Error> {
         let mut id = { Some(self.last_stratum_id.fetch_add(1, Ordering::SeqCst)) };
+        let user_agent = format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+        // Ask for zstd-compressed job headers unless that is switched off or this pool failed at
+        // it earlier in this process. A pool that does not know the request ignores it.
+        self.subscribe_id = id;
+        self.subscribe_answered = false;
+        self.notify_zstd_asked = notify_zstd_wanted(&self.proof_encoding.pool);
+        let subscribe = if self.notify_zstd_asked {
+            MiningSubscribe::MiningSubscribeOptions3((
+                user_agent,
+                KERYX_STRATUM_DAA_CAPABILITY.into(),
+                format!("{}={}", NOTIFY_ENCODING_KEY, NOTIFY_ENCODING_ZSTD),
+            ))
+        } else {
+            MiningSubscribe::MiningSubscribeOptions((user_agent, KERYX_STRATUM_DAA_CAPABILITY.into()))
+        };
         self.send_channel
             .send(StratumLine {
                 id,
-                payload: StratumLinePayload::StratumCommand(StratumCommand::Subscribe(
-                    MiningSubscribe::MiningSubscribeOptions((
-                        format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
-                        KERYX_STRATUM_DAA_CAPABILITY.into(),
-                    )),
-                )),
+                payload: StratumLinePayload::StratumCommand(StratumCommand::Subscribe(subscribe)),
                 jsonrpc: None,
                 error: None,
             })
@@ -1182,6 +1441,11 @@ impl StratumHandler {
             declared_model_ids: None,
             last_declare_at: None,
             runtime_generation,
+            subscribe_id: None,
+            subscribe_answered: false,
+            notify_zstd_asked: false,
+            notify_zstd_bad: 0,
+            notify_zstd_seen: 0,
         }))
     }
 
@@ -1489,7 +1753,7 @@ impl StratumHandler {
                                     return Ok(());
                                 }
 
-                                self.proof_encoding.answered(rid);
+                                self.proof_encoding.accepted(rid);
                                 let pending = self.shares_stats.shares_pending.lock().await.remove(&rid);
                                 if pending.is_some() {
                                     let (timing, summary) = share_timing::note_reply(rid, true, false);
@@ -1537,7 +1801,18 @@ impl StratumHandler {
                                 Ok(())
                             }
                             StratumResult::Subscribe((ref subscriptions, ref extranonce, ref nonce_size)) => {
+                                if !self.subscribe_answered {
+                                    self.subscribe_answered = true;
+                                    note_subscribe_outcome(&self.proof_encoding.pool, self.notify_zstd_asked, true);
+                                }
                                 self.proof_encoding.absorb_subscribe(subscriptions);
+                                if self.notify_zstd_asked {
+                                    if subscriptions.iter().any(|(k, v)| k == NOTIFY_ENCODING_KEY && v == NOTIFY_ENCODING_ZSTD) {
+                                        info!("Pool sends zstd-compressed job headers ({}={}).", NOTIFY_ENCODING_KEY, NOTIFY_ENCODING_ZSTD);
+                                    } else {
+                                        log::debug!("Pool did not confirm {}; job headers stay plain hex.", NOTIFY_ENCODING_KEY);
+                                    }
+                                }
                                 self.set_extranonce(extranonce.as_str(), nonce_size)
                                 /*for (name, value) in _subscriptions {
                                     match name.as_str() {
@@ -1553,11 +1828,11 @@ impl StratumHandler {
                                 // cannot attribute. Neither is a reason to drop the connection.
                                 let rid = id.expect("We checked id is not none");
                                 self.telemetry_req_ids.remove(&rid);
-                                let was_b64 = self.proof_encoding.answered(rid);
+                                let encoded = self.proof_encoding.answered(rid);
                                 if let Some((jobid, device_id)) = self.shares_stats.shares_pending.lock().await.remove(&rid) {
                                     self.shares_stats.ai_responses_pending.lock().await.remove(&rid);
-                                    if was_b64 {
-                                        self.proof_encoding.reject_b64(&ErrorCode::Unknown, &format!("{:?}", other));
+                                    if let Some(enc) = encoded {
+                                        self.proof_encoding.rejected(enc, &ErrorCode::Unknown, &format!("{:?}", other));
                                     }
                                     if let Some(device_id) = device_id {
                                         crate::pow::record_share_rejected(device_id);
@@ -1614,10 +1889,38 @@ impl StratumHandler {
                                 return miner.process_block(None).await;
                             }
                             self.declare_capabilities_if_changed().await?;
-                            let header_bytes = match hex::decode(&header_hex) {
-                                Ok(b) => b,
-                                Err(e) => {
+                            let header_bytes = match decode_notify_header(&header_hex) {
+                                Ok((bytes, compressed)) => {
+                                    self.notify_zstd_bad = 0;
+                                    if compressed {
+                                        self.notify_zstd_seen += 1;
+                                        if self.notify_zstd_seen == 1 {
+                                            info!(
+                                                "Job headers arrive zstd-compressed: first one {} bytes on the wire instead of {} as hex.",
+                                                header_hex.len(),
+                                                bytes.len() * 2
+                                            );
+                                        }
+                                    }
+                                    bytes
+                                }
+                                Err(NotifyHeaderError::Hex(e)) => {
                                     warn!("v4 mining.notify header is not hex ({e}); job skipped");
+                                    return miner.process_block(None).await;
+                                }
+                                Err(NotifyHeaderError::Zstd(e)) => {
+                                    self.notify_zstd_bad += 1;
+                                    if self.notify_zstd_bad >= NOTIFY_ZSTD_BAD_LIMIT {
+                                        // The pool keeps sending headers this miner cannot read: stop
+                                        // asking this pool for them and reconnect, which brings hex back.
+                                        list_pool(&NOTIFY_ZSTD_REFUSED_BY, &self.proof_encoding.pool);
+                                        warn!(
+                                            "v4 notify zstd header undecodable {} times in a row ({e}); reconnecting without zstd job headers for this pool.",
+                                            self.notify_zstd_bad
+                                        );
+                                        return Err("pool sent undecodable zstd job headers".into());
+                                    }
+                                    warn!("v4 notify zstd header undecodable ({e}); job skipped");
                                     return miner.process_block(None).await;
                                 }
                             };
@@ -1992,6 +2295,17 @@ impl StratumHandler {
                 // request, an error 20 means the pool doesn't support telemetry → disable it for the
                 // session and keep mining. NEVER counted as a rejected share; never fatal.
 
+                // An error for the subscribe that asked for zstd job headers: a pool that takes
+                // offence at the extra parameter. Remember that and reconnect with the plain one.
+                if self.subscribe_id == Some(id) && !self.subscribe_answered && self.notify_zstd_asked {
+                    self.subscribe_answered = true;
+                    list_pool(&NOTIFY_ZSTD_REFUSED_BY, &self.proof_encoding.pool);
+                    warn!(
+                        "Pool answered the subscribe that asked for zstd job headers with an error ({:?}: {}) — reconnecting without that request.",
+                        code, error
+                    );
+                    return Err("pool refused the subscribe with keryx.notify_encoding".into());
+                }
                 if self.telemetry_req_ids.remove(&id) {
                     if matches!(code, ErrorCode::Unknown) && self.telemetry_on {
                         self.telemetry_on = false;
@@ -2003,11 +2317,14 @@ impl StratumHandler {
                     }
                     return Ok(());
                 }
-                if self.proof_encoding.answered(id) {
+                let refused_encoding = match self.proof_encoding.answered(id) {
+                    Some(enc) => self.proof_encoding.rejected(enc, &code, &error.to_string()),
+                    None => false,
+                };
+                if refused_encoding {
                     // Whatever code the pool chose (some use 25 = not subscribed, which would
-                    // otherwise force a reconnect), a refused base64 proof is just a rejected share:
-                    // fall back to hex and keep the connection.
-                    self.proof_encoding.reject_b64(&code, &error.to_string());
+                    // otherwise force a reconnect), a refused zstd or base64 proof is just a
+                    // rejected share: fall back to the next plainer encoding and keep the connection.
                     let pending = self.shares_stats.shares_pending.lock().await.remove(&id);
                     self.shares_stats.ai_responses_pending.lock().await.remove(&id);
                     let device_id = pending.as_ref().and_then(|(_, d)| *d);
@@ -3022,6 +3339,11 @@ impl StratumHandler {
 
 impl Drop for StratumHandler {
     fn drop(&mut self) {
+        // The connection ended before the pool answered the subscribe: either a pool that cannot
+        // parse the zstd job header request, or one that was down. See `NotifyProbe`.
+        if self.subscribe_id.is_some() && !self.subscribe_answered {
+            note_subscribe_outcome(&self.proof_encoding.pool, self.notify_zstd_asked, false);
+        }
         keryx_miner::runtime_stats::connection_lost(self.runtime_generation, "Pool connection closed");
         self.log_handler.abort();
         self.block_handle.abort();
@@ -3291,7 +3613,7 @@ mod proof_encoding_tests {
         assert_eq!(enc.encode(1, &proof), hex::encode(&proof));
         enc.absorb_subscribe(&subs(&[("mining.notify", "abc"), ("keryx.proof_encoding", "hex")]));
         assert_eq!(enc.encode(2, &proof), hex::encode(&proof));
-        assert!(!enc.answered(1) && !enc.answered(2));
+        assert!(enc.answered(1).is_none() && enc.answered(2).is_none());
     }
 
     #[test]
@@ -3305,7 +3627,7 @@ mod proof_encoding_tests {
             assert_eq!(body.len(), len.div_ceil(3) * 4);
             assert!(!s.contains('\n') && !s.contains('\\'));
             assert_eq!(base64::engine::general_purpose::STANDARD.decode(body).unwrap(), proof);
-            assert!(enc.answered(len as u32));
+            assert_eq!(enc.answered(len as u32), Some(ProofEnc::B64));
         }
         // a hex proof never contains the tag separator, so the pool can always tell them apart
         assert!(!hex::encode([0xffu8; 64]).contains(':'));
@@ -3317,10 +3639,10 @@ mod proof_encoding_tests {
         enc.absorb_subscribe(&subs(&[(PROOF_ENCODING_KEY, PROOF_ENCODING_B64)]));
         let proof = vec![1u8, 2, 3];
         assert!(enc.encode(7, &proof).starts_with(PROOF_B64_PREFIX));
-        assert!(enc.answered(7));
-        enc.reject_b64(&ErrorCode::Unknown, "pom proof not hex");
+        assert_eq!(enc.answered(7), Some(ProofEnc::B64));
+        assert!(enc.rejected(ProofEnc::B64, &ErrorCode::Unknown, "pom proof not hex"));
         assert_eq!(enc.encode(8, &proof), "010203");
-        assert!(!enc.answered(8));
+        assert!(enc.answered(8).is_none());
         // a reconnect to the same pool that re-advertises base64 stays on hex
         let again = ProofEncoding::for_pool("test-pool-fallback:1");
         again.absorb_subscribe(&subs(&[(PROOF_ENCODING_KEY, PROOF_ENCODING_B64)]));
@@ -3353,6 +3675,331 @@ mod proof_encoding_tests {
         let line: StratumLine = serde_json::from_str(r#"{"id":null,"result":true,"error":null}"#).unwrap();
         assert!(line.id.is_none());
         assert!(matches!(line.payload, StratumLinePayload::StratumResult { .. }));
+    }
+}
+
+#[cfg(test)]
+mod zstd_tests {
+    use super::*;
+    use crate::client::stratum::statum_codec::{MiningSubscribe, StratumCommand, StratumLinePayload, StratumResult};
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+
+    const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+    fn subs(entries: &[(&str, &str)]) -> Vec<(String, String)> {
+        entries.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    fn vector() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../tests/data/stratum-zstd/test-vector-notify-zstd.json")).unwrap()
+    }
+
+    /// The pool's check of a zstd proof (spec §5): strict base64, one frame without a dictionary
+    /// that declares a content size of 1..=1 MiB, bounded decompression, output length == declared.
+    fn pool_decode_proof(field: &str) -> Result<Vec<u8>, String> {
+        let body = field.strip_prefix(PROOF_ZSTD_PREFIX).ok_or("no tag")?;
+        if body.len() % 4 != 0 {
+            return Err("base64 length".into());
+        }
+        let frame = B64.decode(body).map_err(|e| e.to_string())?;
+        if frame.len() < 6 || frame[..4] != [0x28, 0xb5, 0x2f, 0xfd] {
+            return Err("magic".into());
+        }
+        let fhd = frame[4];
+        let (fcs_flag, single_segment, dict_flag) = (fhd >> 6, fhd & 0x20 != 0, fhd & 3);
+        if dict_flag != 0 {
+            return Err("dictionary".into());
+        }
+        if fcs_flag == 0 && !single_segment {
+            return Err("no declared content size".into());
+        }
+        let at = 5 + usize::from(!single_segment);
+        let width = [1usize, 2, 4, 8][fcs_flag as usize];
+        let raw = frame.get(at..at + width).ok_or("short frame header")?;
+        let mut le = [0u8; 8];
+        le[..width].copy_from_slice(raw);
+        let declared = u64::from_le_bytes(le) + if fcs_flag == 1 { 256 } else { 0 };
+        if declared == 0 || declared > 1 << 20 {
+            return Err(format!("declared size {declared}"));
+        }
+        let out = zstd::bulk::decompress(&frame, 1 << 20).map_err(|e| e.to_string())?;
+        if out.len() as u64 != declared {
+            return Err("length differs from the declared size".into());
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn pool_test_vector_decodes_to_the_expected_header() {
+        let v = vector();
+        let field = v["field"].as_str().unwrap();
+        assert!(field.starts_with(NOTIFY_ZSTD_PREFIX));
+        let (bytes, compressed) = decode_notify_header(field).unwrap();
+        assert!(compressed);
+        assert_eq!(bytes.len() as u64, v["decoded_len"].as_u64().unwrap());
+        assert_eq!(hex::encode(Sha256::digest(&bytes)), v["decoded_sha256"].as_str().unwrap());
+        assert_eq!(hex::encode(&bytes), v["decoded_hex"].as_str().unwrap());
+
+        // The hex form of the same header gives the same bytes and the same decoded header.
+        let (plain, compressed) = decode_notify_header(v["decoded_hex"].as_str().unwrap()).unwrap();
+        assert!(!compressed);
+        assert_eq!(plain, bytes);
+        let a = <crate::proto::RpcBlockHeader as prost::Message>::decode(bytes.as_slice()).unwrap();
+        let b = <crate::proto::RpcBlockHeader as prost::Message>::decode(plain.as_slice()).unwrap();
+        assert_eq!(a, b);
+        assert!(!a.parents.is_empty());
+    }
+
+    #[test]
+    fn notify_line_with_a_zstd_header_parses_as_a_v4_job() {
+        let v = vector();
+        let field = v["field"].as_str().unwrap();
+        let raw = format!(
+            r#"{{"id":null,"method":"mining.notify","params":["1a2b","{field}",1764700000000,123456789,486604799,""]}}"#
+        );
+        let line: StratumLine = serde_json::from_str(&raw).unwrap();
+        match line.payload {
+            StratumLinePayload::StratumCommand(StratumCommand::MiningNotify(MiningNotify::MiningNotifyV4((id, header, _, daa, _, seed)))) => {
+                assert_eq!(id, "1a2b");
+                assert_eq!(daa, 123456789);
+                assert_eq!(seed, "");
+                assert_eq!(header, field);
+                assert!(decode_notify_header(&header).unwrap().1);
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
+    fn undecodable_headers_are_errors_not_panics() {
+        assert!(matches!(decode_notify_header("zstd:not base64 !!"), Err(NotifyHeaderError::Zstd(_))));
+        // valid base64 of bytes that are not a zstd frame
+        let not_zstd = format!("zstd:{}", B64.encode(b"this is definitely not a zstd frame"));
+        assert!(matches!(decode_notify_header(&not_zstd), Err(NotifyHeaderError::Zstd(_))));
+        // a truncated frame
+        let frame = zstd::bulk::compress(&vec![7u8; 50_000], 3).unwrap();
+        let cut = format!("zstd:{}", B64.encode(&frame[..frame.len() - 3]));
+        assert!(matches!(decode_notify_header(&cut), Err(NotifyHeaderError::Zstd(_))));
+        assert!(matches!(decode_notify_header("zstd:"), Err(NotifyHeaderError::Zstd(_))));
+        let empty = format!("zstd:{}", B64.encode(zstd::bulk::compress(&[], 3).unwrap()));
+        assert!(matches!(decode_notify_header(&empty), Err(NotifyHeaderError::Zstd(_))));
+        // no tag and not hex
+        assert!(matches!(decode_notify_header("xyz"), Err(NotifyHeaderError::Hex(_))));
+        assert_eq!(decode_notify_header("00ff").unwrap(), (vec![0u8, 255], false));
+    }
+
+    #[test]
+    fn a_frame_that_expands_past_the_bound_is_refused() {
+        // 8 MiB of zeros is a frame of well under 1 KiB, with or without a declared size.
+        let big = vec![0u8; 8 << 20];
+        let declared = zstd::bulk::compress(&big, 3).unwrap();
+        let undeclared = zstd::stream::encode_all(big.as_slice(), 3).unwrap();
+        for frame in [declared, undeclared] {
+            assert!(frame.len() < 4096);
+            let field = format!("zstd:{}", B64.encode(&frame));
+            assert!(matches!(decode_notify_header(&field), Err(NotifyHeaderError::Zstd(_))));
+        }
+        // exactly the bound still decodes; one byte more does not
+        let at = format!("zstd:{}", B64.encode(zstd::bulk::compress(&vec![0u8; NOTIFY_HEADER_MAX], 3).unwrap()));
+        assert_eq!(decode_notify_header(&at).unwrap().0.len(), NOTIFY_HEADER_MAX);
+        let over = format!("zstd:{}", B64.encode(zstd::bulk::compress(&vec![0u8; NOTIFY_HEADER_MAX + 1], 3).unwrap()));
+        assert!(decode_notify_header(&over).is_err());
+    }
+
+    #[test]
+    fn real_headers_round_trip_and_shrink() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/data/stratum-zstd/real-headers-20261202.json")).unwrap();
+        fn collect(v: &serde_json::Value, out: &mut Vec<String>) {
+            match v {
+                serde_json::Value::String(s) if s.len() > 1000 && s.bytes().all(|b| b.is_ascii_hexdigit()) => out.push(s.clone()),
+                serde_json::Value::Array(a) => a.iter().for_each(|x| collect(x, out)),
+                serde_json::Value::Object(o) => o.values().for_each(|x| collect(x, out)),
+                _ => {}
+            }
+        }
+        let mut headers = Vec::new();
+        collect(&v, &mut headers);
+        assert_eq!(headers.len(), 44);
+        let (mut hex_len, mut wire_len) = (0usize, 0usize);
+        for h in &headers {
+            let raw = hex::decode(h).unwrap();
+            // what the pool does: zstd level 3, padded standard base64, "zstd:" tag
+            let field = format!("zstd:{}", B64.encode(zstd::bulk::compress(&raw, 3).unwrap()));
+            let (bytes, compressed) = decode_notify_header(&field).unwrap();
+            assert!(compressed);
+            assert_eq!(bytes, raw);
+            assert!(<crate::proto::RpcBlockHeader as prost::Message>::decode(bytes.as_slice()).is_ok());
+            hex_len += h.len();
+            wire_len += field.len();
+        }
+        assert!(wire_len * 10 < hex_len, "{wire_len} of {hex_len}");
+    }
+
+    #[test]
+    fn subscribe_with_the_notify_request_serialises_as_three_params() {
+        let line = StratumLine {
+            id: Some(1),
+            payload: StratumLinePayload::StratumCommand(StratumCommand::Subscribe(MiningSubscribe::MiningSubscribeOptions3((
+                "keryx-miner-supr/0".into(),
+                KERYX_STRATUM_DAA_CAPABILITY.into(),
+                format!("{}={}", NOTIFY_ENCODING_KEY, NOTIFY_ENCODING_ZSTD),
+            )))),
+            jsonrpc: None,
+            error: None,
+        };
+        let v: serde_json::Value = serde_json::from_str(&serde_json::to_string(&line).unwrap()).unwrap();
+        assert_eq!(v["method"], "mining.subscribe");
+        assert_eq!(v["params"], serde_json::json!(["keryx-miner-supr/0", "keryx-stratum-v3", "keryx.notify_encoding=zstd"]));
+    }
+
+    #[test]
+    fn subscribe_results_with_and_without_the_new_entries_parse() {
+        let all = r#"{"id":1,"result":[[["mining.set_difficulty","x"],["mining.notify","y"],["keryx.proof_encoding","b64"],["keryx.proof_encoding","zstd"],["keryx.notify_encoding","zstd"]],"00",8],"error":null}"#;
+        let old = r#"{"id":1,"result":[[["mining.set_difficulty","x"],["mining.notify","y"],["keryx.proof_encoding","b64"]],"00",8],"error":null}"#;
+        let none = r#"{"id":1,"result":[[["mining.set_difficulty","x"],["mining.notify","y"]],"00",8],"error":null}"#;
+        let expect = [(all, Some(PROOF_ZSTD_PREFIX), true), (old, Some(PROOF_B64_PREFIX), false), (none, None, false)];
+        for (i, (raw, prefix, notify)) in expect.into_iter().enumerate() {
+            let line: StratumLine = serde_json::from_str(raw).unwrap();
+            let StratumLinePayload::StratumResult { result: StratumResult::Subscribe((s, ex, n)) } = line.payload else {
+                panic!("not a subscribe result: {raw}");
+            };
+            assert_eq!((ex.as_str(), n), ("00", 8));
+            assert_eq!(s.iter().any(|(k, v)| k == NOTIFY_ENCODING_KEY && v == NOTIFY_ENCODING_ZSTD), notify);
+            let enc = ProofEncoding::for_pool(&format!("test-pool-parse-{i}:1"));
+            enc.absorb_subscribe(&s);
+            let out = enc.encode(1, &[1u8, 2, 3]);
+            match prefix {
+                Some(p) => assert!(out.starts_with(p), "{out}"),
+                None => assert_eq!(out, "010203"),
+            }
+        }
+    }
+
+    #[test]
+    fn real_proofs_round_trip_through_the_pool_check() {
+        let enc = ProofEncoding::for_pool("test-pool-zstd-roundtrip:1");
+        enc.absorb_subscribe(&subs(&[(PROOF_ENCODING_KEY, PROOF_ENCODING_B64), (PROOF_ENCODING_KEY, PROOF_ENCODING_ZSTD)]));
+        let proofs: [&[u8]; 2] = [
+            include_bytes!("../../tests/data/stratum-zstd/real-proof-t-a-329505.bin"),
+            include_bytes!("../../tests/data/stratum-zstd/real-proof-t-b-424545.bin"),
+        ];
+        for (i, proof) in proofs.into_iter().enumerate() {
+            let field = enc.encode(i as u32, proof);
+            let body = field.strip_prefix(PROOF_ZSTD_PREFIX).expect("zstd tag");
+            assert!(!field.contains('\n') && !field.contains('\\') && body.len() % 4 == 0);
+            // the frame declares the proof size (single-segment frames always do)
+            let frame = B64.decode(body).unwrap();
+            assert!(frame[4] >> 6 != 0 || frame[4] & 0x20 != 0);
+            assert_eq!(zstd::zstd_safe::get_frame_content_size(&frame).unwrap(), Some(proof.len() as u64));
+            assert_eq!(pool_decode_proof(&field).unwrap(), proof);
+            // smaller than the base64 form
+            assert!(field.len() < PROOF_B64_PREFIX.len() + proof.len().div_ceil(3) * 4);
+            assert_eq!(enc.answered(i as u32), Some(ProofEnc::Zstd));
+        }
+        // the pool check does refuse what it should: a truncated frame and one without a size
+        let frame = zstd::bulk::compress(proofs[0], 1).unwrap();
+        let cut = &frame[..frame.len() - (frame.len() % 3) - 300];
+        assert!(pool_decode_proof(&format!("zstd:{}", B64.encode(cut))).is_err());
+        let unsized_frame = zstd::stream::encode_all(proofs[0], 1).unwrap();
+        assert!(pool_decode_proof(&format!("zstd:{}", B64.encode(unsized_frame))).is_err());
+    }
+
+    #[test]
+    fn refused_zstd_falls_back_to_base64_then_hex_and_stays_there() {
+        let pool = "test-pool-zstd-fallback:1";
+        let offer = subs(&[(PROOF_ENCODING_KEY, PROOF_ENCODING_B64), (PROOF_ENCODING_KEY, PROOF_ENCODING_ZSTD)]);
+        let proof = vec![9u8; 5000];
+        let enc = ProofEncoding::for_pool(pool);
+        enc.absorb_subscribe(&offer);
+        assert!(enc.encode(1, &proof).starts_with(PROOF_ZSTD_PREFIX));
+        let how = enc.answered(1).unwrap();
+        assert!(enc.rejected(how, &ErrorCode::Unknown, "unsupported proof encoding"));
+        assert!(enc.encode(2, &proof).starts_with(PROOF_B64_PREFIX));
+        // a reconnect to the same pool that offers zstd again stays on base64
+        let again = ProofEncoding::for_pool(pool);
+        again.absorb_subscribe(&offer);
+        assert!(again.encode(3, &proof).starts_with(PROOF_B64_PREFIX));
+        // and a refused base64 proof still ends at hex
+        let how = again.answered(3).unwrap();
+        assert_eq!(how, ProofEnc::B64);
+        assert!(again.rejected(how, &ErrorCode::NotSubscribed, "pom proof not hex"));
+        assert_eq!(again.encode(4, &proof), hex::encode(&proof));
+        let third = ProofEncoding::for_pool(pool);
+        third.absorb_subscribe(&offer);
+        assert_eq!(third.encode(5, &proof), hex::encode(&proof));
+        // a pool that offers zstd only falls straight to hex
+        let only = ProofEncoding::for_pool("test-pool-zstd-only:1");
+        only.absorb_subscribe(&subs(&[(PROOF_ENCODING_KEY, PROOF_ENCODING_ZSTD)]));
+        assert!(only.encode(6, &proof).starts_with(PROOF_ZSTD_PREFIX));
+        assert!(only.rejected(ProofEnc::Zstd, &ErrorCode::Unknown, "x"));
+        assert_eq!(only.encode(7, &proof), hex::encode(&proof));
+    }
+
+    #[test]
+    fn a_stale_share_does_not_cost_the_encoding_but_a_run_of_them_does() {
+        let enc = ProofEncoding::for_pool("test-pool-zstd-stale:1");
+        enc.absorb_subscribe(&subs(&[(PROOF_ENCODING_KEY, PROOF_ENCODING_B64), (PROOF_ENCODING_KEY, PROOF_ENCODING_ZSTD)]));
+        let proof = vec![3u8; 100];
+        for code in [ErrorCode::JobNotFound, ErrorCode::DuplicateShare, ErrorCode::LowDifficultyShare, ErrorCode::JobNotFound] {
+            assert!(!enc.rejected(ProofEnc::Zstd, &code, "ordinary"));
+        }
+        assert!(enc.encode(1, &proof).starts_with(PROOF_ZSTD_PREFIX));
+        // an accepted share clears the count
+        enc.accepted(1);
+        for _ in 0..PROOF_ENCODING_SOFT_FAIL_LIMIT - 1 {
+            assert!(!enc.rejected(ProofEnc::Zstd, &ErrorCode::JobNotFound, "stale"));
+        }
+        assert!(enc.encode(2, &proof).starts_with(PROOF_ZSTD_PREFIX));
+        // the fifth in a row with nothing accepted is taken as a refusal
+        assert!(enc.rejected(ProofEnc::Zstd, &ErrorCode::JobNotFound, "stale"));
+        assert!(enc.encode(3, &proof).starts_with(PROOF_B64_PREFIX));
+    }
+
+    #[test]
+    fn a_pool_restart_does_not_cost_the_notify_request() {
+        let pool = "test-pool-probe-restart:1";
+        // request unanswered (pool down) -> one plain attempt, also unanswered -> ask again
+        note_subscribe_outcome(pool, true, false);
+        assert!(!notify_zstd_wanted(pool));
+        note_subscribe_outcome(pool, false, false);
+        assert!(notify_zstd_wanted(pool));
+        // request unanswered, the plain attempt lands after the pool is back: mined on hex for
+        // this connection, but the next connection asks again and an answer clears the record
+        note_subscribe_outcome(pool, true, false);
+        note_subscribe_outcome(pool, false, true);
+        assert!(notify_zstd_wanted(pool));
+        note_subscribe_outcome(pool, true, true);
+        note_subscribe_outcome(pool, true, false);
+        note_subscribe_outcome(pool, false, true);
+        assert!(notify_zstd_wanted(pool), "an answered request in between resets the count");
+    }
+
+    #[test]
+    fn a_pool_that_only_answers_the_plain_subscribe_is_given_up_after_two_rounds() {
+        let pool = "test-pool-probe-refuses:1";
+        assert!(notify_zstd_wanted(pool));
+        note_subscribe_outcome(pool, true, false);
+        assert!(!notify_zstd_wanted(pool));
+        note_subscribe_outcome(pool, false, true);
+        assert!(notify_zstd_wanted(pool));
+        note_subscribe_outcome(pool, true, false);
+        note_subscribe_outcome(pool, false, true);
+        assert!(!notify_zstd_wanted(pool));
+        assert!(listed(&NOTIFY_ZSTD_REFUSED_BY, pool));
+        // a plain subscribe to a pool that never failed changes nothing
+        note_subscribe_outcome("test-pool-probe-plain:1", false, true);
+        assert!(notify_zstd_wanted("test-pool-probe-plain:1"));
+    }
+
+    #[test]
+    fn switches_and_remembered_pools_stop_the_notify_request() {
+        assert!(notify_zstd_wanted("test-pool-notify-a:1"));
+        assert!(list_pool(&NOTIFY_ZSTD_REFUSED_BY, "test-pool-notify-a:1"));
+        assert!(!list_pool(&NOTIFY_ZSTD_REFUSED_BY, "test-pool-notify-a:1"));
+        assert!(!notify_zstd_wanted("test-pool-notify-a:1"));
+        assert!(notify_zstd_wanted("test-pool-notify-b:1"));
     }
 }
 

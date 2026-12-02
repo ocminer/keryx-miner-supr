@@ -96,6 +96,8 @@ candle-nn = { version = "0.9" }
 tokenizers = { version = "0.20", default-features = false, features = ["onig"] }
 ureq = { version = "2", features = ["tls"] }
 base64 = "0.22"
+# Stratum job headers (pool -> miner) and proofs (miner -> pool) can travel zstd-compressed.
+zstd = { version = "0.13", default-features = false }
 anyhow = "1"
 time = { version = "0.3", features = ["formatting", "macros"] }
 flate2 = "1.0"

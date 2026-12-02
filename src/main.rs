@@ -1279,6 +1279,12 @@ async fn run() -> Result<(), Error> {
     if opt.cpu_inference {
         keryx_miner::slm::set_cpu_inference(true);
     }
+    if opt.no_notify_zstd {
+        client::stratum::disable_notify_zstd();
+    }
+    if opt.no_proof_zstd {
+        client::stratum::disable_proof_zstd();
+    }
     if opt.no_shared_inference {
         info!("--no-shared-inference: OPoI inference will run on this process's own --cuda-device GPU.");
         keryx_miner::slm::set_no_shared_inference(true);

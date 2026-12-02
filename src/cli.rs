@@ -257,6 +257,20 @@ pub struct Opt {
     pub no_tui: bool,
 
     #[clap(
+        long = "no-notify-zstd",
+        help = "Do not ask the pool for zstd-compressed job headers (also KERYX_NOTIFY_ZSTD=0). Jobs then arrive as plain hex, as before.",
+        help_heading = "Mining"
+    )]
+    pub no_notify_zstd: bool,
+
+    #[clap(
+        long = "no-proof-zstd",
+        help = "Never submit zstd-compressed proofs, even if the pool offers them (also KERYX_PROOF_ZSTD=0). Proofs then go as base64 or hex, as before.",
+        help_heading = "Mining"
+    )]
+    pub no_proof_zstd: bool,
+
+    #[clap(
         long = "force-tui",
         help = "Always start the interactive dashboard, even when stdin/stdout/stderr are not a TTY (e.g. under a wrapper, tmux/screen without a full TTY, or a non-'dumb' redirected terminal). Bypasses the automatic interactive-terminal check. If both --force-tui and --no-tui are given, --no-tui wins. A matching (non-legacy) GPU plugin is still required.",
         help_heading = "Mining"

@@ -207,6 +207,8 @@ pub(crate) struct InferenceResultParams {
 pub enum MiningSubscribe {
     MiningSubscribeDefault((String,)),
     MiningSubscribeOptions((String, String)),
+    /// User agent, DAA capability and one extension request such as `keryx.notify_encoding=zstd`.
+    MiningSubscribeOptions3((String, String, String)),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
