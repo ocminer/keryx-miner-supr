@@ -12,6 +12,14 @@ passed node 1.6.7's unmodified consensus verifier across the H16 boundary and
 reorgs. Solo testing accepted 1,016 pre-H16 blocks and recovered after two
 forced connection drops.
 
+**v0.16.9 compressed pool traffic:** job headers and proofs can travel
+zstd-compressed between miner and pool. On krx.suprnova.cc a job header that
+took 25,546 bytes as hex arrived in 1,617; across 44 mainnet headers the
+compressed form is 5.6% of the hex form. Proofs are 8–11% smaller than base64.
+Pools without the extension are served exactly as before, and the miner falls
+back by itself. Mining kernels, consensus and inference are unchanged.
+[Details](docs/STRATUM_ZSTD.md).
+
 **v0.16.8 faster AMD mining:** the AMD Vulkan H16 walk resolves tile addresses
 through a self-checked bucket table, computes one modulo per step and may use
 larger dispatches on Linux. Measured against v0.16.7 at the same power limit:

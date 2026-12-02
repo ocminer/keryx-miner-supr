@@ -1,3 +1,41 @@
+# Keryx Miner Supr v0.16.9 — zstd-compressed pool traffic
+
+- Job headers (pool → miner): the miner asks every pool for zstd-compressed
+  `mining.notify` headers by adding `keryx.notify_encoding=zstd` to
+  `mining.subscribe`. A pool that supports it sends the header as
+  `"zstd:" + base64` instead of hex. Decoded headers are limited to 1 MiB.
+- Proofs (miner → pool): when the pool lists `keryx.proof_encoding=zstd`, the
+  proof in `mining.submit` goes as `"zstd:" + base64` of one zstd frame; else
+  base64 or hex as before.
+- Fallbacks: three undecodable headers in a row, or a pool that refuses the
+  request, bring plain hex headers back; a refused zstd proof moves that pool
+  to base64, then hex. A pool restart does not switch compression off.
+- A stale, duplicate or low-difficulty reply no longer makes the miner give up
+  a compact proof encoding (this also applies to base64, which earlier
+  versions dropped for the rest of the run on any error reply). Five such
+  replies in a row without an accepted share still do.
+- New switches: `--no-notify-zstd` (`KERYX_NOTIFY_ZSTD=0`) and
+  `--no-proof-zstd` (`KERYX_PROOF_ZSTD=0`).
+
+Measured:
+
+| What | Before | v0.16.9 with zstd |
+|---|---:|---:|
+| 44 mainnet job headers, total | 1,290,582 bytes (hex) | 71,680 bytes (5.6%) |
+| One live job header on krx.suprnova.cc | 25,546 bytes (hex) | 1,617 bytes |
+| Tier-1 proof, 329,505 bytes raw | 439,344 chars (base64) | 402,285 chars (−8.4%) |
+| Proof, 424,545 bytes raw | 566,064 chars (base64) | 501,533 chars (−11.4%) |
+
+Tested on krx.suprnova.cc over the plain and the TLS port with an RTX 5080
+(tier 1): compressed headers and proofs, shares accepted, none rejected. The
+fallbacks were exercised against a test proxy in front of the same pool.
+Windows, macOS and AMD builds carry the same host code; the compressed paths
+were run on Linux NVIDIA only.
+
+Mining kernels, H16 consensus, model weights, inference and custody are
+unchanged from v0.16.8. Pools without the extensions see one extra subscribe
+parameter, which they ignore. Details: [docs/STRATUM_ZSTD.md](docs/STRATUM_ZSTD.md).
+
 # Keryx Miner Supr v0.16.8 — faster AMD H16 mining
 
 - AMD Vulkan walk: each step now finds its 1 KiB tile through a small bucket
