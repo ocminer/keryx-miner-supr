@@ -30,8 +30,9 @@ type LastLogits = unsafe extern "C" fn(*mut c_void, *const i32, c_int, *mut f32)
 /// `keryx_llama_vk_sequence_state_range`).
 type Windowed = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type StateRange = unsafe extern "C" fn(*mut c_void, u32, u32, *mut u8, usize) -> usize;
-/// Trace ABI of the sidecar this build needs (2 = H18 decision entry points, 3 = cache slices).
-const TRACE_ABI: c_int = 3;
+/// Trace ABI of the sidecar this build needs (2 = H18 decision entry points, 3 = cache slices,
+/// 4 = traced steps of up to 64 tokens: answers of an older engine cannot be replayed).
+const TRACE_ABI: c_int = 4;
 const CAPTURE_CAP: usize = 4 << 20;
 
 #[derive(Clone, Copy)]

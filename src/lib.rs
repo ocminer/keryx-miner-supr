@@ -3,6 +3,7 @@ use libloading::{Library, Symbol};
 
 pub mod gguf;
 pub mod inference;
+pub mod deadline;
 pub mod inference_coord;
 pub mod integrity;
 pub mod keccak;

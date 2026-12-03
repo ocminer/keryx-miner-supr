@@ -3547,6 +3547,10 @@ pub fn try_load_and_run_traced_inference_on(
                 log::warn!("Trace: private prompt does not fit GPU {} ({}) — request refused, model stays serveable", gpu, d);
                 Err(InferenceError::Failed)
             }
+            Err(crate::traced::TracedError::Deadline(d)) => {
+                log::info!("Trace: GPU {} would answer late ({}) — request refused, model stays serveable", gpu, d);
+                Err(InferenceError::Deferred(DeferredReason::Deadline))
+            }
             Err(crate::traced::TracedError::Unsupported(d)) => {
                 log::error!("Trace: GPU {} cannot answer a traced request ({}) — request refused", gpu, d);
                 Err(InferenceError::Failed)

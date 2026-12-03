@@ -102,7 +102,7 @@ pub const ENGINE_ABI: u32 = 5;
 #[cfg(all(feature = "pom-cuda", not(feature = "pom-opencl"), any(unix, windows)))]
 const _: () = assert!(ENGINE_ABI == crate::llama_engine::ABI as u32);
 #[cfg(feature = "pom-opencl")]
-pub const ENGINE_ABI: u32 = 0x564b0003;
+pub const ENGINE_ABI: u32 = 0x564b0004;
 
 /// BLAKE3 over the llama.cpp patch series the engine is built with (every file of
 /// tools/keryx-llama/patches, in the order the build applies them): two rigs reproduce each
@@ -157,6 +157,7 @@ pub fn patch_set_hash() -> [u8; 32] {
         &include_bytes!("../tools/keryx-llama/vulkan-patches/0011-split-ffn-and-iq4-nl-products.patch")[..],
         &include_bytes!("../tools/keryx-llama/vulkan-patches/0012-sequence-state-of-a-position-range.patch")[..],
         &include_bytes!("../tools/keryx-llama/vulkan-patches/0013-recurrent-records-rounded-to-nearest-half.patch")[..],
+        &include_bytes!("../tools/keryx-llama/vulkan-patches/0014-wide-traced-batches.patch")[..],
         &include_bytes!("../tools/keryx-llama/keryx_vk_trace.inc.cpp")[..],
         &include_bytes!("vulkan_trace_seq.rs")[..],
     ] {
@@ -934,7 +935,53 @@ mod engine {
         let request_hash: [u8; 32] = std::array::from_fn(|i| (i * 8 + 3) as u8);
         let tokens = prefix_tokens(&pctx, &request_hash);
         let prefix = PromptPrefix { tokens: &tokens, head_tokens: pctx.offset, rest: &rest };
+        // Speed of this card with this model for the answer-window check (`crate::deadline`): two
+        // prompt-only runs (the bare prompt, and padded to 2048 positions) give the fixed cost and
+        // the prompt speed, a run that generates up to 32 tokens the generation speed.
+        if crate::deadline::timing_runs() {
+            let timed = |head: &str, rest: &str, max_tokens: usize, min_prompt: u32| {
+                let p = PromptPrefix { tokens: &tokens, head_tokens: pctx.offset, rest };
+                let started = std::time::Instant::now();
+                llama_engine::generate_traced(gguf, gpu, head, Some(p), max_tokens, min_prompt, 0)
+                    .map(|g| (g.n_prompt, (g.tokens.len() as u32).saturating_sub(g.n_prompt), started.elapsed().as_secs_f64()))
+            };
+            let counting = format_prompt_parts(spec.name, "Count from 1 to 40, one number per line.");
+            // The first traced run of a process pays one-time set-up: the short run is timed twice
+            // and the quicker one counts.
+            let first = timed(&head, &rest, 0, 0);
+            let short = match (first, timed(&head, &rest, 0, 0)) {
+                (Ok(a), Ok(b)) => Ok(if b.2 < a.2 { b } else { a }),
+                (_, b) => b,
+            };
+            let runs = (short, timed(&head, &rest, 0, 2048), counting.map(|(h, r)| timed(&h, &r, 32, 0)));
+            match runs {
+                (Ok((n0, 0, t0)), Ok((n1, 0, t1)), gen) => {
+                    let gen = gen.and_then(Result::ok);
+                    log::info!("Trace '{}': GPU {} timing runs: {} positions in {:.2} s, {} in {:.2} s, generation {:?}", spec.name, gpu, n0, t0, n1, t1, gen);
+                    match crate::deadline::fit(n0, t0, n1, t1, gen) {
+                        Some(r) => {
+                            crate::deadline::calibrate(gpu, &spec.model_id, r);
+                            log::info!(
+                                "Trace '{}': GPU {} reads {:.0} prompt positions per second and writes {} ({:.2} s per run before the first position)",
+                                spec.name,
+                                gpu,
+                                1.0 / r.prompt.max(1e-9),
+                                r.generated.map_or("an unmeasured number of tokens".to_string(), |g| format!("{:.1} tokens per second", 1.0 / g.max(1e-9))),
+                                r.fixed
+                            );
+                        }
+                        None => log::warn!("Trace '{}': timing runs on GPU {} gave no usable speed — it is learned from requests", spec.name, gpu),
+                    }
+                }
+                (a, b, _) => log::warn!(
+                    "Trace '{}': timing runs failed on GPU {} ({:?} / {:?}) — speed is learned from requests",
+                    spec.name, gpu, a.err(), b.err()
+                ),
+            }
+        }
+        let started = std::time::Instant::now();
         let g = llama_engine::generate_traced(gguf, gpu, &head, Some(prefix), 4, 0, 0).map_err(|e| format!("{e:?}"))?;
+        crate::deadline::observe(gpu, &spec.model_id, g.n_prompt, (g.tokens.len() as u32).saturating_sub(g.n_prompt), started.elapsed().as_secs_f64());
         let (lo, hi) = (pctx.offset as usize, pctx.offset as usize + tokens.len());
         if g.tokens.get(lo..hi) != Some(tokens.as_slice()) {
             return Err("the fed prompt does not carry the request prefix".to_string());
@@ -1031,7 +1078,34 @@ mod engine {
         let plain = self_check_decision_request().encode();
         let request_hash: [u8; 32] = std::array::from_fn(|i| (i * 8 + 3) as u8);
         let t = Traced { tier, prompt_len: plain.len() as u32, request_hash, chain: true, attention };
-        let (answer, trace) = run_decision(gguf, gpu, &crate::slm::decision_prompt_text(&plain), &t).map_err(|e| format!("{e:?}"))?;
+        let started = std::time::Instant::now();
+        let (answer, trace) = run_decision(spec, gguf, gpu, &crate::slm::decision_prompt_text(&plain), &t, false).map_err(|e| format!("{e:?}"))?;
+        // Speed of this card with this model for the answer-window check (`crate::deadline`): the
+        // run above and one with a long state give the fixed cost and the prompt speed.
+        if crate::deadline::timing_runs() {
+            // The self-check's run above may have paid one-time set-up: the short request is
+            // timed again.
+            let again = std::time::Instant::now();
+            let short = match run_decision(spec, gguf, gpu, &crate::slm::decision_prompt_text(&plain), &t, false) {
+                Ok((_, tr)) => (tr.record.n_prompt, again.elapsed().as_secs_f64().min(started.elapsed().as_secs_f64())),
+                Err(_) => (trace.record.n_prompt, started.elapsed().as_secs_f64()),
+            };
+            let mut long = self_check_decision_request();
+            long.state = "The kettle is boiling and the tea bags are on the counter. ".repeat(40);
+            let plain = long.encode();
+            let lt = Traced { prompt_len: plain.len() as u32, ..t.clone() };
+            let started = std::time::Instant::now();
+            match run_decision(spec, gguf, gpu, &crate::slm::decision_prompt_text(&plain), &lt, false) {
+                Ok((_, tr)) => match crate::deadline::fit(short.0, short.1, tr.record.n_prompt, started.elapsed().as_secs_f64(), None) {
+                    Some(r) => {
+                        crate::deadline::calibrate(gpu, &spec.model_id, r);
+                        log::info!("Trace '{}': GPU {} reads {:.0} prompt positions per second ({:.2} s per run before the first position)", spec.name, gpu, 1.0 / r.prompt.max(1e-9), r.fixed);
+                    }
+                    None => log::warn!("Trace '{}': timing runs on GPU {} gave no usable speed — it is learned from requests", spec.name, gpu),
+                },
+                Err(e) => log::warn!("Trace '{}': timing run failed on GPU {} ({e:?}) — speed is learned from requests", spec.name, gpu),
+            }
+        }
         let m = if attention { TierManifest::for_attn(tier) } else { TierManifest::for_chain(tier) }.ok_or("no stage-2 manifest")?;
         let (_, pctx) = chain_ctx(tier).ok_or("no stage-2 context")?;
         let ctx = m.chain.ok_or("no stage-2 context")?;
@@ -1164,6 +1238,9 @@ mod engine {
         Ok(())
     }
 
+    /// Prefix of a `PromptTooLong` detail that is a deadline refusal of `run_decision`.
+    const DEADLINE_MARK: &str = "deadline: ";
+
     /// Why a traced generation produced no answer.
     #[derive(Debug)]
     pub enum TracedError {
@@ -1173,6 +1250,8 @@ mod engine {
         Unsupported(String),
         /// The generation itself failed.
         Failed(String),
+        /// The card would answer after the request's answer window: refuse this request only.
+        Deadline(String),
     }
 
     /// Traced generation on the leased, drained card `gpu` hosting `gguf`. Upstream v0.5.8
@@ -1183,10 +1262,12 @@ mod engine {
         arm_trace(spec, gguf, gpu, tier, chain, attention).map_err(TracedError::Unsupported)?;
         // Upstream H18 `run_decision_request`: a decision model answers its request (`prompt` =
         // `slm::decision_prompt_text`, `max_tokens` unused) with the answer plaintext and no text.
+        let h18 = crate::models::H18_LINEUP.iter().any(|m| m.model_id == spec.model_id);
         if crate::models::is_decision_model(&spec.model_id) {
             let t = Traced { attention, ..t };
-            return match run_decision(gguf, gpu, prompt, &t) {
+            return match run_decision(spec, gguf, gpu, prompt, &t, true) {
                 Ok((answer, trace)) => Ok(Generated { text: String::new(), decision: Some(answer), trace: Some(trace) }),
+                Err(GenError::PromptTooLong(d)) if d.starts_with(DEADLINE_MARK) => Err(TracedError::Deadline(d[DEADLINE_MARK.len()..].to_string())),
                 Err(GenError::PromptTooLong(d)) => Err(TracedError::PromptTooLong(d)),
                 Err(e) => Err(TracedError::Failed(format!("decision: {e:?}"))),
             };
@@ -1197,12 +1278,25 @@ mod engine {
         let per_position = keryx_verifiable_inference::shape::ANSWER_BYTES_PER_POSITION;
         let (_, pctx) = crate::trace::chain_ctx(tier).ok_or_else(|| TracedError::Unsupported("no stage-2 prefix context".into()))?;
         let tokens = crate::trace::prefix_tokens(&pctx, &request_hash);
+        // A card that would answer after the window refuses up front (`crate::deadline`): the
+        // prompt's positions are its tokens plus the template and prefix, at least the padded
+        // minimum of its length.
+        if let Ok(body) = llama_engine::tokenize(gguf, gpu, prompt, false) {
+            let n_prompt = (body.len() as u32).saturating_add(pctx.offset).saturating_add(tokens.len() as u32).saturating_add(16).max(min_prompt);
+            if let Some(why) = crate::deadline::refusal(gpu, &spec.model_id, tier, h18, n_prompt, max_tokens.min(u32::MAX as usize) as u32) {
+                return Err(TracedError::Deadline(why));
+            }
+        }
         let attempt = |prompt: &str| -> Result<Generated, TracedError> {
             let (head, rest) = format_prompt_parts(spec.name, prompt)
                 .ok_or_else(|| TracedError::Unsupported(format!("'{}' has no prefix template", spec.name)))?;
             let prefix = PromptPrefix { tokens: &tokens, head_tokens: pctx.offset, rest: &rest };
+            let started = std::time::Instant::now();
             let g = match llama_engine::generate_traced(gguf, gpu, &head, Some(prefix), max_tokens, min_prompt, per_position) {
-                Ok(g) => g,
+                Ok(g) => {
+                    crate::deadline::observe(gpu, &spec.model_id, g.n_prompt, (g.tokens.len() as u32).saturating_sub(g.n_prompt), started.elapsed().as_secs_f64());
+                    g
+                }
                 Err(GenError::PromptTooLong(d)) => return Err(TracedError::PromptTooLong(d)),
                 Err(GenError::PromptHead(d)) => return Err(TracedError::Unsupported(format!("prompt head: {d}"))),
                 Err(e) => return Err(TracedError::Failed(format!("{e:?}"))),
@@ -1245,7 +1339,9 @@ mod engine {
     /// The traced decision of a request: its answer plaintext and the trace committing to it.
     /// Upstream H18 `run_decision` (`t.tier` is the trace slot). The Vulkan engine has the same
     /// entry points since its trace ABI 2.
-    fn run_decision(gguf: &str, gpu: usize, prompt: &str, t: &Traced) -> Result<(Vec<u8>, ResponseTrace), GenError> {
+    /// With `deadline` a prompt the card cannot trace inside the answer window is refused
+    /// (`PromptTooLong` carrying [`DEADLINE_MARK`]); the self-check passes `false`.
+    fn run_decision(spec: &ModelSpec, gguf: &str, gpu: usize, prompt: &str, t: &Traced, deadline: bool) -> Result<(Vec<u8>, ResponseTrace), GenError> {
         use keryx_verifiable_inference::decision::{kev_segments, pplx_segments, score, DecisionAnswer, DecisionRequest};
         use llama_engine::{trace_decision, trace_labels};
         let fail = |s: &str| GenError::Failed(s.to_string());
@@ -1260,6 +1356,13 @@ mod engine {
             tokens.len() as u32 >= keryx_verifiable_inference::shape::min_prompt_positions(t.prompt_len)
                 && tokens.last() == Some(&(dctx.pointer_tok as i32))
         };
+        let h18 = crate::models::H18_LINEUP.iter().any(|m| m.model_id == spec.model_id);
+        let in_time = |tokens: &[i32]| -> Result<(), GenError> {
+            match crate::deadline::refusal(gpu, &spec.model_id, t.tier, h18, tokens.len() as u32, 0).filter(|_| deadline) {
+                Some(why) => Err(GenError::PromptTooLong(format!("{DEADLINE_MARK}{why}"))),
+                None => Ok(()),
+            }
+        };
         if !dctx.labels.is_empty() {
             let codes = label_codes(gguf, gpu, dctx.labels)?;
             let n = req.options.len();
@@ -1270,7 +1373,10 @@ mod engine {
             if !fits(&tokens) {
                 return Err(fail("the rendered prompt does not fit the decision shape"));
             }
+            in_time(&tokens)?;
+            let started = std::time::Instant::now();
             let d = trace_labels(gguf, gpu, &tokens, &dctx.labels[..n])?;
+            crate::deadline::observe(gpu, &spec.model_id, tokens.len() as u32, 0, started.elapsed().as_secs_f64());
             if d.logits.len() != n || d.logits.iter().any(|s| !s.is_finite()) {
                 return Err(fail("non-finite decision score"));
             }
@@ -1283,7 +1389,10 @@ mod engine {
             return Err(fail("the rendered prompt does not fit the decision shape"));
         }
         let n_prompt = tokens.len() as u32;
+        in_time(&tokens)?;
+        let started = std::time::Instant::now();
         let d = trace_decision(gguf, gpu, &tokens)?;
+        crate::deadline::observe(gpu, &spec.model_id, n_prompt, 0, started.elapsed().as_secs_f64());
         let (Some((&pointer, markers)), Some((q_row, o_rows))) = (d.positions.split_last(), d.rows.split_last()) else {
             return Err(fail("no decision rows"));
         };

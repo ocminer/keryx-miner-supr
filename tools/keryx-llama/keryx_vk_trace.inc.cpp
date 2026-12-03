@@ -5,7 +5,19 @@
 
 struct KeryxVkTrace {
     uint32_t max_ctx = 0;
+    // Tokens fed per traced step: 8, or 64 for a model without recurrent layers (set when the
+    // trace is configured). A product costs little more for 64 tokens than for 8 (per-node work
+    // dominates), so wide steps read a prompt about three times faster. Models with recurrent
+    // layers keep steps of 8: their per-token state updates gain little, and their record slots
+    // hold 8 tokens (VK_KERYX_REC_TOKENS).
     uint32_t physical_batch = 8;
+    // Recurrent layers checkpoint their state every `rec_interval` positions (0: none): a step
+    // may end a checkpoint interval but not cross one.
+    uint32_t rec_interval = 0;
+    uint32_t room(uint32_t pos, uint32_t boundary) const {
+        const uint32_t r = boundary - pos;
+        return rec_interval ? std::min(r, rec_interval - pos % rec_interval) : r;
+    }
     bool configured = false;
     bool sequence = false;
     int (*after_batch)(void*, uint32_t) = nullptr;
@@ -46,7 +58,7 @@ static int keryx_vk_trace_context(KeryxLlama* h) {
     if (h->ctx) { llama_free(h->ctx); h->ctx = nullptr; }
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = h->trace->max_ctx;
-    cp.n_batch = cp.n_ubatch = 8;
+    cp.n_batch = cp.n_ubatch = std::max(8u, h->trace->physical_batch);
     cp.n_seq_max = 1;
     cp.n_threads = cp.n_threads_batch = 4;
     cp.type_k = cp.type_v = GGML_TYPE_Q8_0;
@@ -67,6 +79,18 @@ static int keryx_vk_trace_context(KeryxLlama* h) {
     return 0;
 }
 
+// Tokens of the traced step that starts at `pos` and may run to `boundary`: the widest of the
+// step sizes that fits. The layout is a function of the position and the prompt length alone, so
+// a replay feeds exactly the steps of the first evaluation (kernels differ with the width of a
+// step in their last bits, and a replay has to reproduce the committed leaves exactly). Few
+// sizes, because every width of a product kernel is a pipeline of its own.
+static uint32_t keryx_vk_step(uint32_t physical, uint32_t room) {
+    if (physical <= 8) return std::min(physical, room);
+    for (uint32_t n : {64u, 16u, 8u})
+        if (n <= physical && n <= room) return n;
+    return room;
+}
+
 static int keryx_vk_trace_feed(KeryxLlama* h, const int32_t* tokens, uint32_t start,
                               uint32_t count, uint32_t n_prompt) {
     uint32_t consumed = 0;
@@ -74,7 +98,7 @@ static int keryx_vk_trace_feed(KeryxLlama* h, const int32_t* tokens, uint32_t st
         const uint32_t pos = start + consumed;
         const uint32_t declared = pos < n_prompt ? std::min(512u, n_prompt - pos / 512u * 512u) : 1u;
         const uint32_t boundary = pos < n_prompt ? std::min(n_prompt, (pos / 512u + 1) * 512u) : pos + 1;
-        const uint32_t n = std::min({h->trace->physical_batch, count - consumed, boundary - pos});
+        const uint32_t n = std::min(keryx_vk_step(h->trace->physical_batch, h->trace->room(pos, boundary)), count - consumed);
         if (!n || ggml_backend_vk_keryx_trace_ubatch_as(h->gpu, pos, n, declared) != 0)
             return keryx_vk_fail(h, "Vulkan trace batch refused");
         llama_batch batch = llama_batch_init(n, 0, 1);
@@ -118,7 +142,13 @@ static int keryx_vk_trace_feed(KeryxLlama* h, const int32_t* tokens, uint32_t st
 static int keryx_vk_replay_to(KeryxLlama* h, const int32_t* tokens, uint32_t n_tokens,
                              uint32_t n_prompt, uint32_t last) {
     if (!n_prompt || n_prompt > n_tokens || last >= n_tokens) return -1;
-    const uint32_t prompt_end = last < n_prompt ? std::min(n_prompt, (last / 8u + 1u) * 8u) : n_prompt;
+    // The prompt is fed in the steps of the first evaluation, up to the end of the one holding `last`.
+    uint32_t prompt_end = n_prompt;
+    for (uint32_t pos = 0; last < n_prompt && pos < n_prompt;) {
+        const uint32_t boundary = std::min(n_prompt, (pos / 512u + 1) * 512u);
+        pos += keryx_vk_step(h->trace->physical_batch, h->trace->room(pos, boundary));
+        if (pos > last) { prompt_end = pos; break; }
+    }
     int rc = keryx_vk_trace_feed(h, tokens, 0, prompt_end, n_prompt);
     if (rc != 0) return rc;
     for (uint32_t p = n_prompt; p <= last; ++p) {
@@ -150,7 +180,7 @@ extern "C" {
 // keryx_llama_last_logits; decision models with a pointer head trace every position as an output.
 // 3 = keryx_llama_vk_sequence_windowed and keryx_llama_vk_sequence_state_range (cache rows read in
 // slices, sliding-window layers keep only their window).
-int keryx_llama_vk_trace_abi() { return 3; }
+int keryx_llama_vk_trace_abi() { return 4; }
 const char* keryx_llama_last_error() { return keryx_vk_trace_error.c_str(); }
 
 // Identity comes from the physical device owning the model, not an OpenCL or
@@ -190,6 +220,14 @@ int keryx_llama_trace_configure(KeryxLlama* h, const void* manifest, size_t mani
         char arch[64] = {};
         if (llama_model_meta_val_str(h->model, "general.architecture", arch, sizeof(arch)) > 0 && strcmp(arch, "kimi-linear") == 0)
             h->trace->physical_batch = 1;
+        else if (!llama_model_is_recurrent(h->model) && !llama_model_is_hybrid(h->model) && !keryx_vk_is_decision_model(h->model))
+            h->trace->physical_batch = 64;
+        if (const char* wide = getenv("KERYX_VK_TRACE_BATCH")) {
+            // Diagnostics: tokens fed per traced step (the declared batch is unaffected). Answers
+            // can only be replayed with the step width they were given with.
+            const long n = strtol(wide, nullptr, 10);
+            if (n >= 1 && n <= 64) h->trace->physical_batch = (uint32_t)n;
+        }
         if (keryx_vk_is_decision_model(h->model)) {
             llama_token t[4];
             const int k = llama_tokenize(llama_model_get_vocab(h->model), "<|box_end|>", 11, t, 4, false, true);
@@ -238,6 +276,7 @@ int keryx_llama_vk_sequence_configure(KeryxLlama* h, uint32_t layers, uint32_t h
     int rc = ggml_backend_vk_keryx_lse_configure(h->gpu, layers, heads);
     if (!rc) rc = ggml_backend_vk_keryx_recur_configure(h->gpu, recurrent, n_recur, interval);
     h->trace->sequence = !rc && (layers || n_recur);
+    h->trace->rec_interval = (!rc && n_recur) ? interval : 0;
     return rc ? keryx_vk_fail(h, "Vulkan sequence configuration failed") : 0;
 } catch (const std::exception& e) {
     keryx_vk_trace_error = std::string("Vulkan trace operation failed: ") + e.what();

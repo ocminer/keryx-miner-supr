@@ -17,6 +17,8 @@ pub enum DeferredReason {
     ProbeBusy,
     HostLoadBusy,
     RetryBackoff,
+    /// The card would answer after the request's answer window (see `crate::deadline`).
+    Deadline,
 }
 
 impl std::fmt::Display for DeferredReason {
@@ -30,6 +32,7 @@ impl std::fmt::Display for DeferredReason {
             Self::ProbeBusy => "this model/GPU probe is already in progress",
             Self::HostLoadBusy => "another model operation owns the low-RAM staging permit",
             Self::RetryBackoff => "failed route is waiting for its next recovery probe",
+            Self::Deadline => "the request cannot be answered within its window on this card",
         })
     }
 }
