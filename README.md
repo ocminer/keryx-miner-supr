@@ -12,9 +12,7 @@ mines the current lineup as v0.16.9 and downloads its tier's H18 model in the
 background; at the gate each NVIDIA card swaps model without a restart. Linux
 NVIDIA (modern and legacy) supports H18. AMD cards mine until the gate and then
 stop: H18 is not supported on AMD in this version.
-<!-- TODO release: confirm AMD behaviour at the gate -->
-Windows NVIDIA is built from the same source.
-<!-- TODO release: Windows/CI status -->
+Windows NVIDIA is built by CI from the same source; H18 was not run on Windows hardware.
 [H18 lineup, switch and validation details](docs/H18.md).
 
 **v0.16.0 H16 upgrade:** compatible with keryx-node **v1.6.7**. Normal mining
@@ -297,7 +295,6 @@ known buffer-address driver hang. These cards are not qualified for H15 mining b
 **AMD and H18.** H18 is not supported on AMD cards in this version. They mine the current lineup
 until the H18 gate (mainnet DAA 171,205,000) and then stop; the H18 decision models (tiers 0 and 1)
 are refused on this backend. See [docs/H18.md](docs/H18.md).
-<!-- TODO release: confirm AMD behaviour at the gate -->
 
 The earlier v4 measurements below are historical and are **not H15 hashrates**: RX 7600 XT
 0.58 MH/s, RX 7900 XTX 1.44 MH/s and MI50 0.96 MH/s with shared Vulkan weights.
@@ -532,7 +529,6 @@ possession tree, so both models of the tier are on disk until the gate. This nee
 directory and network access; a shared, read-only or offline model directory must have the H18
 model placed there before the gate. NVIDIA cards switch over in place at the gate. AMD cards mine
 until the gate and then stop: H18 is not supported on AMD in this version.
-<!-- TODO release: confirm AMD behaviour at the gate -->
 Details: [docs/H18.md](docs/H18.md).
 
 The tier flags are stable, but retired models are no longer mineable. The current models carry

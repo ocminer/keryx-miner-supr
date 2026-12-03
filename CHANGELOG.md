@@ -56,11 +56,11 @@ upstream. Pools may refuse older versions from the gate.
 Platform status:
 
 - Linux NVIDIA, modern and legacy lines: H18 supported.
-- Windows NVIDIA: built from the same source.
-  <!-- TODO release: Windows/CI status -->
+- Windows NVIDIA: built and tested by CI from the same source; H18 was not run
+  on Windows hardware.
 - AMD (Vulkan/OpenCL line): H18 is **not supported in this version**. AMD
   cards mine until the gate and then stop. Decision models are refused on this
-  backend. <!-- TODO release: confirm AMD behaviour at the gate -->
+  backend.
 - macOS: no H18 mining, as before for H15/H16.
 
 Tested on real cards with the gate simulated on an isolated test setup. These
@@ -72,8 +72,8 @@ lineup was mined on a public pool with accepted shares. t4 used about 31.4 GB
 of VRAM, so nothing else fits on a 32 GB card running it. t5–t7 were not run;
 no such hardware was available.
 
-Unit tests in the NVIDIA configuration: 172 library, 156 binary, 1 integration
-and 265 verifier-library tests pass. <!-- TODO release: test counts -->
+Unit tests in the NVIDIA configuration: 174 library, 156 binary, 1 integration
+and 265 verifier-library tests pass.
 
 No hashrate change is claimed. Details: [docs/H18.md](docs/H18.md).
 
