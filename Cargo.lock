@@ -1920,7 +1920,7 @@ dependencies = [
 
 [[package]]
 name = "keryx-miner-supr"
-version = "0.16.9"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "async-trait",
