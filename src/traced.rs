@@ -156,6 +156,7 @@ pub fn patch_set_hash() -> [u8; 32] {
         &include_bytes!("../tools/keryx-llama/vulkan-patches/0010-bounded-buffer-writes.patch")[..],
         &include_bytes!("../tools/keryx-llama/vulkan-patches/0011-split-ffn-and-iq4-nl-products.patch")[..],
         &include_bytes!("../tools/keryx-llama/vulkan-patches/0012-sequence-state-of-a-position-range.patch")[..],
+        &include_bytes!("../tools/keryx-llama/vulkan-patches/0013-recurrent-records-rounded-to-nearest-half.patch")[..],
         &include_bytes!("../tools/keryx-llama/keryx_vk_trace.inc.cpp")[..],
         &include_bytes!("vulkan_trace_seq.rs")[..],
     ] {
@@ -951,6 +952,7 @@ mod engine {
         }
         let extra = extra_self_check_seeds();
         let mut node_refused = 0usize;
+        let mut chat_failed: Vec<String> = Vec::new();
         for (i, seed) in extra.iter().enumerate() {
             match open_pieces(gguf, gpu, &m, &pctx, &trace, seed, &request_hash, [0u8; 32], index.get(), None) {
                 Ok(_) => {}
@@ -962,6 +964,10 @@ mod engine {
                     node_refused += 1;
                     log::warn!("Trace '{}': extra seed {i} draws a last-layer split-FFN site the node's verifier refuses ({e})", spec.name);
                 }
+                Err(e) if std::env::var("KERYX_TRACE_SELF_CHECK_KEEP_GOING").is_ok_and(|v| v.trim() == "1") => {
+                    log::warn!("Trace '{}': extra seed {i} FAILS on GPU {}: {e}", spec.name, gpu);
+                    chat_failed.push(format!("{i}: {e}"));
+                }
                 Err(e) => return Err(format!("extra seed {i}: {e}")),
             }
             if (i + 1) % 25 == 0 || i + 1 == extra.len() {
@@ -970,6 +976,9 @@ mod engine {
                     spec.name, i + 1, extra.len(), gpu, node_refused
                 );
             }
+        }
+        if !chat_failed.is_empty() {
+            return Err(format!("{} of {} extra seeds failed, first {}", chat_failed.len(), extra.len(), chat_failed[0]));
         }
         Ok(())
     }
@@ -1039,15 +1048,30 @@ mod engine {
                 .map_err(|e| format!("decision point ({e:?})"))?;
         }
         let extra = extra_self_check_seeds();
+        // `KERYX_TRACE_SELF_CHECK_KEEP_GOING=1`: count failing seeds instead of stopping at the
+        // first (qualification statistics); the check still fails at the end if any failed.
+        let keep_going = std::env::var("KERYX_TRACE_SELF_CHECK_KEEP_GOING").is_ok_and(|v| v.trim() == "1");
+        let mut failed: Vec<String> = Vec::new();
         for (i, seed) in extra.iter().enumerate() {
-            let bodies = open_pieces(gguf, gpu, &m, &pctx, &trace, seed, &request_hash, [0u8; 32], index.get(), Some(dctx))
-                .map_err(|e| format!("extra seed {i}: {e}"))?;
-            let body = bodies.get(bodies.len().wrapping_sub(2)).and_then(|b| DecisionOpening::decode(b)).ok_or("no decision piece")?;
-            verify_decision_opening(&tier_ctx, &ctx, &dctx, &trace.record.response_ctx(), seed, &answer_root, &body)
-                .map_err(|e| format!("extra seed {i}: decision point ({e:?})"))?;
-            if (i + 1) % 25 == 0 || i + 1 == extra.len() {
-                log::info!("Trace '{}': {} of {} extra self-check seeds passed on GPU {}", spec.name, i + 1, extra.len(), gpu);
+            let one = (|| -> Result<(), String> {
+                let bodies = open_pieces(gguf, gpu, &m, &pctx, &trace, seed, &request_hash, [0u8; 32], index.get(), Some(dctx))?;
+                let body = bodies.get(bodies.len().wrapping_sub(2)).and_then(|b| DecisionOpening::decode(b)).ok_or("no decision piece")?;
+                verify_decision_opening(&tier_ctx, &ctx, &dctx, &trace.record.response_ctx(), seed, &answer_root, &body)
+                    .map_err(|e| format!("decision point ({e:?})"))
+            })();
+            if let Err(e) = one {
+                if !keep_going {
+                    return Err(format!("extra seed {i}: {e}"));
+                }
+                log::warn!("Trace '{}': extra seed {i} FAILS on GPU {}: {e}", spec.name, gpu);
+                failed.push(format!("{i}: {e}"));
             }
+            if (i + 1) % 25 == 0 || i + 1 == extra.len() {
+                log::info!("Trace '{}': {} of {} extra self-check seeds done on GPU {} ({} failed)", spec.name, i + 1, extra.len(), gpu, failed.len());
+            }
+        }
+        if !failed.is_empty() {
+            return Err(format!("{} of {} extra seeds failed, first {}", failed.len(), extra.len(), failed[0]));
         }
         Ok(())
     }

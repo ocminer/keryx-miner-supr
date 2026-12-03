@@ -1,3 +1,42 @@
+# Keryx Miner Supr v0.18.2 — upstream v0.6.3 fixes, H18 tier t2 on AMD
+
+**Recommended for every rig before the H18 gate** (mainnet DAA 171,205,000,
+expected Saturday 2026-12-05 around 14:00 UTC).
+
+All cards — the four fixes of upstream keryx-miner
+[v0.6.3](https://github.com/Keryx-Labs/keryx-miner/releases/tag/v0.6.3-PoM):
+
+- A share proof is built with the model that was walked when the nonce was
+  found, also when the proof is built after the card has changed model at the
+  gate.
+- The mining model never moves back across a gate. A late job below a gate the
+  miner has already crossed is skipped instead of unloading and reloading
+  models.
+- At a gate the old walk is dropped and its VRAM is back before the next model
+  loads.
+- Pool mining refuses the requests solo mining refuses: untraced requests, and
+  traced requests without attention.
+
+AMD cards:
+
+- H18 tier **t2 (Gemma-4-26B-A4B, 16 GB class)** is mined and served: mining,
+  chat requests and their audit openings. AMD now serves t0, t1 and t2; a card
+  on a higher tier mines t2, or t1 when it has less than @@T2MIN@@ of VRAM.
+- The attention cache rows that audits need are read while a request runs.
+  Sliding-window layers keep only their window, which saves about 3 GB of VRAM
+  at the 32k context of t2.
+- The AMD engine library changed again (trace ABI 3). Install the complete
+  package; answers given with an earlier AMD engine cannot be replayed.
+
+New for qualification runs: `KERYX_TRACE_SELF_CHECK_EXTRA=<n>` verifies `n`
+more audit draws in the start-up self-check (off by default).
+
+Known, outside the miner: keryx-node v1.6.9 refuses residual audit draws on
+the expert and dense sites of the last layer of the t2 model, on every
+vendor. That is about 3 of 4,095 audits of a t2 answer. Reported upstream.
+
+@@TESTED@@
+
 # Keryx Miner Supr v0.18.1 — H18 on AMD cards (t0 and t1)
 
 v0.18.0 stops AMD cards at the H18 gate. v0.18.1 lets them mine it. NVIDIA

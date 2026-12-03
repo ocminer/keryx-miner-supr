@@ -1,0 +1,55 @@
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/keryx_rec.comp b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_rec.comp
+index dde23a9..9cfc835 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/keryx_rec.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_rec.comp
+@@ -41,6 +41,31 @@ layout(push_constant) uniform parameter {
+     uint t_stride;
+ } p;
+ 
++// `x` rounded to the nearest half-precision value, ties to even (the verifier's `f16::round`).
++// packHalf2x16 leaves the rounding to the driver, and some truncate subnormal results; a value
++// that is already a half packs exactly on every driver.
++float keryx_round_f16(float x) {
++    const uint b = floatBitsToUint(x);
++    const int e = int((b >> 23) & 0xFFu) - 112;  // half exponent
++    if (e >= 31) {
++        return uintBitsToFloat((b & 0x80000000u) | 0x7F800000u);
++    }
++    if (e <= 0) {
++        // Subnormal halves: steps of 2^-24.
++        return roundEven(x * 16777216.0) / 16777216.0;
++    }
++    const uint rest = b & 0x1FFFu;
++    uint r = b & ~0x1FFFu;
++    if (rest > 0x1000u || (rest == 0x1000u && (b & 0x2000u) != 0u)) {
++        r += 0x2000u;
++    }
++    return uintBitsToFloat(r);
++}
++
++uint keryx_pack_f16(float a, float b) {
++    return packHalf2x16(vec2(keryx_round_f16(a), keryx_round_f16(b)));
++}
++
+ void main() {
+     const uint h = gl_WorkGroupID.x;
+     const uint t = gl_WorkGroupID.y;
+@@ -53,13 +78,13 @@ void main() {
+     const uint base = p.out_off + (h * p.t_stride + t) * p.rec_words;
+     const uint half_s = p.S / 2;
+     for (uint i = gl_LocalInvocationID.x; i < half_s; i += 64) {
+-        r[base + i]              = packHalf2x16(vec2(q[qb + 2 * i], q[qb + 2 * i + 1]));
+-        r[base + half_s + i]     = packHalf2x16(vec2(k[kb + 2 * i], k[kb + 2 * i + 1]));
+-        r[base + 2 * half_s + i] = packHalf2x16(vec2(v[vb + 2 * i], v[vb + 2 * i + 1]));
+-        r[base + 3 * half_s + i] = packHalf2x16(vec2(o[ob + 2 * i], o[ob + 2 * i + 1]));
++        r[base + i]              = keryx_pack_f16(q[qb + 2 * i], q[qb + 2 * i + 1]);
++        r[base + half_s + i]     = keryx_pack_f16(k[kb + 2 * i], k[kb + 2 * i + 1]);
++        r[base + 2 * half_s + i] = keryx_pack_f16(v[vb + 2 * i], v[vb + 2 * i + 1]);
++        r[base + 3 * half_s + i] = keryx_pack_f16(o[ob + 2 * i], o[ob + 2 * i + 1]);
+         if (p.kda != 0) {
+             const uint gi = p.g_off + gb * p.S + 2 * i;
+-            r[base + 2 * p.S + 1 + i] = packHalf2x16(vec2(g[gi], g[gi + 1]));
++            r[base + 2 * p.S + 1 + i] = keryx_pack_f16(g[gi], g[gi + 1]);
+         }
+     }
+     if (gl_LocalInvocationID.x == 0) {
