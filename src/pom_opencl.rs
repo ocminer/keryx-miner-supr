@@ -2189,6 +2189,44 @@ pub fn ensure_installed() {
     }
 }
 
+/// Short operator-facing status while H18 keeps this build from mining (hashrate line).
+pub const H18_UNSUPPORTED_STATUS: &str = "H18 is not supported on AMD cards in this version — not mining. \
+     Update the miner when a version with AMD H18 support is released.";
+
+/// Latched once a job at/after the H18 gate has been seen.
+static H18_AT_GATE: AtomicBool = AtomicBool::new(false);
+
+/// H18 on AMD: no H18 model runs on this build's inference engine, so nothing may be mined from
+/// the gate on. `Some(reason)` when the job at `daa` must not be mined (or nothing was staged at
+/// startup because the H18 lineup was due). The first job at/after the gate says so once and
+/// retires the old model from the announced set — bookkeeping only, no model is loaded.
+pub fn h18_stop(daa: u64) -> Option<&'static str> {
+    use crate::models::H18Unsupported;
+    let gate = crate::pom::h18_activation_daa();
+    match crate::models::h18_unsupported_state(crate::models::stage_post_h18(), Some(daa), gate) {
+        H18Unsupported::Mining => None,
+        H18Unsupported::NotStaged => Some("H18 is not supported on AMD cards in this version — nothing staged"),
+        H18Unsupported::StoppedAtGate => {
+            if !H18_AT_GATE.swap(true, Ordering::Relaxed) {
+                log::error!(
+                    "PoM[opencl]: DAA {daa} is at/after the H18 gate (DAA {gate}). H18 is not supported on AMD \
+                     cards in this version — mining on this rig's AMD cards has stopped at the gate. Update the \
+                     miner when a version with AMD H18 support is released."
+                );
+                if let Some((model_id, _, _)) = TIER.lock().ok().and_then(|g| g.clone()) {
+                    crate::slm::retire_model_at_era_gate(&model_id);
+                }
+            }
+            Some("H18 is not supported on AMD cards in this version — mining stopped at the gate")
+        }
+    }
+}
+
+/// Whether H18 currently keeps this build from mining (see [`h18_stop`]).
+pub fn h18_stopped() -> bool {
+    crate::models::stage_post_h18() || H18_AT_GATE.load(Ordering::Relaxed)
+}
+
 /// PoM v4 (v0.11.0) grind on THIS thread's bound GPU: the D=32 int8 matrix-state walk on the
 /// resident blob. Returns the lowest winning nonce; the caller rebuilds the witness host-side
 /// (byte-exact CPU re-walk in `pow::generate_block_if_pom`), so a kernel false-positive is silently
@@ -2229,7 +2267,11 @@ pub fn mine_v4(
     // The tier lineup is per block: past the H14 gate the tier-3 model is Qwen3.8-27B, and a walk
     // over the previous model can only yield proofs the node rejects. The OpenCL tier is
     // process-wide and resident, so pause instead of grinding dead work; a restart stages the
-    // era-correct model (already prefetched in the background).
+    // era-correct model (already prefetched in the background). H18 is different: this build runs
+    // no H18 model at all, so it stops at that gate with its own message and no restart advice.
+    if let Some(reason) = h18_stop(daa) {
+        return Err(crate::pom::GrindError::Paused(reason));
+    }
     if let Some((model_id, _, _)) = TIER.lock().ok().and_then(|g| g.clone()) {
         if crate::models::pom_tier_index(&model_id, daa).is_none() {
             static WARNED: AtomicBool = AtomicBool::new(false);

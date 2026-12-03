@@ -3113,6 +3113,27 @@ pub fn swap_era_model(old: &[u8; 32], new: &'static ModelSpec) {
     });
 }
 
+/// Retire-only half of an era gate, for a backend that serves no model of the next lineup (the
+/// AMD/OpenCL build at H18): the same bookkeeping `swap_era_model` does for the old model — out of
+/// ai:cap and `mining.declare_capabilities`, route proofs and failover override dropped, warmer
+/// stopped — WITHOUT registering, staging or loading a successor. Idempotent.
+#[cfg(feature = "pom-opencl")]
+pub fn retire_model_at_era_gate(old: &[u8; 32]) {
+    let first = era_retired().write().map(|mut s| s.insert(*old)).unwrap_or(false);
+    if !first {
+        return;
+    }
+    clear_self_test(old);
+    if let Ok(mut overrides) = inference_gpu_overrides().write() {
+        overrides.remove(old);
+    }
+    mark_model_unavailable(old, "retired_at_era_gate");
+    log::info!(
+        "OPoI: era gate — model {:.8} retired; this build serves no model of the next lineup.",
+        hex::encode(old)
+    );
+}
+
 /// Keep (re)trying to stage an era model the miner will need at a gate, in the background. One
 /// retry loop per model per process.
 pub fn ensure_era_prefetch(spec: &'static ModelSpec) {
@@ -3192,6 +3213,23 @@ mod era_swap_tests {
         // Swap back (pre-gate block after an early post-gate staging).
         let back = lineup_with_era_model(&[&QWEN3_8_27B], &QWEN3_8_27B.model_id, &QWEN3_6_27B);
         assert_eq!(back.iter().map(|s| s.name).collect::<Vec<_>>(), ["qwen3.6-27b"]);
+    }
+
+    /// AMD/OpenCL at H18: the old model leaves the announced set and nothing replaces it.
+    #[cfg(feature = "pom-opencl")]
+    #[test]
+    fn retire_only_gate_withdraws_the_model_and_adds_none() {
+        let id = [0xE8u8; 32];
+        let lineup_before = SUPPORTED_SPECS.read().unwrap().len();
+        assert!(!is_era_retired(&id));
+        retire_model_at_era_gate(&id);
+        retire_model_at_era_gate(&id); // idempotent
+        assert!(is_era_retired(&id));
+        assert!(model_is_unavailable(&id));
+        assert!(!loaded_model_ids().contains(&id));
+        assert!(!serveable_model_ids().contains(&id));
+        assert_eq!(probe_exact_inference_route(&id, 0), SelfTestOutcome::Deferred(DeferredReason::ModelNotRegistered));
+        assert_eq!(SUPPORTED_SPECS.read().unwrap().len(), lineup_before);
     }
 
     #[test]

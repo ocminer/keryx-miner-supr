@@ -1474,11 +1474,41 @@ async fn run() -> Result<(), Error> {
     // tier 3 = Qwen3.8-27B) — matching `Tier::pom_spec()`. The per-block truth is the job DAA: a
     // CUDA card hot-swaps its tier model at the crossing (pom_gpu::advance_era_model_if_due).
     let lineup_daa = keryx_miner::models::staging_daa();
-    if keryx_miner::models::stage_post_h18() {
+    // AMD/OpenCL: no H18 model runs on this build's inference engine. When startup would stage the
+    // H18 lineup, stage, download and load NOTHING — the PoM side idles like any tier that cannot
+    // be mined (empty lineup, no mining tier registered). Always false on the other builds.
+    let h18_refused = cfg!(feature = "pom-opencl")
+        && keryx_miner::models::h18_unsupported_state(
+            keryx_miner::models::stage_post_h18(),
+            None,
+            keryx_miner::pom::h18_activation_daa(),
+        ) == keryx_miner::models::H18Unsupported::NotStaged;
+    if h18_refused {
+        error!(
+            "H18 (active from DAA {}) is not supported on AMD cards in this version — no model is staged, \
+             downloaded or loaded and this miner does not mine on AMD cards. Update the miner when a version \
+             with AMD H18 support is released.",
+            keryx_miner::pom::h18_activation_daa()
+        );
+    } else if keryx_miner::models::stage_post_h18() {
         info!("H18: staging the H18 lineup (eight tiers, t0 Kev-4B .. t7 DeepSeek-V4.1-Flash); every job is still mined by its own DAA.");
     } else if keryx_miner::models::stage_post_h14() {
         let h18 = keryx_miner::pom::h18_activation_daa();
         if h18 != u64::MAX {
+            #[cfg(feature = "pom-opencl")]
+            info!(
+                "H18: this AMD build mines the current lineup until DAA {} and stops there — H18 is not \
+                 supported on AMD cards in this version. Update the miner when a version with AMD H18 \
+                 support is released.",
+                h18
+            );
+            #[cfg(all(target_os = "macos", feature = "pom-metal", not(feature = "pom-opencl")))]
+            info!(
+                "H18: staging the current lineup; the lineup changes at DAA {} — no H18 mining on macOS in \
+                 this version.",
+                h18
+            );
+            #[cfg(not(any(feature = "pom-opencl", all(target_os = "macos", feature = "pom-metal"))))]
             info!(
                 "H18: staging the current lineup; every card switches to its H18 model in place at DAA {} \
                  (prefetched in the background, no restart needed on NVIDIA).",
@@ -1515,8 +1545,11 @@ async fn run() -> Result<(), Error> {
     } else {
         info!("H16: context-pad rules follow each job's DAA; switching at DAA {} (200 MiB less per tier).", h16_gate);
     }
-    let specs_all = keryx_miner::models::specs_for(lineup_daa, tier);
-    let specs_v2 = if tier_forced {
+    let specs_all: &'static [&'static keryx_miner::models::ModelSpec] =
+        if h18_refused { &[] } else { keryx_miner::models::specs_for(lineup_daa, tier) };
+    let specs_v2 = if h18_refused {
+        specs_all
+    } else if tier_forced {
         info!("--force-model: VRAM capability gate skipped for the forced model — it will load regardless of fit (may OOM an undersized card).");
         specs_all
     } else {
@@ -1580,6 +1613,14 @@ async fn run() -> Result<(), Error> {
         let mut v: Vec<&'static keryx_miner::models::ModelSpec> = Vec::new();
         for t in tiers {
             for s in keryx_miner::models::pom_models_all_eras(t) {
+                // AMD/OpenCL cannot use any H18 model in this version: no multi-GB background
+                // download and no possession-tree pre-build for one (and nothing at all once the
+                // H18 lineup is refused at startup).
+                if cfg!(feature = "pom-opencl")
+                    && (h18_refused || keryx_miner::models::H18_LINEUP.iter().any(|m| m.model_id == s.model_id))
+                {
+                    continue;
+                }
                 if !specs_v2.iter().any(|x| x.model_id == s.model_id) && !v.iter().any(|x| x.model_id == s.model_id) {
                     v.push(s);
                 }
@@ -1593,8 +1634,13 @@ async fn run() -> Result<(), Error> {
             era_extra.iter().map(|s| s.name).collect::<Vec<_>>().join(", ")
         );
     }
-    info!("Prefetching model files in the background — PoW stays OPoI-gated until they're ready…");
+    if !h18_refused {
+        info!("Prefetching model files in the background — PoW stays OPoI-gated until they're ready…");
+    }
     tokio::spawn(async move {
+        if h18_refused {
+            return; // AMD at H18: nothing to stage.
+        }
         // The MINING-TIER model FIRST and on its own — its possession index is what mining needs.
         // The big inference tiers must NOT fill a small disk (HiveOS system SSD) before it lands.
         // NOTE: filter_specs_by_vram SKIPS the VRAM gate when the VRAM query fails (e.g. nvidia-smi
@@ -2067,6 +2113,12 @@ async fn run() -> Result<(), Error> {
                     None => continue, // client not connected yet
                 };
                 let acc = stats.accepted.load(std::sync::atomic::Ordering::SeqCst);
+                // AMD stopped at the H18 gate on purpose: no accepted shares is the expected state,
+                // not a wedge — a relaunch could not mine either.
+                #[cfg(feature = "pom-opencl")]
+                if keryx_miner::pom_opencl::h18_stopped() {
+                    continue;
+                }
                 if acc > last_acc {
                     last_acc = acc;
                     last_change = Instant::now();

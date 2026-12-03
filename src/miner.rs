@@ -917,6 +917,13 @@ impl MinerManager {
                         // per-GPU via thread-local binding.
                         #[cfg(feature = "pom-opencl")]
                         let grind = {
+                            // H18 is not supported on AMD cards in this version: from the gate on
+                            // (or when nothing was staged at startup) do not install, load or
+                            // retry anything — idle honestly. `h18_stop` reports it once.
+                            if pom_driver::h18_stop(daa).is_some() {
+                                std::thread::sleep(std::time::Duration::from_millis(1000));
+                                continue;
+                            }
                             if !pom_driver::is_installed() {
                                 if let Some(new_cmd) = block_channel.get_changed()? {
                                     state = match new_cmd {
@@ -1370,7 +1377,21 @@ impl MinerManager {
                     false
                 }
             };
-            let stall_or_prep: &str = if preparing {
+            // AMD at H18: not preparing and not stalled — say what it is (false on other builds).
+            #[cfg(feature = "pom-opencl")]
+            let h18_stopped = keryx_miner::pom_opencl::h18_stopped();
+            #[cfg(not(feature = "pom-opencl"))]
+            let h18_stopped = false;
+            let stall_or_prep: &str = if h18_stopped {
+                #[cfg(feature = "pom-opencl")]
+                {
+                    keryx_miner::pom_opencl::H18_UNSUPPORTED_STATUS
+                }
+                #[cfg(not(feature = "pom-opencl"))]
+                {
+                    ""
+                }
+            } else if preparing {
                 if keryx_miner::slm::is_downloading() {
                     "still downloading the model (one-time first-run setup) — mining starts automatically when done, this is NOT a stall"
                 } else if keryx_miner::slm::loaded_model_ids().is_empty() {

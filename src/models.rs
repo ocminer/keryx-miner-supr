@@ -717,12 +717,39 @@ fn stage_post_h18_at(now: u64, forced: Option<&str>, gate_is_mainnet: bool) -> b
 pub fn stage_post_h18() -> bool {
     static CELL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CELL.get_or_init(|| {
-        stage_post_h18_at(
-            now_unix(),
-            std::env::var("KERYX_H18_STAGE").ok().as_deref(),
-            crate::pom::h18_activation_daa() == crate::pom::H18_ACTIVATION_DAA,
-        )
+        // A backend without H18 support never stages the H18 lineup by the clock: it stages the
+        // current lineup and lets the first job's DAA decide, so a start between the estimate and
+        // the real gate still mines the remaining pre-gate blocks.
+        let by_clock = !cfg!(any(feature = "pom-opencl", all(target_os = "macos", feature = "pom-metal")))
+            && crate::pom::h18_activation_daa() == crate::pom::H18_ACTIVATION_DAA;
+        stage_post_h18_at(now_unix(), std::env::var("KERYX_H18_STAGE").ok().as_deref(), by_clock)
     })
+}
+
+/// What a backend WITHOUT H18 support does about the H18 lineup — the AMD/OpenCL build in this
+/// version: its inference engine runs no H18 model, so nothing of that lineup may be staged,
+/// loaded, mined or announced there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum H18Unsupported {
+    /// The pre-gate lineup is staged and the job (if any) is below the gate: mine as before.
+    Mining,
+    /// The job is at/after the gate: mining has stopped there and the old model is retired.
+    StoppedAtGate,
+    /// Startup would stage the H18 lineup: nothing is staged, downloaded, loaded or mined.
+    NotStaged,
+}
+
+/// Pure decision behind [`H18Unsupported`]: `stage_post_h18` is the startup staging choice
+/// (`stage_post_h18()`), `job_daa` the DAA of the job at hand (`None` before any job) and `gate`
+/// `crate::pom::h18_activation_daa()` (`u64::MAX` = not scheduled, never stops).
+pub fn h18_unsupported_state(stage_post_h18: bool, job_daa: Option<u64>, gate: u64) -> H18Unsupported {
+    if stage_post_h18 {
+        H18Unsupported::NotStaged
+    } else if gate != u64::MAX && job_daa.is_some_and(|daa| daa >= gate) {
+        H18Unsupported::StoppedAtGate
+    } else {
+        H18Unsupported::Mining
+    }
 }
 
 /// The DAA whose lineup startup staging uses: the H18 gate once `stage_post_h18()`, else the H14
@@ -1277,6 +1304,27 @@ mod tests {
         assert!(stage_post_h14_at(eta + 1, Some("bogus"), false));
         // 2026-10-09T14:00:00Z
         assert_eq!(eta, 1_791_554_400);
+    }
+
+    /// A backend without H18 support mines the old lineup up to the gate, stops exactly there, and
+    /// stages nothing at all once startup would stage the H18 lineup.
+    #[test]
+    fn h18_unsupported_backend_states() {
+        use H18Unsupported::*;
+        let gate = 171_205_000u64;
+        assert_eq!(h18_unsupported_state(false, None, gate), Mining);
+        assert_eq!(h18_unsupported_state(false, Some(0), gate), Mining);
+        assert_eq!(h18_unsupported_state(false, Some(gate - 1), gate), Mining);
+        assert_eq!(h18_unsupported_state(false, Some(gate), gate), StoppedAtGate);
+        assert_eq!(h18_unsupported_state(false, Some(gate + 1), gate), StoppedAtGate);
+        assert_eq!(h18_unsupported_state(false, Some(u64::MAX), gate), StoppedAtGate);
+        // Startup staging of the H18 lineup wins whatever the job says (nothing was staged).
+        for daa in [None, Some(0), Some(gate - 1), Some(gate), Some(u64::MAX)] {
+            assert_eq!(h18_unsupported_state(true, daa, gate), NotStaged);
+        }
+        // Unscheduled gate: never stops.
+        assert_eq!(h18_unsupported_state(false, Some(u64::MAX), u64::MAX), Mining);
+        assert_eq!(h18_unsupported_state(false, None, u64::MAX), Mining);
     }
 
     /// Pre-gate staging is byte-identical to 0.13.4 and prefetches Qwen3.8 for `High`; once the
