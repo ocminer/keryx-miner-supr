@@ -414,7 +414,7 @@ mod tests {
         let lse: Vec<f32> = (0..n_pos * 4).map(|i| i as f32 * 0.5).collect();
         let leaves = seq_leaf_bytes(&spec, &cache, &lse, n_pos).unwrap();
         assert_eq!(leaves.len(), spec.n_leaves());
-        let layout = keryx_verifiable_inference::seq::SeqLayout { n_attn: 1, n_recur: 0, heads: 2 };
+        let layout = keryx_verifiable_inference::seq::SeqLayout { n_attn: 1, n_recur: 0, n_comp: 0, heads: 2 };
         for h in 0..2usize {
             let want_k: Vec<u8> = (0..n_pos).flat_map(|t| k[t * 2 * hb + h * hb..t * 2 * hb + (h + 1) * hb].to_vec()).collect();
             let want_v: Vec<u8> = (0..n_pos).flat_map(|t| v[t * 2 * hb + h * hb..t * 2 * hb + (h + 1) * hb].to_vec()).collect();
@@ -452,7 +452,7 @@ mod tests {
         spec.check().unwrap();
         assert_eq!(spec.record_len(), record_len(RECUR_GDA, 32));
         assert_eq!(spec.recur_rows(), vec![[0, 3, 0, 3, 32], [2, 3, 1, 3, 32]]);
-        let layout = SeqLayout { n_attn: 1, n_recur: 2, heads: 4 };
+        let layout = SeqLayout { n_attn: 1, n_recur: 2, n_comp: 0, heads: 4 };
         let sink = RecurSink::new(&spec, &[layout.checkpoint(1, 2).unwrap() as u32, layout.kcache(0, 0).unwrap() as u32]).unwrap();
         assert_eq!(sink.keep.len(), 1, "only recurrent leaves are kept");
         for slot in 0..2u64 {
