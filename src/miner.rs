@@ -917,9 +917,9 @@ impl MinerManager {
                         // per-GPU via thread-local binding.
                         #[cfg(feature = "pom-opencl")]
                         let grind = {
-                            // H18 is not supported on AMD cards in this version: from the gate on
-                            // (or when nothing was staged at startup) do not install, load or
-                            // retry anything — idle honestly. `h18_stop` reports it once.
+                            // The H18 gate on AMD: the resident model does not mine this job (the
+                            // process restarts into the H18 lineup, or the H18 model waits for the
+                            // gate) — do not install, load or retry anything, idle honestly.
                             if pom_driver::h18_stop(daa).is_some() {
                                 std::thread::sleep(std::time::Duration::from_millis(1000));
                                 continue;
@@ -1377,7 +1377,8 @@ impl MinerManager {
                     false
                 }
             };
-            // AMD at H18: not preparing and not stalled — say what it is (false on other builds).
+            // AMD at the H18 gate (restart due / waiting for it): not preparing and not stalled —
+            // say what it is (false on other builds).
             #[cfg(feature = "pom-opencl")]
             let h18_stopped = keryx_miner::pom_opencl::h18_stopped();
             #[cfg(not(feature = "pom-opencl"))]
@@ -1385,7 +1386,7 @@ impl MinerManager {
             let stall_or_prep: &str = if h18_stopped {
                 #[cfg(feature = "pom-opencl")]
                 {
-                    keryx_miner::pom_opencl::H18_UNSUPPORTED_STATUS
+                    keryx_miner::pom_opencl::h18_status()
                 }
                 #[cfg(not(feature = "pom-opencl"))]
                 {

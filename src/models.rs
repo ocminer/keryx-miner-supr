@@ -717,38 +717,66 @@ fn stage_post_h18_at(now: u64, forced: Option<&str>, gate_is_mainnet: bool) -> b
 pub fn stage_post_h18() -> bool {
     static CELL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CELL.get_or_init(|| {
-        // A backend without H18 support never stages the H18 lineup by the clock: it stages the
-        // current lineup and lets the first job's DAA decide, so a start between the estimate and
-        // the real gate still mines the remaining pre-gate blocks.
-        let by_clock = !cfg!(any(feature = "pom-opencl", all(target_os = "macos", feature = "pom-metal")))
+        // macOS/Metal has no H18 mining: it never stages the H18 lineup by the clock, stages the
+        // current lineup and lets the first job's DAA decide.
+        let by_clock = !cfg!(all(target_os = "macos", feature = "pom-metal"))
             && crate::pom::h18_activation_daa() == crate::pom::H18_ACTIVATION_DAA;
-        stage_post_h18_at(now_unix(), std::env::var("KERYX_H18_STAGE").ok().as_deref(), by_clock)
+        let forced = std::env::var("KERYX_H18_STAGE").ok();
+        // AMD/OpenCL holds one resident model per process and restarts itself at the gate
+        // (`pom_opencl`): the restarted process must stage the H18 lineup even when the gate came
+        // before its estimate, so a gate this rig has already seen in a job counts like the clock.
+        stage_post_h18_at(now_unix(), forced.as_deref(), by_clock)
+            || (forced.is_none() && cfg!(feature = "pom-opencl") && h18_gate_seen())
     })
 }
 
-/// What a backend WITHOUT H18 support does about the H18 lineup — the AMD/OpenCL build in this
-/// version: its inference engine runs no H18 model, so nothing of that lineup may be staged,
-/// loaded, mined or announced there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum H18Unsupported {
-    /// The pre-gate lineup is staged and the job (if any) is below the gate: mine as before.
-    Mining,
-    /// The job is at/after the gate: mining has stopped there and the old model is retired.
-    StoppedAtGate,
-    /// Startup would stage the H18 lineup: nothing is staged, downloaded, loaded or mined.
-    NotStaged,
+/// Files that record "a job at/after the H18 gate `gate` was seen on this rig" (AMD/OpenCL
+/// restart at the gate): next to the executable and in the temp directory, so one of them is
+/// writable on every install. The gate value is part of the name: a staging gate
+/// (`KERYX_H18_ACTIVATION_DAA`) never marks the mainnet one.
+fn h18_gate_marker_paths(gate: u64) -> Vec<std::path::PathBuf> {
+    let name = format!(".keryx-h18-gate-{gate}.seen");
+    let mut v = Vec::new();
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf)) {
+        v.push(dir.join(&name));
+    }
+    v.push(std::env::temp_dir().join(&name));
+    v
 }
 
-/// Pure decision behind [`H18Unsupported`]: `stage_post_h18` is the startup staging choice
-/// (`stage_post_h18()`), `job_daa` the DAA of the job at hand (`None` before any job) and `gate`
-/// `crate::pom::h18_activation_daa()` (`u64::MAX` = not scheduled, never stops).
-pub fn h18_unsupported_state(stage_post_h18: bool, job_daa: Option<u64>, gate: u64) -> H18Unsupported {
-    if stage_post_h18 {
-        H18Unsupported::NotStaged
-    } else if gate != u64::MAX && job_daa.is_some_and(|daa| daa >= gate) {
-        H18Unsupported::StoppedAtGate
+/// Whether this rig recorded the H18 gate as crossed (see [`note_h18_gate_seen`]).
+pub fn h18_gate_seen() -> bool {
+    let gate = crate::pom::h18_activation_daa();
+    gate != u64::MAX && h18_gate_marker_paths(gate).iter().any(|p| p.exists())
+}
+
+/// Records that a job at/after the H18 gate was seen, for the next start of this miner.
+pub fn note_h18_gate_seen() {
+    let gate = crate::pom::h18_activation_daa();
+    if gate == u64::MAX {
+        return;
+    }
+    for p in h18_gate_marker_paths(gate) {
+        let _ = std::fs::write(&p, b"H18 gate seen\n");
+    }
+}
+
+/// Highest H18 tier the AMD/Vulkan inference engine serves in this version: t1 (GLiDE-9B). The
+/// H18 models of t2 and above need engine work that is not done for AMD yet.
+pub const AMD_H18_MAX_TIER: Tier = Tier::Light;
+
+/// The tier `tier` mines in the H18 lineup on this backend: itself, except on AMD/OpenCL where a
+/// tier above [`AMD_H18_MAX_TIER`] mines that one (a 16 GB or 24 GB AMD card mines t1 from the
+/// gate instead of stopping).
+pub fn h18_backend_tier(tier: Tier) -> Tier {
+    h18_backend_tier_for(tier, cfg!(feature = "pom-opencl"))
+}
+
+fn h18_backend_tier_for(tier: Tier, amd: bool) -> Tier {
+    if amd && tier as usize > AMD_H18_MAX_TIER as usize {
+        AMD_H18_MAX_TIER
     } else {
-        H18Unsupported::Mining
+        tier
     }
 }
 
@@ -795,7 +823,8 @@ pub fn pom_models_all_eras(tier: Tier) -> Vec<&'static ModelSpec> {
     }
     let h18 = crate::pom::h18_activation_daa();
     if h18 != u64::MAX {
-        if let Some(s) = pom_model_for_tier(h18, tier) {
+        // The H18 model this backend mines for the tier (AMD: at most t1, see `h18_backend_tier`).
+        if let Some(s) = pom_model_for_tier(h18, h18_backend_tier(tier)) {
             push(s);
         }
     }
@@ -974,6 +1003,10 @@ pub fn auto_select_tier(vram_mb: u64, _headroom_mb: u64) -> (Tier, u64) {
         // A tier without a model in the staged era (Ultra/VeryUltra/Max before H18) is never
         // auto-assigned — same filter as upstream's `assign_pom_tiers`.
         if pom_model_for_tier(staging, tier).is_none() {
+            continue;
+        }
+        // AMD/OpenCL in the H18 lineup: nothing above its highest served tier is auto-assigned.
+        if staging >= crate::pom::h18_activation_daa() && h18_backend_tier(tier) != tier {
             continue;
         }
         let floor = tier.pom_tier_floor_mb();
@@ -1163,7 +1196,9 @@ mod tests {
                 }
             }
             if gate != u64::MAX {
-                assert!(pom_models_all_eras(tier).iter().any(|s| s.model_id == H18_LINEUP[tier as usize].model_id));
+                // The H18 model this backend mines for the tier (AMD: at most t1).
+                let h18_tier = h18_backend_tier(tier);
+                assert!(pom_models_all_eras(tier).iter().any(|s| s.model_id == H18_LINEUP[h18_tier as usize].model_id));
             }
         }
         assert_eq!(tier_from_index(H18_TIER_COUNT as u8), None);
@@ -1306,25 +1341,27 @@ mod tests {
         assert_eq!(eta, 1_791_554_400);
     }
 
-    /// A backend without H18 support mines the old lineup up to the gate, stops exactly there, and
-    /// stages nothing at all once startup would stage the H18 lineup.
+    /// H18 on AMD: t0 and t1 mine their own model, every higher tier mines t1; other backends
+    /// keep every tier.
     #[test]
-    fn h18_unsupported_backend_states() {
-        use H18Unsupported::*;
-        let gate = 171_205_000u64;
-        assert_eq!(h18_unsupported_state(false, None, gate), Mining);
-        assert_eq!(h18_unsupported_state(false, Some(0), gate), Mining);
-        assert_eq!(h18_unsupported_state(false, Some(gate - 1), gate), Mining);
-        assert_eq!(h18_unsupported_state(false, Some(gate), gate), StoppedAtGate);
-        assert_eq!(h18_unsupported_state(false, Some(gate + 1), gate), StoppedAtGate);
-        assert_eq!(h18_unsupported_state(false, Some(u64::MAX), gate), StoppedAtGate);
-        // Startup staging of the H18 lineup wins whatever the job says (nothing was staged).
-        for daa in [None, Some(0), Some(gate - 1), Some(gate), Some(u64::MAX)] {
-            assert_eq!(h18_unsupported_state(true, daa, gate), NotStaged);
+    fn amd_h18_tiers_above_t1_mine_t1() {
+        assert_eq!(h18_backend_tier_for(Tier::VeryLight, true), Tier::VeryLight);
+        assert_eq!(h18_backend_tier_for(Tier::Light, true), Tier::Light);
+        for t in [Tier::Default, Tier::High, Tier::VeryHigh, Tier::Ultra, Tier::VeryUltra, Tier::Max] {
+            assert_eq!(h18_backend_tier_for(t, true), Tier::Light);
+            assert_eq!(h18_backend_tier_for(t, false), t);
         }
-        // Unscheduled gate: never stops.
-        assert_eq!(h18_unsupported_state(false, Some(u64::MAX), u64::MAX), Mining);
-        assert_eq!(h18_unsupported_state(false, None, u64::MAX), Mining);
+        assert_eq!(H18_LINEUP[AMD_H18_MAX_TIER as usize].model_id, GLIDE_9B.model_id);
+    }
+
+    /// The gate marker is named after the gate, so a staging gate never marks the mainnet one.
+    #[test]
+    fn h18_gate_marker_names_its_gate() {
+        let a = h18_gate_marker_paths(171_205_000);
+        let b = h18_gate_marker_paths(3_000);
+        assert!(!a.is_empty() && a.len() == b.len());
+        assert!(a.iter().all(|p| p.to_string_lossy().ends_with(".keryx-h18-gate-171205000.seen")));
+        assert!(a.iter().zip(&b).all(|(x, y)| x != y));
     }
 
     /// Pre-gate staging is byte-identical to 0.13.4 and prefetches Qwen3.8 for `High`; once the

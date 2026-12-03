@@ -147,6 +147,7 @@ keryx_validate_amd_engine() {
         keryx_vk_device_pci keryx_llama_vk_trace_abi keryx_llama_vk_trace_identity keryx_llama_trace_configure \
         keryx_llama_trace_leaf_count keryx_llama_trace_read keryx_llama_generate_traced \
         keryx_llama_replay_multi keryx_llama_vk_sequence_configure keryx_llama_vk_sequence_state \
+        keryx_llama_tokenize keryx_llama_trace_tokens keryx_llama_decision_rows keryx_llama_last_logits \
         keryx_llama_vk_replay_sequence keryx_llama_vk_lse_read keryx_llama_vk_recurrent_read \
         keryx_llama_vk_batch_callback keryx_llama_last_error; do
         grep -qx "$symbol" <<< "$symbols" || {

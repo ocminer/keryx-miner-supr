@@ -268,11 +268,11 @@ jobs:
           }
           if ([KeryxVkSmoke]::AvxAbi() -ne 2 -or [KeryxVkSmoke]::AvxVkAbi() -ne 6 -or
               [KeryxVkSmoke]::NoAvxAbi() -ne 2 -or [KeryxVkSmoke]::NoAvxVkAbi() -ne 6 -or
-              [KeryxVkSmoke]::AvxTraceAbi() -ne 1 -or [KeryxVkSmoke]::NoAvxTraceAbi() -ne 1 -or
+              [KeryxVkSmoke]::AvxTraceAbi() -ne 2 -or [KeryxVkSmoke]::NoAvxTraceAbi() -ne 2 -or
               [KeryxVkSmoke]::AvxV5Abi() -ne 1 -or [KeryxVkSmoke]::NoAvxV5Abi() -ne 1) {
             throw "Vulkan sidecar ABI smoke test failed"
           }
-          Write-Host "Both Vulkan sidecars load: core 2 / Vulkan 6 / trace 1 / PoM v5 1"
+          Write-Host "Both Vulkan sidecars load: core 2 / Vulkan 6 / trace 2 / PoM v5 1"
 
       - name: Stage artifact
         shell: pwsh
@@ -310,6 +310,12 @@ jobs:
 
           Manual example:
             keryx-miner-supr.exe -s stratum+tcp://krx.suprnova.cc:4404 -a <keryx-address>.<worker> --tier auto
+
+          H18 (new model lineup): AMD cards mine tier t0 (Kev-4B, 8 GB) and t1 (GLiDE-9B,
+          12 GB and more); a card on a higher tier mines t1 from the gate. At the gate the
+          miner exits with code 75 and start.bat starts it again with the H18 model, which
+          was downloaded in the background. If you start the .exe yourself, restart it on
+          exit code 75.
           "@ | Out-File -FilePath "$out\README-windows-amd.txt" -Encoding utf8
           @'
           @echo off
@@ -325,13 +331,23 @@ jobs:
           echo Starting keryx-miner-supr as %WALLET%
           echo Pool: %POOL%
           echo.
+          :run
           "%~dp0keryx-miner-supr.exe" -a %WALLET% -s %POOL% --tier auto
           set "MINER_EXIT=%ERRORLEVEL%"
+          REM Exit code 75 = the miner asks to be started again: at the H18 gate it loads the
+          REM H18 model of its tier this way, and a stuck card is reset the same way.
+          if "%MINER_EXIT%"=="75" goto restart
 
           echo.
           echo The miner stopped. Read the messages above, then press any key to close.
           pause
           exit /b %MINER_EXIT%
+
+          :restart
+          echo.
+          echo The miner asked for a restart. Starting it again in 5 seconds...
+          ping -n 6 127.0.0.1 >nul
+          goto run
           '@ | Out-File -FilePath "$out\start.bat" -Encoding ascii
           $requiredFiles = @(
             "keryx-miner-supr.exe", "keryxopencl.dll", "keryx-llama-vk.dll",

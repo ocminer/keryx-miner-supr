@@ -31,6 +31,10 @@ EXPORTS
     keryx_llama_generate_traced
     keryx_llama_generate_traced_n
     keryx_llama_replay_multi
+    keryx_llama_tokenize
+    keryx_llama_trace_tokens
+    keryx_llama_decision_rows
+    keryx_llama_last_logits
     keryx_llama_vk_sequence_configure
     keryx_llama_vk_batch_callback
     keryx_llama_vk_recurrent_read

@@ -102,7 +102,7 @@ pub const ENGINE_ABI: u32 = 5;
 #[cfg(all(feature = "pom-cuda", not(feature = "pom-opencl"), any(unix, windows)))]
 const _: () = assert!(ENGINE_ABI == crate::llama_engine::ABI as u32);
 #[cfg(feature = "pom-opencl")]
-pub const ENGINE_ABI: u32 = 0x564b0001;
+pub const ENGINE_ABI: u32 = 0x564b0002;
 
 /// BLAKE3 over the llama.cpp patch series the engine is built with (every file of
 /// tools/keryx-llama/patches, in the order the build applies them): two rigs reproduce each
@@ -142,7 +142,7 @@ pub fn patch_set_hash() -> [u8; 32] {
 #[cfg(feature = "pom-opencl")]
 pub fn patch_set_hash() -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"keryx-vulkan-h15-d81235049384534c167caea52b85a694f6103d14-v1");
+    h.update(b"keryx-vulkan-h18-d81235049384534c167caea52b85a694f6103d14-v2");
     for p in [
         &include_bytes!("../tools/keryx-llama/vulkan-patches/0001-h15-vulkan-trace.patch")[..],
         &include_bytes!("../tools/keryx-llama/vulkan-patches/0002-trace-device-identity.patch")[..],
@@ -151,6 +151,8 @@ pub fn patch_set_hash() -> [u8; 32] {
         &include_bytes!("../tools/keryx-llama/vulkan-patches/0005-kimi-mla-cache-validation.patch")[..],
         &include_bytes!("../tools/keryx-llama/vulkan-patches/0006-kimi-head-input-layout.patch")[..],
         &include_bytes!("../tools/keryx-llama/vulkan-patches/0007-canonical-offset-products.patch")[..],
+        &include_bytes!("../tools/keryx-llama/vulkan-patches/0008-unaccelerated-integer-dot.patch")[..],
+        &include_bytes!("../tools/keryx-llama/vulkan-patches/0009-decision-head-without-lm-head.patch")[..],
         &include_bytes!("../tools/keryx-llama/keryx_vk_trace.inc.cpp")[..],
         &include_bytes!("vulkan_trace_seq.rs")[..],
     ] {
@@ -1006,9 +1008,11 @@ mod engine {
         Ok(())
     }
 
-    /// The Vulkan trace engine has no full-last-layer switch and needs none: it stays on its own
-    /// llama.cpp pin (d812350-h15), which runs the last layer over every row as before; only the
-    /// CUDA engine's new pin (b12835) trims it. The self-check below still gates every card.
+    /// The Vulkan trace engine has no full-last-layer switch and needs none: its llama.cpp pin
+    /// (d812350-h15) always runs the last layer over every row. For the H18 models whose last
+    /// layer the CUDA engine trims to the output rows, the verifier only draws those rows
+    /// (`chain::resid_position`, output-only products), and they are the same rows of the full
+    /// run. The self-check below still gates every card.
     #[cfg(feature = "pom-opencl")]
     fn arm_full_last(_spec: &ModelSpec, _gguf: &str, _gpu: usize) -> Result<(), String> {
         Ok(())
@@ -1160,16 +1164,9 @@ mod engine {
         outcome
     }
 
-    /// The Vulkan trace engine has no decision entry points (`tokenize`, `trace_decision`,
-    /// `trace_labels`): a decision request is refused there, and the decision self-check fails.
-    #[cfg(feature = "pom-opencl")]
-    fn run_decision(_gguf: &str, _gpu: usize, _prompt: &str, _t: &Traced) -> Result<(Vec<u8>, ResponseTrace), GenError> {
-        Err(GenError::Failed("decision requests are not supported on this backend for this model".to_string()))
-    }
-
     /// The traced decision of a request: its answer plaintext and the trace committing to it.
-    /// Upstream H18 `run_decision` (`t.tier` is the trace slot).
-    #[cfg(not(feature = "pom-opencl"))]
+    /// Upstream H18 `run_decision` (`t.tier` is the trace slot). The Vulkan engine has the same
+    /// entry points since its trace ABI 2.
     fn run_decision(gguf: &str, gpu: usize, prompt: &str, t: &Traced) -> Result<(Vec<u8>, ResponseTrace), GenError> {
         use keryx_verifiable_inference::decision::{kev_segments, pplx_segments, score, DecisionAnswer, DecisionRequest};
         use llama_engine::{trace_decision, trace_labels};
@@ -1230,7 +1227,6 @@ mod engine {
     }
 
     /// The tokens of a rendered decision prompt, the request prefix at `offset`. Upstream H18.
-    #[cfg(not(feature = "pom-opencl"))]
     fn render_segments(
         gguf: &str,
         gpu: usize,
@@ -1262,7 +1258,6 @@ mod engine {
 
     /// The single-token label codes of the model hosting `gguf`, checked against the tier's
     /// `labels`. Upstream H18.
-    #[cfg(not(feature = "pom-opencl"))]
     fn label_codes(gguf: &str, gpu: usize, labels: &[u32]) -> Result<Vec<String>, GenError> {
         use llama_engine::tokenize;
         let (mut codes, mut ids) = (Vec::new(), Vec::new());
@@ -1283,7 +1278,6 @@ mod engine {
 
     /// The response trace of a decision prompt, committing to `answer` in place of generated
     /// tokens. Upstream H18.
-    #[cfg(not(feature = "pom-opencl"))]
     #[allow(clippy::too_many_arguments)]
     fn decision_trace(
         m: &TierManifest,

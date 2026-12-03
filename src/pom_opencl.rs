@@ -940,7 +940,7 @@ pub fn set_selected_worker_devices(device_ids: Vec<usize>) {
         if !device_ids.is_empty() && pci_allowlist.is_empty() {
             log::warn!(
                 "PoM[opencl]: selected workers expose no usable PCI identity; automatic Vulkan \
-                 inference placement cannot be verified; these workers remain paused until \
+                     inference placement cannot be verified; these workers remain paused until \
                  the driver exposes their PCI identity."
             );
         }
@@ -2189,42 +2189,118 @@ pub fn ensure_installed() {
     }
 }
 
-/// Short operator-facing status while H18 keeps this build from mining (hashrate line).
-pub const H18_UNSUPPORTED_STATUS: &str = "H18 is not supported on AMD cards in this version — not mining. \
-     Update the miner when a version with AMD H18 support is released.";
+/// Operator-facing status (hashrate line) while the H18 gate keeps the resident model from mining.
+pub const H18_RESTART_STATUS: &str = "H18 gate reached — restarting to load the H18 model of this tier.";
+pub const H18_WAIT_STATUS: &str = "H18 model loaded, waiting for the H18 gate — jobs are still below it.";
+pub const H18_FORCED_PRE_STATUS: &str =
+    "the chain is past the H18 gate but KERYX_H18_STAGE=pre keeps the old lineup — not mining. Remove that setting.";
 
-/// Latched once a job at/after the H18 gate has been seen.
+/// Latched once a job at/after the H18 gate met a pre-H18 staging: the process restarts.
 static H18_AT_GATE: AtomicBool = AtomicBool::new(false);
+/// The H18 lineup is staged and the current job is still below the gate.
+static H18_WAITING: AtomicBool = AtomicBool::new(false);
+/// A restart into the H18 lineup is due (`main` performs it).
+static H18_RESTART_DUE: AtomicBool = AtomicBool::new(false);
 
-/// H18 on AMD: no H18 model runs on this build's inference engine, so nothing may be mined from
-/// the gate on. `Some(reason)` when the job at `daa` must not be mined (or nothing was staged at
-/// startup because the H18 lineup was due). The first job at/after the gate says so once and
-/// retires the old model from the announced set — bookkeeping only, no model is loaded.
+/// What the H18 gate asks of a job at `job_daa`, given the lineup staged at startup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum H18Gate {
+    /// The staged lineup is the job's lineup (or the job's DAA is unknown): mine.
+    Mine,
+    /// The job is at/after the gate and the old lineup is staged: restart into the H18 lineup.
+    Restart,
+    /// As `Restart`, but the operator forced the old lineup: do not mine, do not restart.
+    ForcedPre,
+    /// The H18 lineup is staged and the job is still below the gate: wait for it.
+    Wait,
+}
+
+/// Pure decision behind [`h18_stop`]. `gate` = `u64::MAX` (not scheduled) and an unknown job DAA
+/// (0) never stop mining.
+pub fn h18_gate_action(staged_post: bool, forced_pre: bool, job_daa: u64, gate: u64) -> H18Gate {
+    if gate == u64::MAX || job_daa == 0 {
+        H18Gate::Mine
+    } else if job_daa >= gate && !staged_post {
+        if forced_pre {
+            H18Gate::ForcedPre
+        } else {
+            H18Gate::Restart
+        }
+    } else if job_daa < gate && staged_post {
+        H18Gate::Wait
+    } else {
+        H18Gate::Mine
+    }
+}
+
+/// H18 on AMD: this backend holds ONE resident model per process, so the lineup change at the
+/// gate is a restart of the miner into the H18 lineup (its model was prefetched in the
+/// background). `Some(reason)` when the job at `daa` must not be mined by the resident model. The
+/// first job at/after the gate records the gate for the next start, retires the old model from the
+/// announced set and asks `main` for the restart.
 pub fn h18_stop(daa: u64) -> Option<&'static str> {
-    use crate::models::H18Unsupported;
     let gate = crate::pom::h18_activation_daa();
-    match crate::models::h18_unsupported_state(crate::models::stage_post_h18(), Some(daa), gate) {
-        H18Unsupported::Mining => None,
-        H18Unsupported::NotStaged => Some("H18 is not supported on AMD cards in this version — nothing staged"),
-        H18Unsupported::StoppedAtGate => {
+    let forced_pre = std::env::var("KERYX_H18_STAGE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("pre"));
+    match h18_gate_action(crate::models::stage_post_h18(), forced_pre, daa, gate) {
+        H18Gate::Mine => {
+            H18_WAITING.store(false, Ordering::Relaxed);
+            None
+        }
+        H18Gate::Wait => {
+            if !H18_WAITING.swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    "PoM[opencl]: the H18 lineup is loaded but the job at DAA {daa} is still below the H18 gate \
+                     (DAA {gate}) — waiting for the gate, mining starts there by itself. To mine the old lineup \
+                     until then, start the miner with KERYX_H18_STAGE=pre."
+                );
+            }
+            Some("waiting for the H18 gate")
+        }
+        H18Gate::ForcedPre => {
             if !H18_AT_GATE.swap(true, Ordering::Relaxed) {
                 log::error!(
-                    "PoM[opencl]: DAA {daa} is at/after the H18 gate (DAA {gate}). H18 is not supported on AMD \
-                     cards in this version — mining on this rig's AMD cards has stopped at the gate. Update the \
-                     miner when a version with AMD H18 support is released."
+                    "PoM[opencl]: DAA {daa} is at/after the H18 gate (DAA {gate}) but KERYX_H18_STAGE=pre keeps the \
+                     old lineup staged — not mining. Remove KERYX_H18_STAGE and restart the miner."
+                );
+            }
+            Some("past the H18 gate with KERYX_H18_STAGE=pre")
+        }
+        H18Gate::Restart => {
+            if !H18_AT_GATE.swap(true, Ordering::Relaxed) {
+                crate::models::note_h18_gate_seen();
+                log::warn!(
+                    "PoM[opencl]: DAA {daa} is at/after the H18 gate (DAA {gate}) — the old lineup ends here. \
+                     Restarting the miner to load the H18 model of this tier (prefetched in the background)."
                 );
                 if let Some((model_id, _, _)) = TIER.lock().ok().and_then(|g| g.clone()) {
                     crate::slm::retire_model_at_era_gate(&model_id);
                 }
+                H18_RESTART_DUE.store(true, Ordering::Release);
             }
-            Some("H18 is not supported on AMD cards in this version — mining stopped at the gate")
+            Some("H18 gate reached — restarting into the H18 lineup")
         }
     }
 }
 
-/// Whether H18 currently keeps this build from mining (see [`h18_stop`]).
+/// Whether the H18 gate currently keeps the resident model from mining (see [`h18_stop`]).
 pub fn h18_stopped() -> bool {
-    crate::models::stage_post_h18() || H18_AT_GATE.load(Ordering::Relaxed)
+    H18_AT_GATE.load(Ordering::Relaxed) || H18_WAITING.load(Ordering::Relaxed)
+}
+
+/// The status line for [`h18_stopped`].
+pub fn h18_status() -> &'static str {
+    if H18_RESTART_DUE.load(Ordering::Relaxed) {
+        H18_RESTART_STATUS
+    } else if H18_AT_GATE.load(Ordering::Relaxed) {
+        H18_FORCED_PRE_STATUS
+    } else {
+        H18_WAIT_STATUS
+    }
+}
+
+/// Whether `main` should restart the process into the H18 lineup now.
+pub fn h18_restart_due() -> bool {
+    H18_RESTART_DUE.load(Ordering::Acquire)
 }
 
 /// PoM v4 (v0.11.0) grind on THIS thread's bound GPU: the D=32 int8 matrix-state walk on the
@@ -2267,8 +2343,8 @@ pub fn mine_v4(
     // The tier lineup is per block: past the H14 gate the tier-3 model is Qwen3.8-27B, and a walk
     // over the previous model can only yield proofs the node rejects. The OpenCL tier is
     // process-wide and resident, so pause instead of grinding dead work; a restart stages the
-    // era-correct model (already prefetched in the background). H18 is different: this build runs
-    // no H18 model at all, so it stops at that gate with its own message and no restart advice.
+    // era-correct model (already prefetched in the background). The H18 gate does that restart by
+    // itself (`h18_stop`).
     if let Some(reason) = h18_stop(daa) {
         return Err(crate::pom::GrindError::Paused(reason));
     }
@@ -2769,5 +2845,30 @@ mod per_card_pause_tests {
         assert!(!device_paused(A), "failed request resumes only its card");
         assert!(GpuSetupGuard::begin(A).is_some());
         drop(peer_setup);
+    }
+}
+
+#[cfg(test)]
+mod h18_gate_tests {
+    use super::{h18_gate_action, H18Gate::*};
+
+    /// The old lineup mines up to the gate and restarts exactly there; the H18 lineup waits below
+    /// the gate and mines from it; an unknown job DAA and an unscheduled gate never stop mining.
+    #[test]
+    fn gate_actions() {
+        let gate = 171_205_000u64;
+        assert_eq!(h18_gate_action(false, false, gate - 1, gate), Mine);
+        assert_eq!(h18_gate_action(false, false, gate, gate), Restart);
+        assert_eq!(h18_gate_action(false, false, u64::MAX, gate), Restart);
+        assert_eq!(h18_gate_action(false, true, gate, gate), ForcedPre);
+        assert_eq!(h18_gate_action(false, true, gate - 1, gate), Mine);
+        assert_eq!(h18_gate_action(true, false, gate - 1, gate), Wait);
+        assert_eq!(h18_gate_action(true, false, gate, gate), Mine);
+        assert_eq!(h18_gate_action(true, false, gate + 5, gate), Mine);
+        for staged in [false, true] {
+            assert_eq!(h18_gate_action(staged, false, 0, gate), Mine);
+            assert_eq!(h18_gate_action(staged, false, gate, u64::MAX), Mine);
+            assert_eq!(h18_gate_action(staged, false, u64::MAX - 1, u64::MAX), Mine);
+        }
     }
 }

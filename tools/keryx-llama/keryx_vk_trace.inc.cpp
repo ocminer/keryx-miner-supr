@@ -10,6 +10,13 @@ struct KeryxVkTrace {
     bool sequence = false;
     int (*after_batch)(void*, uint32_t) = nullptr;
     void* callback_data = nullptr;
+    // H18 decision model with a pointer head (`<arch>.decision.type` = kev): every position is an
+    // output row, and the head rows of the marker positions and of the last prompt position are kept.
+    bool decision = false;
+    llama_token decision_marker = -1;
+    bool decision_ok = false;
+    std::vector<uint32_t> decision_pos;
+    std::vector<float> decision_rows;
 };
 
 static thread_local std::string keryx_vk_trace_error;
@@ -44,6 +51,13 @@ static int keryx_vk_trace_context(KeryxLlama* h) {
     // The proof may open an earlier position of a sliding-window layer after
     // generation. Keep its cache rows instead of recycling their storage.
     cp.swa_full = true;
+    if (h->trace->decision) {
+        cp.embeddings = true;
+        cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
+    }
+    h->trace->decision_ok = false;
+    h->trace->decision_pos.clear();
+    h->trace->decision_rows.clear();
     h->ctx = llama_init_from_model(h->model, cp);
     if (!h->ctx) return keryx_vk_fail(h, "Vulkan traced context allocation failed", -2);
     llama_sampler_reset(h->smpl);
@@ -67,7 +81,7 @@ static int keryx_vk_trace_feed(KeryxLlama* h, const int32_t* tokens, uint32_t st
             batch.pos[j] = pos + j;
             batch.n_seq_id[j] = 1;
             batch.seq_id[j][0] = 0;
-            batch.logits[j] = j + 1 == n;
+            batch.logits[j] = h->trace->decision || j + 1 == n;
         }
         const int rc = llama_decode(h->ctx, batch);
         // Decode can leave backend transfers and host copies pending. Complete
@@ -80,6 +94,19 @@ static int keryx_vk_trace_feed(KeryxLlama* h, const int32_t* tokens, uint32_t st
         if (trace_error && *trace_error) return keryx_vk_fail(h, "Vulkan traced node failed");
         if (h->trace->after_batch && h->trace->after_batch(h->trace->callback_data, n) != 0)
             return keryx_vk_fail(h, "Vulkan sequence capture failed");
+        if (h->trace->decision && h->trace->decision_ok && pos < n_prompt) {
+            // The head rows of the marker positions and of the last prompt position (the CUDA
+            // engine's keryx_keep_decision_rows).
+            const int width = llama_model_n_embd_out(h->model);
+            for (uint32_t j = 0; j < n; ++j) {
+                const uint32_t p = pos + j;
+                if (tokens[consumed + j] != h->trace->decision_marker && p + 1 != n_prompt) continue;
+                const float* row = llama_get_embeddings_ith(h->ctx, (int32_t)j);
+                if (!row || width <= 0) { h->trace->decision_ok = false; break; }
+                h->trace->decision_pos.push_back(p);
+                h->trace->decision_rows.insert(h->trace->decision_rows.end(), row, row + width);
+            }
+        }
         consumed += n;
     }
     return 0;
@@ -98,6 +125,16 @@ static int keryx_vk_replay_to(KeryxLlama* h, const int32_t* tokens, uint32_t n_t
     return 0;
 }
 
+// Whether the model answers decisions by a pointer head (`<arch>.decision.type` = kev). Other
+// decision types read output-head logits and run as a plain model.
+static bool keryx_vk_is_decision_model(const llama_model* model) {
+    char arch[64] = {0};
+    char v[64] = {0};
+    if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) < 0) return false;
+    if (llama_model_meta_val_str(model, (std::string(arch) + ".decision.type").c_str(), v, sizeof(v)) < 0) return false;
+    return std::string(v) == "kev";
+}
+
 static llama_token keryx_vk_trace_pad(const llama_vocab* vocab) {
     llama_token pad = llama_vocab_eot(vocab);
     if (pad == LLAMA_TOKEN_NULL) pad = llama_vocab_eos(vocab);
@@ -106,7 +143,9 @@ static llama_token keryx_vk_trace_pad(const llama_vocab* vocab) {
 
 extern "C" {
 
-int keryx_llama_vk_trace_abi() { return 1; }
+// 2 = H18: keryx_llama_tokenize, keryx_llama_trace_tokens, keryx_llama_decision_rows and
+// keryx_llama_last_logits; decision models with a pointer head trace every position as an output.
+int keryx_llama_vk_trace_abi() { return 2; }
 const char* keryx_llama_last_error() { return keryx_vk_trace_error.c_str(); }
 
 // Identity comes from the physical device owning the model, not an OpenCL or
@@ -146,6 +185,12 @@ int keryx_llama_trace_configure(KeryxLlama* h, const void* manifest, size_t mani
         char arch[64] = {};
         if (llama_model_meta_val_str(h->model, "general.architecture", arch, sizeof(arch)) > 0 && strcmp(arch, "kimi-linear") == 0)
             h->trace->physical_batch = 1;
+        if (keryx_vk_is_decision_model(h->model)) {
+            llama_token t[4];
+            const int k = llama_tokenize(llama_model_get_vocab(h->model), "<|box_end|>", 11, t, 4, false, true);
+            h->trace->decision_marker = k == 1 ? t[0] : -1;
+            h->trace->decision = k == 1;
+        }
     }
     const uint32_t capacity = max_pos ? (uint32_t)max_pos : h->trace->max_ctx;
     const int rc = ggml_backend_vk_keryx_trace_configure(h->gpu, manifest, manifest_len, capacity);
@@ -325,6 +370,93 @@ int keryx_llama_generate_traced_n(KeryxLlama* h, const char* prompt, size_t prom
     *n_prompt_out = n;
     *n_fed_out = fed;
     return written;
+} catch (const std::exception& e) {
+    keryx_vk_trace_error = std::string("Vulkan trace operation failed: ") + e.what();
+    return -5;
+} catch (...) {
+    keryx_vk_trace_error = "Vulkan trace operation failed with an unknown native exception";
+    return -5;
+}
+
+// Token ids of `text` (no BOS), special tokens parsed when `parse_special`. Returns the count, or
+// -1 (arguments), -6 (buffer).
+int keryx_llama_tokenize(KeryxLlama* h, const char* text, int len, int parse_special, int32_t* out, int cap) try {
+    if (!h || !h->model || !text || len < 0 || !out) return -1;
+    const int n = llama_tokenize(llama_model_get_vocab(h->model), text, len, out, cap, false, parse_special != 0);
+    return n < 0 ? -6 : n;
+} catch (const std::exception& e) {
+    keryx_vk_trace_error = std::string("Vulkan trace operation failed: ") + e.what();
+    return -5;
+} catch (...) {
+    keryx_vk_trace_error = "Vulkan trace operation failed with an unknown native exception";
+    return -5;
+}
+
+// Traced evaluation of `tokens` as a prompt with nothing generated (a decision request); read the
+// trace with keryx_llama_trace_read. 0 ok, -1 arguments, -2 context, -3 decode, -5 trace.
+int keryx_llama_trace_tokens(KeryxLlama* h, const int32_t* tokens, int n_tokens) try {
+    if (!h || !h->trace || !h->trace->configured || !tokens || n_tokens <= 0) return -1;
+    std::lock_guard<std::mutex> guard(h->gen_lock);
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(h->model));
+    for (int i = 0; i < n_tokens; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= n_vocab) return -1;
+    }
+    if ((uint64_t)n_tokens + 16 > h->trace->max_ctx) return keryx_vk_fail(nullptr, "Prompt exceeds the Vulkan traced context", -2);
+    int rc = keryx_vk_trace_context(h);
+    if (rc) return rc;
+    if (ggml_backend_vk_keryx_trace_begin(h->gpu)) return keryx_vk_fail(h, "Cannot begin Vulkan trace");
+    h->trace->decision_ok = h->trace->decision;
+    rc = keryx_vk_trace_feed(h, tokens, 0, (uint32_t)n_tokens, (uint32_t)n_tokens);
+    const int ended = ggml_backend_vk_keryx_trace_end(h->gpu);
+    if (rc || ended) {
+        h->trace->decision_ok = false;
+        return keryx_vk_fail(h, "Vulkan traced evaluation failed", rc ? rc : -5);
+    }
+    return 0;
+} catch (const std::exception& e) {
+    keryx_vk_trace_error = std::string("Vulkan trace operation failed: ") + e.what();
+    return -5;
+} catch (...) {
+    keryx_vk_trace_error = "Vulkan trace operation failed with an unknown native exception";
+    return -5;
+}
+
+// Decision-head rows of the last prompt fed to a decision model by keryx_llama_trace_tokens: the
+// marker positions, then the last position. Returns the row width, -1 (arguments or not a decision
+// model), -6 (buffers).
+int keryx_llama_decision_rows(KeryxLlama* h, uint32_t* positions, int pos_cap, float* rows, size_t rows_cap, int* n_rows) try {
+    if (!h || !h->trace || !n_rows) return -1;
+    std::lock_guard<std::mutex> guard(h->gen_lock);
+    if (!h->trace->decision || !h->trace->decision_ok) return -1;
+    const int width = llama_model_n_embd_out(h->model);
+    const int n = (int)h->trace->decision_pos.size();
+    *n_rows = n;
+    if (!positions || !rows || n > pos_cap || h->trace->decision_rows.size() > rows_cap) return -6;
+    memcpy(positions, h->trace->decision_pos.data(), (size_t)n * sizeof(uint32_t));
+    memcpy(rows, h->trace->decision_rows.data(), h->trace->decision_rows.size() * sizeof(float));
+    return width;
+} catch (const std::exception& e) {
+    keryx_vk_trace_error = std::string("Vulkan trace operation failed: ") + e.what();
+    return -5;
+} catch (...) {
+    keryx_vk_trace_error = "Vulkan trace operation failed with an unknown native exception";
+    return -5;
+}
+
+// Logits of tokens `ids` at the last position of the last prompt fed to a plain model. Returns 0,
+// -1 (arguments or a pointer-head model), -6 (no logits).
+int keryx_llama_last_logits(KeryxLlama* h, const int32_t* ids, int n, float* out) try {
+    if (!h || !h->trace || !ids || !out || n <= 0) return -1;
+    std::lock_guard<std::mutex> guard(h->gen_lock);
+    if (!h->ctx || h->trace->decision) return -1;
+    const float* l = llama_get_logits_ith(h->ctx, -1);
+    if (!l) return -6;
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(h->model));
+    for (int i = 0; i < n; ++i) {
+        if (ids[i] < 0 || ids[i] >= n_vocab) return -1;
+        out[i] = l[ids[i]];
+    }
+    return 0;
 } catch (const std::exception& e) {
     keryx_vk_trace_error = std::string("Vulkan trace operation failed: ") + e.what();
     return -5;

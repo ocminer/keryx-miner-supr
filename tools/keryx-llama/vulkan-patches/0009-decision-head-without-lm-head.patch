@@ -1,0 +1,13 @@
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index ab98744..ff9d0a0 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -227,6 +227,8 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
+         cb(embd, "result_embd_proj", -1);
+         res->t_embd = embd;
+         ggml_build_forward_expand(gf, embd);
++        // decision models read the pointer head only
++        return;
+     }
+ 
+     // LM head

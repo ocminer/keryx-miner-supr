@@ -3113,10 +3113,11 @@ pub fn swap_era_model(old: &[u8; 32], new: &'static ModelSpec) {
     });
 }
 
-/// Retire-only half of an era gate, for a backend that serves no model of the next lineup (the
-/// AMD/OpenCL build at H18): the same bookkeeping `swap_era_model` does for the old model — out of
-/// ai:cap and `mining.declare_capabilities`, route proofs and failover override dropped, warmer
-/// stopped — WITHOUT registering, staging or loading a successor. Idempotent.
+/// Retire-only half of an era gate, for the backend that changes lineup by restarting (the
+/// AMD/OpenCL build at H18, one resident model per process): the same bookkeeping
+/// `swap_era_model` does for the old model — out of ai:cap and `mining.declare_capabilities`,
+/// route proofs and failover override dropped, warmer stopped — WITHOUT registering, staging or
+/// loading a successor in this process. Idempotent.
 #[cfg(feature = "pom-opencl")]
 pub fn retire_model_at_era_gate(old: &[u8; 32]) {
     let first = era_retired().write().map(|mut s| s.insert(*old)).unwrap_or(false);
@@ -3129,7 +3130,7 @@ pub fn retire_model_at_era_gate(old: &[u8; 32]) {
     }
     mark_model_unavailable(old, "retired_at_era_gate");
     log::info!(
-        "OPoI: era gate — model {:.8} retired; this build serves no model of the next lineup.",
+        "OPoI: era gate — model {:.8} retired; the miner restarts into the next lineup.",
         hex::encode(old)
     );
 }

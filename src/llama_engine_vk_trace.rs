@@ -20,6 +20,14 @@ type Lse = unsafe extern "C" fn(*mut c_void, *mut f32, usize, u32) -> c_int;
 type SeqReplay = unsafe extern "C" fn(*mut c_void, *const i32, c_int, c_int) -> c_int;
 type Error = unsafe extern "C" fn() -> *const c_char;
 type Identity = unsafe extern "C" fn(*mut c_void, *mut c_char, usize, *mut c_char, usize) -> c_int;
+/// H18 (trace ABI 2): `keryx_llama_tokenize`, `keryx_llama_trace_tokens`,
+/// `keryx_llama_decision_rows` and `keryx_llama_last_logits`, as on the CUDA engine.
+type Tokenize = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, c_int, *mut i32, c_int) -> c_int;
+type TraceTokens = unsafe extern "C" fn(*mut c_void, *const i32, c_int) -> c_int;
+type DecisionRows = unsafe extern "C" fn(*mut c_void, *mut u32, c_int, *mut f32, usize, *mut c_int) -> c_int;
+type LastLogits = unsafe extern "C" fn(*mut c_void, *const i32, c_int, *mut f32) -> c_int;
+/// Trace ABI of the sidecar this build needs (2 = H18 decision entry points).
+const TRACE_ABI: c_int = 2;
 const CAPTURE_CAP: usize = 4 << 20;
 
 #[derive(Clone, Copy)]
@@ -29,6 +37,7 @@ struct Api {
     generate_n: Option<GenerateN>,
     sequence: SeqConfigure, callback: Callback, recurrent: Recurrent,
     state: SeqState, lse: Lse, seq_replay: SeqReplay, error: Error, identity: Identity,
+    tokenize: Tokenize, trace_tokens: TraceTokens, decision_rows: DecisionRows, last_logits: LastLogits,
 }
 
 pub(super) struct State {
@@ -41,7 +50,7 @@ pub(super) struct State {
 impl State {
     pub(super) unsafe fn load(lib: &'static libloading::Library) -> Option<Self> {
         let abi = sym::<super::AbiFn>(lib, "keryx_llama_vk_trace_abi")?;
-        if abi() != 1 { return None; }
+        if abi() != TRACE_ABI { return None; }
         Some(Self {
             api: Api {
                 configure: sym(lib, "keryx_llama_trace_configure")?, count: sym(lib, "keryx_llama_trace_leaf_count")?,
@@ -52,6 +61,8 @@ impl State {
                 seq_replay: sym(lib, "keryx_llama_vk_replay_sequence")?, error: sym(lib, "keryx_llama_last_error")?,
                 identity: sym(lib, "keryx_llama_vk_trace_identity")?,
                 generate_n: sym(lib, "keryx_llama_generate_traced_n"),
+                tokenize: sym(lib, "keryx_llama_tokenize")?, trace_tokens: sym(lib, "keryx_llama_trace_tokens")?,
+                decision_rows: sym(lib, "keryx_llama_decision_rows")?, last_logits: sym(lib, "keryx_llama_last_logits")?,
             },
             manifest: Vec::new(), leaves: 0, sequence: None,
         })
@@ -84,7 +95,7 @@ pub fn trace_configure(gguf: &str, gpu: usize, manifest: &[u8]) -> Result<usize,
     if crate::trace::TierManifest::parse(manifest).is_none() { return Err("invalid trace manifest".into()); }
     let mut guard = engine().lock().map_err(|_| "Vulkan engine poisoned")?;
     let e = guard.as_mut().filter(|e| e.gguf == gguf).ok_or("no Vulkan engine hosts this model")?;
-    let s = e.trace.as_mut().ok_or("Vulkan sidecar lacks H15 trace ABI 1")?;
+    let s = e.trace.as_mut().ok_or("Vulkan sidecar lacks trace ABI 2 (H18)")?;
     // Clear host capability before configuring: a failed native reconfiguration cannot retain it.
     s.leaves = 0;
     s.manifest.clear();
@@ -248,19 +259,105 @@ pub fn generate_traced(gguf: &str, gpu: usize, prompt: &str, prefix: Option<Prom
     if n as usize >= buf.len() || n_prompt <= 0 || n_fed < n_prompt || n_fed as usize > tokens.len() { return Err(GenError::Failed("invalid native trace lengths".into())); }
     buf.truncate(n as usize); tokens.truncate(n_fed as usize);
     let text = String::from_utf8(buf).map_err(|_| GenError::Failed("generated text is not UTF-8".into()))?;
-    capture.check(tokens.len()).map_err(GenError::Failed)?;
-    let mut leaves = vec![[0u8; 32]; tokens.len().checked_mul(s.leaves).ok_or_else(|| GenError::Failed("trace size overflow".into()))?];
-    let mut ubatch = vec![0u32; tokens.len()];
+    let (ubatch, leaves, seq) = read_trace(e, s, &capture, tokens.len()).map_err(GenError::Failed)?;
+    let n_pos = tokens.len() as u32;
+    Ok(TracedGeneration { text, tokens, n_prompt: n_prompt as u32, n_pos, ubatch, leaves, seq })
+}
+
+/// The batching, leaves and sequence roots of the traced evaluation that just fed `n_tokens`.
+#[allow(clippy::type_complexity)]
+fn read_trace(e: &Engine, s: &State, capture: &Capture, n_tokens: usize) -> Result<(Vec<u32>, Vec<[u8; 32]>, Option<Vec<[u8; 32]>>), String> {
+    capture.check(n_tokens)?;
+    let mut leaves = vec![[0u8; 32]; n_tokens.checked_mul(s.leaves).ok_or("trace size overflow")?];
+    let mut ubatch = vec![0u32; n_tokens];
     let mut n_pos = 0;
     let rc = unsafe { (s.api.read)(e.model, leaves.as_mut_ptr().cast(), leaves.len() * 32, ubatch.as_mut_ptr(), ubatch.len(), &mut n_pos) };
-    if rc != 0 || n_pos as usize != tokens.len() { return Err(GenError::Failed(detail(s.api, "Vulkan trace read incomplete"))); }
+    if rc != 0 || n_pos as usize != n_tokens { return Err(detail(s.api, "Vulkan trace read incomplete")); }
     let seq = if s.sequence.is_some() {
-        let all = read_sequence(e, s, tokens.len()).map_err(GenError::Failed)?;
+        let all = read_sequence(e, s, n_tokens)?;
         let mut roots: Vec<_> = all.iter().map(|b| *blake3::hash(b).as_bytes()).collect();
         if let Some(sink) = &capture.sink { sink.hashes_into(&mut roots); }
         Some(roots)
     } else { None };
-    Ok(TracedGeneration { text, tokens, n_prompt: n_prompt as u32, n_pos, ubatch, leaves, seq })
+    Ok((ubatch, leaves, seq))
+}
+
+/// Token ids of `text` on the engine hosting `gguf` on `gpu`, special tokens parsed when `special`.
+pub fn tokenize(gguf: &str, gpu: usize, text: &str, special: bool) -> Result<Vec<i32>, String> {
+    let _selection = select_gpu(gpu);
+    let guard = engine().lock().map_err(|_| "Vulkan engine poisoned")?;
+    let e = guard.as_ref().filter(|e| e.gguf == gguf).ok_or("no Vulkan engine hosts this model")?;
+    let s = e.trace.as_ref().ok_or("Vulkan sidecar lacks trace ABI 2 (H18)")?;
+    let len = c_int::try_from(text.len()).map_err(|_| "text too long".to_string())?;
+    let mut out = vec![0i32; text.len() + 16];
+    let n = unsafe { (s.api.tokenize)(e.model, text.as_ptr().cast(), len, special as c_int, out.as_mut_ptr(), out.len() as c_int) };
+    if n < 0 { return Err(format!("Vulkan tokenization failed ({n})")); }
+    out.truncate(n as usize);
+    Ok(out)
+}
+
+/// A traced decision prompt: its trace and the head rows of its marker positions and last position.
+#[derive(Debug, Clone, Default)]
+pub struct TracedDecision {
+    pub ubatch: Vec<u32>, pub leaves: Vec<[u8; 32]>, pub seq: Option<Vec<[u8; 32]>>,
+    /// Marker positions, then the last position.
+    pub positions: Vec<u32>, pub rows: Vec<Vec<f32>>,
+}
+
+/// A traced label-decision prompt: its trace and the logits of the label tokens at its last position.
+#[derive(Debug, Clone, Default)]
+pub struct TracedLabels {
+    pub ubatch: Vec<u32>, pub leaves: Vec<[u8; 32]>, pub seq: Option<Vec<[u8; 32]>>, pub logits: Vec<f32>,
+}
+
+/// Traced evaluation of the prompt `tokens` with nothing generated (caller holds the engine).
+#[allow(clippy::type_complexity)]
+fn trace_prompt(e: &Engine, s: &State, tokens: &[i32]) -> Result<(Vec<u32>, Vec<[u8; 32]>, Option<Vec<[u8; 32]>>), GenError> {
+    if tokens.is_empty() || tokens.len() > c_int::MAX as usize { return Err(GenError::Failed("invalid decision prompt".into())); }
+    if tokens.len() + 16 > e.n_ctx.max(0) as usize {
+        return Err(GenError::PromptTooLong(format!("{} prompt tokens do not fit the {}-token context", tokens.len(), e.n_ctx)));
+    }
+    let capture = Capture::install(e, s, &[]).map_err(GenError::Failed)?;
+    let rc = unsafe { (s.api.trace_tokens)(e.model, tokens.as_ptr(), tokens.len() as c_int) };
+    if rc != 0 {
+        let d = capture.error.clone().unwrap_or_else(|| detail(s.api, "Vulkan traced evaluation failed"));
+        return Err(if rc == -2 { GenError::PromptTooLong(d) } else { GenError::Failed(d) });
+    }
+    read_trace(e, s, &capture, tokens.len()).map_err(GenError::Failed)
+}
+
+/// Traces `tokens` as the prompt of a decision model and reads its head rows.
+pub fn trace_decision(gguf: &str, gpu: usize, tokens: &[i32]) -> Result<TracedDecision, GenError> {
+    let _selection = select_gpu(gpu);
+    let guard = engine().lock().map_err(|_| GenError::Unavailable)?;
+    let e = guard.as_ref().filter(|e| e.gguf == gguf).ok_or(GenError::Unavailable)?;
+    let s = e.trace.as_ref().filter(|s| s.leaves > 0).ok_or(GenError::Unavailable)?;
+    let (ubatch, leaves, seq) = trace_prompt(e, s, tokens)?;
+    let mut n: c_int = 0;
+    let rc = unsafe { (s.api.decision_rows)(e.model, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, &mut n) };
+    if rc == -1 || n <= 0 { return Err(GenError::Failed(detail(s.api, "no Vulkan decision rows"))); }
+    let mut positions = vec![0u32; n as usize];
+    let mut flat = vec![0f32; n as usize * 1024];
+    let width = unsafe { (s.api.decision_rows)(e.model, positions.as_mut_ptr(), n, flat.as_mut_ptr(), flat.len(), &mut n) };
+    if width <= 0 || n as usize != positions.len() || n as usize * width as usize > flat.len() {
+        return Err(GenError::Failed(format!("Vulkan decision rows unavailable ({width})")));
+    }
+    let rows = flat.chunks_exact(width as usize).take(n as usize).map(<[f32]>::to_vec).collect();
+    Ok(TracedDecision { ubatch, leaves, seq, positions, rows })
+}
+
+/// Traced evaluation of the prompt `tokens` and the logits of `labels` at its last position.
+pub fn trace_labels(gguf: &str, gpu: usize, tokens: &[i32], labels: &[u32]) -> Result<TracedLabels, GenError> {
+    let _selection = select_gpu(gpu);
+    let guard = engine().lock().map_err(|_| GenError::Unavailable)?;
+    let e = guard.as_ref().filter(|e| e.gguf == gguf).ok_or(GenError::Unavailable)?;
+    let s = e.trace.as_ref().filter(|s| s.leaves > 0).ok_or(GenError::Unavailable)?;
+    let (ubatch, leaves, seq) = trace_prompt(e, s, tokens)?;
+    let ids: Vec<i32> = labels.iter().map(|&l| l as i32).collect();
+    let mut logits = vec![0f32; ids.len()];
+    let rc = unsafe { (s.api.last_logits)(e.model, ids.as_ptr(), ids.len() as c_int, logits.as_mut_ptr()) };
+    if rc != 0 { return Err(GenError::Failed(format!("Vulkan label logits unavailable ({rc})"))); }
+    Ok(TracedLabels { ubatch, leaves, seq, logits })
 }
 
 pub fn replay_multi(gguf: &str, gpu: usize, tokens: &[i32], n_prompt: u32, caps: &[(u32, u32)], slot_bytes: usize) -> Result<Vec<Vec<u8>>, String> {
