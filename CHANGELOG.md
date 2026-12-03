@@ -1,3 +1,37 @@
+# Keryx Miner Supr v0.18.1 — H18 on AMD cards (t0 and t1)
+
+v0.18.0 stops AMD cards at the H18 gate. v0.18.1 lets them mine it. NVIDIA
+mining, kernels and engine are unchanged from v0.18.0.
+
+- AMD cards mine the H18 tiers **t0 (Kev-4B, 8 GB class)** and **t1
+  (GLiDE-9B, 12 GB class and larger)**, answer decision requests (including
+  the pool's short liveness requests) and build their audit openings.
+- The H18 models of t2 and above are not served on AMD yet. A card on such a
+  tier, whether pinned, forced or chosen automatically, mines t1 from the
+  gate. A 16 GB or 24 GB AMD card therefore keeps mining.
+- Switch at the gate: the AMD backend keeps one model per process, so the
+  miner restarts itself at the first job at or after the gate and loads the
+  H18 model it downloaded in the background. Expect about two minutes
+  without shares. On Linux the restart is in place. On Windows the miner exits
+  with code 75 and the bundled `start.bat` now starts it again; HiveOS, mmpOS,
+  SMOS and Docker restart it as before.
+- A start after the expected gate time loads the H18 lineup directly. A miner
+  with the H18 model loaded while jobs are still below the gate waits and
+  starts mining at the gate.
+- Large model tensors are uploaded to the card in pieces of 256 MiB. Without
+  this an RX 9070 XT (Mesa RADV) reset while loading GLiDE-9B.
+- The AMD engine library changed (trace ABI 2). Install the complete package.
+  Answers given with the v0.18.0 AMD engine cannot be replayed by the new
+  one: on a pool, update an AMD rig when no audit of its earlier answers is
+  outstanding.
+
+Tested on real cards with the gate simulated on an isolated test setup: t1 on
+an RX 7900 XTX and an RX 9070 XT, t0 on an RX 9070 XT, decision request and
+audit opening on both tiers, a live gate crossing from the old t3 model to t1,
+a start after the gate and a start before it. Not run: 8 GB and 12 GB AMD
+cards, RDNA1/RDNA2 and older cards, Windows AMD hardware. Details:
+[docs/H18.md](docs/H18.md).
+
 # Keryx Miner Supr v0.18.0 — H18 and node 1.6.9
 
 **Mandatory update for mining after the H18 gate.** Matches

@@ -921,6 +921,11 @@ impl MinerManager {
                             // process restarts into the H18 lineup, or the H18 model waits for the
                             // gate) — do not install, load or retry anything, idle honestly.
                             if pom_driver::h18_stop(daa).is_some() {
+                                // Waiting for the gate with the H18 model loaded: set the walk up
+                                // now, so the first job at the gate is mined at once.
+                                if pom_driver::h18_waiting() && !pom_driver::is_installed() {
+                                    let _ = pom_driver::ensure_installed();
+                                }
                                 std::thread::sleep(std::time::Duration::from_millis(1000));
                                 continue;
                             }

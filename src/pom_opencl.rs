@@ -2287,6 +2287,11 @@ pub fn h18_stopped() -> bool {
     H18_AT_GATE.load(Ordering::Relaxed) || H18_WAITING.load(Ordering::Relaxed)
 }
 
+/// Whether the H18 lineup is loaded and waits for the gate (the job at hand is below it).
+pub fn h18_waiting() -> bool {
+    H18_WAITING.load(Ordering::Relaxed)
+}
+
 /// The status line for [`h18_stopped`].
 pub fn h18_status() -> &'static str {
     if H18_RESTART_DUE.load(Ordering::Relaxed) {

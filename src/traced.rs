@@ -153,6 +153,7 @@ pub fn patch_set_hash() -> [u8; 32] {
         &include_bytes!("../tools/keryx-llama/vulkan-patches/0007-canonical-offset-products.patch")[..],
         &include_bytes!("../tools/keryx-llama/vulkan-patches/0008-unaccelerated-integer-dot.patch")[..],
         &include_bytes!("../tools/keryx-llama/vulkan-patches/0009-decision-head-without-lm-head.patch")[..],
+        &include_bytes!("../tools/keryx-llama/vulkan-patches/0010-bounded-buffer-writes.patch")[..],
         &include_bytes!("../tools/keryx-llama/keryx_vk_trace.inc.cpp")[..],
         &include_bytes!("vulkan_trace_seq.rs")[..],
     ] {

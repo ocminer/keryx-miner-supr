@@ -2,7 +2,7 @@
 
 Suprnova fork of the [keryx-labs/keryx-miner](https://github.com/keryx-labs/keryx-miner) GPU miner.
 
-**v0.18.0 H18 upgrade:** compatible with keryx-node **v1.6.9**; mandatory for
+**v0.18.1:** H18 on AMD cards (tiers t0 and t1). **v0.18.0 H18 upgrade:** compatible with keryx-node **v1.6.9**; mandatory for
 mining after mainnet DAA **171,205,000** (expected Saturday 2026-12-05 around
 14:00 UTC; testnet: **3,000**). From the gate there are eight tiers with new
 models: t0 Kev-4B, t1 GLiDE-9B, t2 Gemma-4-26B-A4B, t3 Inkling-2-Mini, t4
@@ -10,8 +10,10 @@ Qwen3.8-27B-TURBO, t5 Ling-3.2-air, t6 GLM-5.3-Flash, t7 DeepSeek-V4.1-Flash.
 t0 and t1 are decision models; t2..t7 serve chat. Until the gate the miner
 mines the current lineup as v0.16.9 and downloads its tier's H18 model in the
 background; at the gate each NVIDIA card swaps model without a restart. Linux
-NVIDIA (modern and legacy) supports H18. AMD cards mine until the gate and then
-stop: H18 is not supported on AMD in this version.
+NVIDIA (modern and legacy) supports H18. From v0.18.1 AMD cards mine H18 tiers
+t0 (Kev-4B) and t1 (GLiDE-9B), answer decision requests and their audits, and
+change lineup at the gate by restarting themselves; an AMD card on a higher
+tier mines t1 from the gate.
 Windows NVIDIA is built by CI from the same source; H18 was not run on Windows hardware.
 [H18 lineup, switch and validation details](docs/H18.md).
 
@@ -292,9 +294,14 @@ the mining backend on cards that do not host inference; the OpenCL-only path doe
 H15 context-pad jobs. RDNA1 (RX 5600/5700) remains excluded from Vulkan mining because of a
 known buffer-address driver hang. These cards are not qualified for H15 mining by this release.
 
-**AMD and H18.** H18 is not supported on AMD cards in this version. They mine the current lineup
-until the H18 gate (mainnet DAA 171,205,000) and then stop; the H18 decision models (tiers 0 and 1)
-are refused on this backend. See [docs/H18.md](docs/H18.md).
+**AMD and H18.** From v0.18.1 AMD cards mine the H18 tiers t0 (Kev-4B, 8 GB class) and t1
+(GLiDE-9B, 12 GB class and larger) and answer decision requests and their audits. The H18 models of
+t2 and above are not served on AMD yet: a card on such a tier (pinned, forced or automatic) mines t1
+from the gate. The AMD backend keeps one model per process, so at the H18 gate (mainnet DAA
+171,205,000) the miner restarts itself and loads the H18 model, which it downloaded in the
+background; expect about two minutes without shares. On Linux the restart happens in place. On
+Windows the miner exits with code 75 and the bundled `start.bat` starts it again. See
+[docs/H18.md](docs/H18.md).
 
 The earlier v4 measurements below are historical and are **not H15 hashrates**: RX 7600 XT
 0.58 MH/s, RX 7900 XTX 1.44 MH/s and MI50 0.96 MH/s with shared Vulkan weights.
@@ -527,8 +534,8 @@ fits on a 32 GB card running it.
 Before the gate the miner downloads its tier's H18 model in the background and pre-builds its
 possession tree, so both models of the tier are on disk until the gate. This needs a writable model
 directory and network access; a shared, read-only or offline model directory must have the H18
-model placed there before the gate. NVIDIA cards switch over in place at the gate. AMD cards mine
-until the gate and then stop: H18 is not supported on AMD in this version.
+model placed there before the gate. NVIDIA cards switch over in place at the gate. AMD cards restart
+the miner at the gate and load their H18 model (t0 or t1) from the same directory.
 Details: [docs/H18.md](docs/H18.md).
 
 The tier flags are stable, but retired models are no longer mineable. The current models carry

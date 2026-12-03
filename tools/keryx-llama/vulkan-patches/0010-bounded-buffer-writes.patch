@@ -1,0 +1,23 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+index f7a21dd..0aed236 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-buffers.cpp
+@@ -535,7 +535,17 @@ void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * src, si
+ 
+ void ggml_vk_buffer_write(vk_buffer& dst, size_t offset, const void * src, size_t size) {
+     VK_LOG_DEBUG("ggml_vk_buffer_write(" << size << ")");
+-    ggml_vk_buffer_write_2d(dst, offset, src, size, size, size, 1);
++    // keryx: one transfer of more than 1 GiB stalls the queue of some drivers until the device is
++    // lost (RADV on RDNA4 while a model with such a tensor loads); write it in bounded pieces.
++    const size_t piece = (size_t) 256 << 20;
++    if (size <= piece) {
++        ggml_vk_buffer_write_2d(dst, offset, src, size, size, size, 1);
++        return;
++    }
++    for (size_t done = 0; done < size; done += piece) {
++        const size_t n = std::min(piece, size - done);
++        ggml_vk_buffer_write_2d(dst, offset + done, (const uint8_t *) src + done, n, n, n, 1);
++    }
+ }
+ 
+ bool ggml_vk_buffer_read_2d_async(vk_context subctx, vk_buffer& src, size_t offset, void * dst, size_t spitch, size_t dpitch, size_t width, size_t height, bool sync_staging) {

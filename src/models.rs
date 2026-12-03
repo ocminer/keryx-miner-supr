@@ -817,8 +817,11 @@ pub fn pom_models_all_eras(tier: Tier) -> Vec<&'static ModelSpec> {
     if stage_post_h18()
         && std::env::var("KERYX_H18_STAGE").is_err()
         && now_unix() < H18_MAINNET_ETA_UNIX.saturating_add(H18_PRE_ERA_PREFETCH_GRACE_SECS)
+        && !cfg!(feature = "pom-opencl")
     {
         // Started just after the ETA: the gate may still be some blocks away, keep the old model.
+        // Not on AMD/OpenCL: its one resident model cannot switch back in place, so the old model
+        // would only be a download nobody uses (it waits for the gate instead, see `pom_opencl`).
         push(tier.pom_spec_at(crate::pom::private_inference_activation_daa()));
     }
     let h18 = crate::pom::h18_activation_daa();
