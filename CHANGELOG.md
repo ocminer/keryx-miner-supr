@@ -1,3 +1,82 @@
+# Keryx Miner Supr v0.18.0 — H18 and node 1.6.9
+
+**Mandatory update for mining after the H18 gate.** Matches
+[keryx-node v1.6.9](https://github.com/Keryx-Labs/keryx-node/releases/tag/v1.6.9-PoM)
+and upstream keryx-miner [c23afa3](https://github.com/Keryx-Labs/keryx-miner/commit/c23afa3).
+Mainnet gate: DAA **171,205,000**, expected Saturday 2026-12-05 around 14:00
+UTC. Testnet gate: DAA **3,000**; the testnet H15/H16 gates are now DAA 1, as
+upstream. Pools may refuse older versions from the gate.
+
+- Eight tiers from the gate, one model per tier:
+
+  | Tier | Flag | Model from H18 | VRAM class |
+  |---|---|---|---:|
+  | t0 | `--very-light` | Kev-4B (Q8_0), decision model | 8 GB |
+  | t1 | `--light` | GLiDE-9B (Q8_0), decision model | 12 GB |
+  | t2 | `--tier t2` | Gemma-4-26B-A4B (IQ4_XS) | 16 GB |
+  | t3 | `--high` | Inkling-2-Mini (Q5_K) | 24 GB |
+  | t4 | `--very-high` | Qwen3.8-27B-TURBO (Q8_0) | 32 GB |
+  | t5 | `--ultra` | Ling-3.2-air (IQ4_XS) | 80 GB |
+  | t6 | `--very-ultra` | GLM-5.3-Flash (IQ2_XXS) | 96 GB |
+  | t7 | `--max` | DeepSeek-V4.1-Flash (IQ2_XXS) | 141 GB |
+
+  `--tier auto|t0..t7` and per-card `--force-model t0,…` accept t0..t7.
+- Automatic switch: before the gate the miner mines and serves the current
+  lineup exactly as v0.16.9. It downloads its tier's H18 model in the
+  background and pre-builds its possession tree. Every job is mined by its own
+  DAA, so at the gate each NVIDIA card swaps to its H18 model without a
+  restart (old model unloaded, new model loaded, self-test, new context pad).
+  A start after the expected gate time stages the H18 lineup directly.
+- Models on disk: the tier's H18 model must be present before the gate. The
+  miner downloads it by itself if the model directory is writable and online;
+  rigs with a shared or offline model directory must have it placed there.
+- Decision models: t0 and t1 answer on-chain decision requests (a question
+  with a fixed list of options; the model returns one score per option)
+  instead of generating text. Their answers are always traced. t2..t7 serve
+  chat.
+- H18 context pads per tier, mirror of the node: 2291 / 1431 / 996 / 4017 /
+  1933 / 11488 / 2848 / 9216 MiB for t0..t7.
+- The possession-tree root and chunk count of all eight H18 models are pinned
+  to the node's values, so a damaged or wrong model file is detected before
+  mining.
+- Engine: the in-process llama.cpp engine moved from tag b10015 to b12835 with
+  the upstream trace patch series (`tools/keryx-llama/patches` 0001–0018) plus
+  this fork's DP4A K-quant patch (0019); engine ABI 5. Traces made by the
+  previous engine cannot be replayed by the new one: on a pool, upgrade a rig
+  when no audit of its earlier answers is outstanding.
+- Stratum: no new messages. Decision requests arrive as `mining.ai_request`
+  with `max_tokens` 0 and a binary prompt and are answered in the trace
+  extension body. The capability declaration is sent again at the first job
+  and at the gate. The trace tier of a request must match the model's tier at
+  the job DAA. zstd job headers and proofs are unchanged from v0.16.9.
+- New switches: `KERYX_H18_STAGE=pre|post` forces the lineup staged at start.
+  `KERYX_H18_ACTIVATION_DAA` is for isolated staging networks only; never set
+  it on mainnet.
+
+Platform status:
+
+- Linux NVIDIA, modern and legacy lines: H18 supported.
+- Windows NVIDIA: built from the same source.
+  <!-- TODO release: Windows/CI status -->
+- AMD (Vulkan/OpenCL line): H18 is **not supported in this version**. AMD
+  cards mine until the gate and then stop. Decision models are refused on this
+  backend. <!-- TODO release: confirm AMD behaviour at the gate -->
+- macOS: no H18 mining, as before for H15/H16.
+
+Tested on real cards with the gate simulated on an isolated test setup. These
+are functional checks, not speed measurements and not on-chain H18 results:
+traced self-tests passed for t0 (RTX 3070), t1 and t2 (RTX 5080), t3 and t4
+(RTX 5090); live switch at the gate for t1 (RTX 5080); decision request and
+audit opening answered by t0 and t1; proof sizes 296–440 KB. The pre-gate
+lineup was mined on a public pool with accepted shares. t4 used about 31.4 GB
+of VRAM, so nothing else fits on a 32 GB card running it. t5–t7 were not run;
+no such hardware was available.
+
+Unit tests in the NVIDIA configuration: 172 library, 156 binary, 1 integration
+and 265 verifier-library tests pass. <!-- TODO release: test counts -->
+
+No hashrate change is claimed. Details: [docs/H18.md](docs/H18.md).
+
 # Keryx Miner Supr v0.16.9 — zstd-compressed pool traffic
 
 - Job headers (pool → miner): the miner asks every pool for zstd-compressed

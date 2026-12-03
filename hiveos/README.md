@@ -3,7 +3,10 @@
 The AMD package includes Vulkan H15 mining, verifiable inference and audit replay.
 Mining and inference share the same GPU and resident model. Mining pauses during
 an inference request or audit and resumes afterward. Install the complete package
-so the miner and its Vulkan sidecars have matching interfaces.
+so the miner and its Vulkan sidecars have matching interfaces. The AMD package
+does not support H18: AMD cards mine until the H18 gate (mainnet DAA
+171,205,000) and then stop. See [docs/H18.md](../docs/H18.md).
+<!-- TODO release: confirm AMD behaviour at the gate -->
 
 HiveOS rigs run an **older glibc** (Ubuntu 20.04 = glibc 2.31) than the dev rig
 (Ubuntu 24.04 = glibc 2.39). A binary built natively on the dev rig needs up to
