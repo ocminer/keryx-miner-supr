@@ -7268,24 +7268,36 @@ mod era_swap_decision_tests {
     use super::era_model_for;
     use crate::models::{GEMMA_4_12B_ABLITERATED, GLM_4_9B_0414, KIMI_LINEAR_48B, QWEN3_5_9B_ABLITERATED, QWEN3_6_27B, QWEN3_8_27B};
 
-    /// The per-card hot-swap decision: only tier 3 changes, exactly at the gate, in both
-    /// directions (an early post-gate staging swaps back for pre-gate blocks); everything else and
-    /// unknown models never swap.
+    /// The per-card hot-swap decision. At the H14 gate only tier 3 changes, exactly at the gate, in
+    /// both directions (an early post-gate staging swaps back for pre-gate blocks). At the H18 gate
+    /// every tier changes to its H18 model, again in both directions. Unknown models never swap.
     #[test]
-    fn era_model_for_swaps_only_tier_3_at_the_gate() {
+    fn era_model_for_follows_the_lineup_of_the_block() {
         let gate = crate::pom::private_inference_activation_daa();
+        let h18 = crate::pom::h18_activation_daa();
         let name = |m: &[u8; 32], daa| era_model_for(m, daa).map(|s| s.name);
         assert_eq!(name(&QWEN3_6_27B.model_id, gate - 1), None);
         assert_eq!(name(&QWEN3_6_27B.model_id, gate), Some("qwen3.8-27b"));
-        assert_eq!(name(&QWEN3_6_27B.model_id, u64::MAX), Some("qwen3.8-27b"));
+        assert_eq!(name(&QWEN3_6_27B.model_id, h18 - 1), Some("qwen3.8-27b"));
         assert_eq!(name(&QWEN3_8_27B.model_id, gate), None);
         assert_eq!(name(&QWEN3_8_27B.model_id, gate - 1), Some("qwen3.6-27b"));
         for spec in [&QWEN3_5_9B_ABLITERATED, &GLM_4_9B_0414, &GEMMA_4_12B_ABLITERATED, &KIMI_LINEAR_48B] {
-            for daa in [0, gate - 1, gate, u64::MAX] {
-                assert_eq!(name(&spec.model_id, daa), None, "{} must never swap", spec.name);
+            for daa in [0, gate - 1, gate, h18 - 1] {
+                assert_eq!(name(&spec.model_id, daa), None, "{} must not swap before H18", spec.name);
             }
         }
+        // H18: tier for tier, old model -> lineup model at the gate, and back for a pre-gate block.
+        let old = [&QWEN3_5_9B_ABLITERATED, &GLM_4_9B_0414, &GEMMA_4_12B_ABLITERATED, &QWEN3_8_27B, &KIMI_LINEAR_48B];
+        for (tier, spec) in old.iter().enumerate() {
+            let next = crate::models::H18_LINEUP[tier];
+            for daa in [h18, h18 + 1, u64::MAX] {
+                assert_eq!(name(&spec.model_id, daa), Some(next.name), "tier {tier} must swap at H18");
+                assert_eq!(name(&next.model_id, daa), None, "tier {tier} H18 model stays after the gate");
+            }
+            assert_eq!(name(&next.model_id, h18 - 1), Some(spec.name), "tier {tier} swaps back before the gate");
+        }
         assert_eq!(name(&[0u8; 32], gate), None);
+        assert_eq!(name(&[0u8; 32], h18), None);
     }
 }
 

@@ -3651,7 +3651,9 @@ struct ModelAnnouncement {
 impl ModelAnnouncement {
     /// `loaded` keeps the fork's declaration order (upstream sorts the ids).
     fn new(loaded: Vec<[u8; 32]>, job_daa: u64) -> Self {
-        let trace_model = loaded.iter().find_map(|id| pom_tier_index(id, job_daa).map(|tier| (*id, tier)));
+        // No job yet (DAA 0): the active lineup is unknown, so no trace model is announced; the first
+        // job then changes the announcement and triggers the re-declare (as upstream).
+        let trace_model = if job_daa == 0 { None } else { loaded.iter().find_map(|id| pom_tier_index(id, job_daa).map(|tier| (*id, tier))) };
         let ids: Vec<_> = loaded.into_iter().map(hex::encode).collect();
         Self { ids, trace_model }
     }

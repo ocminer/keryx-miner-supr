@@ -693,14 +693,45 @@ pub fn stage_post_h14() -> bool {
     })
 }
 
-/// The DAA whose lineup startup staging uses: the H14 gate once `stage_post_h14()`, else the H6
-/// (`pom_v3`) gate — i.e. the pre-H14 lineup, byte-identical to 0.13.4.
-///
-/// H18 is NOT staged here: there is no wall-clock estimate for that gate, so a start stages the
-/// pre-H18 lineup, prefetches the tier's H18 model (`pom_models_all_eras`) and is corrected by the
-/// first job's DAA like any other wrong guess (CUDA hot-swap / AMD+Metal pause).
+/// Estimated wall-clock time of the mainnet H18 gate (2026-12-05 14:00 UTC, the node release's
+/// estimate for DAA 171 205 000). Like [`H14_MAINNET_ETA_UNIX`] it ONLY chooses the lineup staged
+/// at startup; every job is mined by its own DAA and a wrong guess is corrected at the first job.
+pub const H18_MAINNET_ETA_UNIX: u64 = 1_796_479_200;
+
+/// After this long past the ETA a fresh start no longer keeps the pre-H18 model of its tier.
+const H18_PRE_ERA_PREFETCH_GRACE_SECS: u64 = 24 * 3600;
+
+/// `KERYX_H18_STAGE=pre|post` forces the startup staging era. Otherwise an overridden or testnet
+/// gate stages pre-gate (the first job corrects it) and mainnet stages the H18 lineup once the ETA
+/// has passed.
+fn stage_post_h18_at(now: u64, forced: Option<&str>, gate_is_mainnet: bool) -> bool {
+    match forced.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(ref s) if s == "post" => return true,
+        Some(ref s) if s == "pre" => return false,
+        _ => {}
+    }
+    gate_is_mainnet && now >= H18_MAINNET_ETA_UNIX
+}
+
+/// Whether startup staging should already use the H18 lineup (see `stage_post_h18_at`).
+pub fn stage_post_h18() -> bool {
+    static CELL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CELL.get_or_init(|| {
+        stage_post_h18_at(
+            now_unix(),
+            std::env::var("KERYX_H18_STAGE").ok().as_deref(),
+            crate::pom::h18_activation_daa() == crate::pom::H18_ACTIVATION_DAA,
+        )
+    })
+}
+
+/// The DAA whose lineup startup staging uses: the H18 gate once `stage_post_h18()`, else the H14
+/// gate once `stage_post_h14()`, else the H6 (`pom_v3`) gate. A wrong guess is corrected by the
+/// first job's DAA (CUDA hot-swap / AMD+Metal pause).
 pub fn staging_daa() -> u64 {
-    if stage_post_h14() {
+    if stage_post_h18() {
+        crate::pom::h18_activation_daa()
+    } else if stage_post_h14() {
         crate::pom::private_inference_activation_daa()
     } else {
         crate::pom::pom_v3_activation_daa()
@@ -727,6 +758,13 @@ pub fn pom_models_all_eras(tier: Tier) -> Vec<&'static ModelSpec> {
     {
         // Started just after the ETA: the gate may still be a few blocks away, keep the old one.
         push(tier.pom_spec_at(crate::pom::pom_v3_activation_daa()));
+    }
+    if stage_post_h18()
+        && std::env::var("KERYX_H18_STAGE").is_err()
+        && now_unix() < H18_MAINNET_ETA_UNIX.saturating_add(H18_PRE_ERA_PREFETCH_GRACE_SECS)
+    {
+        // Started just after the ETA: the gate may still be some blocks away, keep the old model.
+        push(tier.pom_spec_at(crate::pom::private_inference_activation_daa()));
     }
     let h18 = crate::pom::h18_activation_daa();
     if h18 != u64::MAX {
