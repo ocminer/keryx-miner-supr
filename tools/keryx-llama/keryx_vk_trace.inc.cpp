@@ -10,6 +10,9 @@ struct KeryxVkTrace {
     bool sequence = false;
     int (*after_batch)(void*, uint32_t) = nullptr;
     void* callback_data = nullptr;
+    // The host reads the cache rows in slices while the evaluation runs (sequence leaves of a
+    // model with sliding-window layers): those layers keep only their window.
+    bool windowed = false;
     // H18 decision model with a pointer head (`<arch>.decision.type` = kev): every position is an
     // output row, and the head rows of the marker positions and of the last prompt position are kept.
     bool decision = false;
@@ -50,7 +53,7 @@ static int keryx_vk_trace_context(KeryxLlama* h) {
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     // The proof may open an earlier position of a sliding-window layer after
     // generation. Keep its cache rows instead of recycling their storage.
-    cp.swa_full = true;
+    cp.swa_full = !h->trace->windowed;
     if (h->trace->decision) {
         cp.embeddings = true;
         cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
@@ -145,7 +148,9 @@ extern "C" {
 
 // 2 = H18: keryx_llama_tokenize, keryx_llama_trace_tokens, keryx_llama_decision_rows and
 // keryx_llama_last_logits; decision models with a pointer head trace every position as an output.
-int keryx_llama_vk_trace_abi() { return 2; }
+// 3 = keryx_llama_vk_sequence_windowed and keryx_llama_vk_sequence_state_range (cache rows read in
+// slices, sliding-window layers keep only their window).
+int keryx_llama_vk_trace_abi() { return 3; }
 const char* keryx_llama_last_error() { return keryx_vk_trace_error.c_str(); }
 
 // Identity comes from the physical device owning the model, not an OpenCL or
@@ -275,6 +280,46 @@ size_t keryx_llama_vk_sequence_state(KeryxLlama* h, uint8_t* out, size_t cap) tr
     if (!out) return need;
     if (cap < need) return 0;
     return llama_state_seq_get_data_ext(h->ctx, out, cap, 0, 1u << 31);
+} catch (const std::exception& e) {
+    keryx_vk_trace_error = std::string("Vulkan trace operation failed: ") + e.what();
+    return 0;
+} catch (...) {
+    keryx_vk_trace_error = "Vulkan trace operation failed with an unknown native exception";
+    return 0;
+}
+
+// Sliding-window layers keep only their window when `on`; the host must then read the cache rows
+// of every position with keryx_llama_vk_sequence_state_range before the window passes them
+// (at least every 128 positions). 0 ok, -1 arguments, -2 the model's window is too small.
+int keryx_llama_vk_sequence_windowed(KeryxLlama* h, int on) try {
+    if (!h || !h->model || !h->trace) return -1;
+    if (on && h->model->hparams.n_swa < 512) {
+        h->trace->windowed = false;
+        return -2;
+    }
+    h->trace->windowed = on != 0;
+    return 0;
+} catch (...) {
+    keryx_vk_trace_error = "Vulkan trace operation failed with an unknown native exception";
+    return -5;
+}
+
+// The sequence state of the cells holding positions [p0, p1) (same layout as
+// keryx_llama_vk_sequence_state). Returns the size (with `out` null: the size needed), 0 on error.
+size_t keryx_llama_vk_sequence_state_range(KeryxLlama* h, uint32_t p0, uint32_t p1, uint8_t* out, size_t cap) try {
+    if (!h || !h->ctx || !h->trace || p1 <= p0) return 0;
+    llama_keryx_state_range((llama_pos)p0, (llama_pos)p1);
+    size_t n = 0;
+    try {
+        const size_t need = llama_state_seq_get_size_ext(h->ctx, 0, 1u << 31);
+        if (!out) n = need;
+        else if (cap >= need) n = llama_state_seq_get_data_ext(h->ctx, out, cap, 0, 1u << 31);
+    } catch (...) {
+        llama_keryx_state_range(-1, -1);
+        throw;
+    }
+    llama_keryx_state_range(-1, -1);
+    return n;
 } catch (const std::exception& e) {
     keryx_vk_trace_error = std::string("Vulkan trace operation failed: ") + e.what();
     return 0;

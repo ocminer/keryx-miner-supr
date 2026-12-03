@@ -243,10 +243,84 @@ pub(crate) struct LayerCache {
 /// carries its 2D position and token (`llama_kv_cell_ext`, 12 bytes) after its sequence count; the
 /// state does not say so, and only one of the two readings holds positions `0..n_pos` in order.
 pub(crate) fn parse_kv_state(b: &[u8], n_pos: usize, spec: &SeqSpec) -> Result<Vec<LayerCache>> {
-    parse_kv_state_ext(b, n_pos, spec, 0).or_else(|e| parse_kv_state_ext(b, n_pos, spec, 12).map_err(|_| e))
+    parse_kv_range(b, 0, n_pos, spec)
 }
 
-fn parse_kv_state_ext(b: &[u8], n_pos: usize, spec: &SeqSpec, cell_ext: usize) -> Result<Vec<LayerCache>> {
+/// As [`parse_kv_state`] for a state that holds only the cells of positions `p0..p0 + n_pos`
+/// (`keryx_llama_vk_sequence_state_range`). The cells of a sliding-window cache are reused, so
+/// they come in any order: every position of the range must be there exactly once, and the rows
+/// are returned in position order.
+pub(crate) fn parse_kv_range(b: &[u8], p0: usize, n_pos: usize, spec: &SeqSpec) -> Result<Vec<LayerCache>> {
+    parse_kv_state_ext(b, p0, n_pos, spec, 0).or_else(|e| parse_kv_state_ext(b, p0, n_pos, spec, 12).map_err(|_| e))
+}
+
+/// The cache rows of a traced evaluation, read in slices while it runs so that sliding-window
+/// layers need not keep every row until the end (`keryx_llama_vk_sequence_windowed`).
+pub(crate) struct KvSink {
+    layers: Vec<LayerCache>,
+    fed: usize,
+    captured: usize,
+}
+
+impl KvSink {
+    /// Positions between two reads. Far below the smallest window the engine accepts (512), so no
+    /// row is overwritten before it is read.
+    pub(crate) const STEP: usize = 128;
+
+    /// Whether `spec` has sliding-window attention layers (the only reason to read in slices).
+    pub(crate) fn wanted(spec: &SeqSpec) -> bool {
+        spec.attn.iter().any(|a| a.swa)
+    }
+
+    pub(crate) fn new() -> Self {
+        Self { layers: Vec::new(), fed: 0, captured: 0 }
+    }
+
+    /// Notes a decoded batch of `n_tokens`; reads the pending positions once [`Self::STEP`] are due.
+    /// `read(p0, p1)` returns the sequence state of positions `p0..p1`.
+    pub(crate) fn after_batch_with(&mut self, n_tokens: usize, spec: &SeqSpec, read: impl FnOnce(usize, usize) -> Result<Vec<u8>>) -> Result<()> {
+        self.fed += n_tokens;
+        if self.fed - self.captured >= Self::STEP {
+            self.flush(spec, read)?;
+        }
+        Ok(())
+    }
+
+    /// Reads every position fed and not yet read.
+    pub(crate) fn flush(&mut self, spec: &SeqSpec, read: impl FnOnce(usize, usize) -> Result<Vec<u8>>) -> Result<()> {
+        if self.fed == self.captured {
+            return Ok(());
+        }
+        let state = read(self.captured, self.fed)?;
+        let part = parse_kv_range(&state, self.captured, self.fed - self.captured, spec)?;
+        if self.layers.is_empty() {
+            self.layers = part;
+        } else {
+            if part.len() != self.layers.len() {
+                return Err(anyhow!("cache slice has {} layers, expected {}", part.len(), self.layers.len()));
+            }
+            for (l, p) in self.layers.iter_mut().zip(part) {
+                if l.k_row != p.k_row || l.v_row != p.v_row {
+                    return Err(anyhow!("cache slice rows changed size"));
+                }
+                l.k.extend_from_slice(&p.k);
+                l.v.extend_from_slice(&p.v);
+            }
+        }
+        self.captured = self.fed;
+        Ok(())
+    }
+
+    /// The rows of positions `0..n_pos` of every layer, once all of them were read.
+    pub(crate) fn layers(&self, n_pos: usize) -> Result<&[LayerCache]> {
+        if self.captured != n_pos || self.fed != n_pos {
+            return Err(anyhow!("cache rows of {} positions read for {n_pos} ({} fed)", self.captured, self.fed));
+        }
+        Ok(&self.layers)
+    }
+}
+
+fn parse_kv_state_ext(b: &[u8], p0: usize, n_pos: usize, spec: &SeqSpec, cell_ext: usize) -> Result<Vec<LayerCache>> {
     let mut o = 0usize;
     let mut take = |n: usize| -> Result<&[u8]> {
         let end = o.checked_add(n).ok_or_else(|| anyhow!("cache state offset overflow"))?;
@@ -269,13 +343,20 @@ fn parse_kv_state_ext(b: &[u8], n_pos: usize, spec: &SeqSpec, cell_ext: usize) -
         if u32_at(take(4)?) != 1 { return Err(anyhow!("the cache has several streams")); }
         let cells = u32_at(take(4)?) as usize;
         if cells != n_pos { return Err(anyhow!("the cache holds {cells} cells for {n_pos} positions")); }
-        for i in 0..cells {
+        // order[i] = index, within the range, of the position cell `i` holds.
+        let mut order = vec![usize::MAX; cells];
+        let mut seen = vec![false; cells];
+        for (i, slot) in order.iter_mut().enumerate() {
             let pos = u32_at(take(4)?);
             let n_seq = u32_at(take(4)?);
             take(cell_ext)?;
             let seq = if n_seq == 1 { u32_at(take(4)?) } else { u32::MAX };
-            if pos as usize != i || seq != 0 { return Err(anyhow!("cache cell {i} holds position {pos} of {n_seq} sequences")); }
+            let at = (pos as usize).checked_sub(p0).filter(|&a| a < cells && !seen[a] && seq == 0);
+            let Some(at) = at else { return Err(anyhow!("cache cell {i} holds position {pos} of {n_seq} sequences")) };
+            seen[at] = true;
+            *slot = at;
         }
+        let in_order = order.iter().enumerate().all(|(i, &a)| i == a);
         let v_trans = u32_at(take(4)?);
         let n_layer = u32_at(take(4)?) as usize;
         if n_layer != group.len() { return Err(anyhow!("cache has {n_layer} layers, expected {}", group.len())); }
@@ -291,7 +372,16 @@ fn parse_kv_state_ext(b: &[u8], n_pos: usize, spec: &SeqSpec, cell_ext: usize) -
                 if ty != GGML_Q8_0 { return Err(anyhow!("cache layer {} is not q8_0 (type {ty})", a.layer)); }
                 let expected = a.n_head_kv as usize * (a.head_dim as usize / 32 * 34);
                 if row != expected { return Err(anyhow!("cache layer {} row has {row} bytes, expected {expected}", a.layer)); }
-                let rows = take(row.checked_mul(cells).ok_or_else(|| anyhow!("cache row size overflow"))?)?.to_vec();
+                let raw = take(row.checked_mul(cells).ok_or_else(|| anyhow!("cache row size overflow"))?)?;
+                let rows = if in_order {
+                    raw.to_vec()
+                } else {
+                    let mut out = vec![0u8; raw.len()];
+                    for (i, &at) in order.iter().enumerate() {
+                        out[at * row..(at + 1) * row].copy_from_slice(&raw[i * row..(i + 1) * row]);
+                    }
+                    out
+                };
                 let entry = layers.get_mut(a.slot as usize).ok_or_else(|| anyhow!("cache slot outside layout"))?;
                 if which == 0 { *entry = Some(LayerCache { k: rows, v: Vec::new(), k_row: row, v_row: 0 }); }
                 else { let l = entry.as_mut().ok_or_else(|| anyhow!("value cache precedes key"))?; l.v = rows; l.v_row = row; }
@@ -495,6 +585,53 @@ mod tests {
         assert!(seq_capture(&leaf, 4096, 6000).is_err());
     }
 
+    #[test]
+    fn cache_slices_are_placed_by_position_and_joined() {
+        // One sliding-window layer; row = one head of 34 bytes. A state of the given positions,
+        // in the given cell order, each row filled with its position.
+        let a = SeqAttn { layer: 0, slot: 0, n_head: 1, n_head_kv: 1, head_dim: 32, swa: true, mla: false };
+        let spec = SeqSpec { n_attn: 1, n_recur: 0, heads: 1, attn: vec![a], recur: vec![], interval: 0 };
+        let state = |positions: &[u32]| {
+            let mut b = Vec::new();
+            for v in [0xaf14_3cd8u32, 0, 1, positions.len() as u32] { b.extend_from_slice(&v.to_le_bytes()); }
+            for &p in positions { for v in [p, 1, 0] { b.extend_from_slice(&v.to_le_bytes()); } }
+            for v in [0u32, 1, 0, 0] { b.extend_from_slice(&v.to_le_bytes()); }
+            for add in [0u8, 100] {
+                b.extend_from_slice(&GGML_Q8_0.to_le_bytes());
+                b.extend_from_slice(&34u64.to_le_bytes());
+                for &p in positions { b.extend_from_slice(&[p as u8 + add; 34]); }
+            }
+            b
+        };
+        // Reused cells: positions 3..6 stored out of order.
+        let part = parse_kv_range(&state(&[5, 3, 4]), 3, 3, &spec).unwrap();
+        assert_eq!(part[0].k, [[3u8; 34], [4; 34], [5; 34]].concat());
+        assert_eq!(part[0].v, [[103u8; 34], [104; 34], [105; 34]].concat());
+        // A position outside the range, a repeated one, or a missing one is refused.
+        assert!(parse_kv_range(&state(&[5, 3, 6]), 3, 3, &spec).is_err());
+        assert!(parse_kv_range(&state(&[5, 3, 3]), 3, 3, &spec).is_err());
+        assert!(parse_kv_range(&state(&[3, 4]), 3, 3, &spec).is_err());
+        // The sink joins slices into the rows of every position.
+        let mut sink = KvSink::new();
+        assert!(KvSink::wanted(&spec));
+        let mut reads = Vec::new();
+        for _ in 0..(KvSink::STEP / 8) {
+            sink.after_batch_with(8, &spec, |p0, p1| { reads.push((p0, p1)); Ok(state(&(p0 as u32..p1 as u32).rev().collect::<Vec<_>>())) }).unwrap();
+        }
+        assert_eq!(reads, vec![(0, KvSink::STEP)]);
+        sink.after_batch_with(3, &spec, |_, _| unreachable!()).unwrap();
+        let n = KvSink::STEP + 3;
+        assert!(sink.layers(n).is_err());
+        sink.flush(&spec, |p0, p1| { reads.push((p0, p1)); Ok(state(&(p0 as u32..p1 as u32).collect::<Vec<_>>())) }).unwrap();
+        assert_eq!(reads[1], (KvSink::STEP, n));
+        let layers = sink.layers(n).unwrap();
+        assert_eq!(layers[0].k.len(), n * 34);
+        assert!((0..n).all(|t| layers[0].k[t * 34] == t as u8 && layers[0].v[t * 34] == t as u8 + 100));
+        let leaves = seq_leaf_bytes(&spec, layers, &vec![0.0; n], n).unwrap();
+        assert_eq!(leaves[0], layers[0].k);
+        let plain = SeqSpec { attn: vec![SeqAttn { swa: false, ..a }], ..spec.clone() };
+        assert!(!KvSink::wanted(&plain));
+    }
     #[test]
     fn split_swa_and_mla_caches_follow_manifest_slots() {
         let a = SeqAttn { layer: 0, slot: 0, n_head: 1, n_head_kv: 1, head_dim: 32, swa: true, mla: false };

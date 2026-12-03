@@ -39,6 +39,8 @@ EXPORTS
     keryx_llama_vk_batch_callback
     keryx_llama_vk_recurrent_read
     keryx_llama_vk_sequence_state
+    keryx_llama_vk_sequence_state_range
+    keryx_llama_vk_sequence_windowed
     keryx_llama_vk_lse_read
     keryx_llama_vk_replay_sequence
     keryx_llama_last_error

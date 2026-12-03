@@ -2681,6 +2681,13 @@ pub fn uninstall_released(device_id: u32) -> bool {
     let released = match removed {
         Some(miner) => {
             if wait_for_sole_owner(&miner, std::time::Duration::from_secs(30)) {
+                // Upstream v0.6.3: frees are stream-ordered. Drop the walk here and synchronize, so
+                // its VRAM is back before the caller loads the next model (an era gate on a card
+                // the new model only just fits).
+                let stream = Arc::clone(&miner.stream);
+                let _ = stream.context().bind_to_thread();
+                drop(miner);
+                let _ = stream.synchronize();
                 true
             } else {
                 log::error!(
@@ -4842,6 +4849,11 @@ pub fn era_model_for(current: &[u8; 32], daa: u64) -> Option<&'static crate::mod
 /// builds (or reuses the pre-built) possession tree, checks it against the node's pinned anchor,
 /// self-tests the new model and walks it zero-dup.
 pub fn advance_era_model_if_due(device_id: u32, daa: u64) -> EraSwap {
+    // Upstream v0.6.3: the mining model never moves back across an era gate. A late job below a
+    // gate this process has already crossed is not worth unloading and reloading a model for;
+    // such a job is skipped by its own DAA instead.
+    static ERA_DAA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let daa = ERA_DAA.fetch_max(daa, Ordering::AcqRel).max(daa);
     let Some((current, old_gguf)) = device_model(device_id) else { return EraSwap::NotDue };
     let Some(want) = era_model_for(&current, daa) else { return EraSwap::NotDue };
     let new_gguf = crate::slm::gguf_path_for(want).to_string_lossy().into_owned();

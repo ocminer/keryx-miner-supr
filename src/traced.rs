@@ -102,7 +102,7 @@ pub const ENGINE_ABI: u32 = 5;
 #[cfg(all(feature = "pom-cuda", not(feature = "pom-opencl"), any(unix, windows)))]
 const _: () = assert!(ENGINE_ABI == crate::llama_engine::ABI as u32);
 #[cfg(feature = "pom-opencl")]
-pub const ENGINE_ABI: u32 = 0x564b0002;
+pub const ENGINE_ABI: u32 = 0x564b0003;
 
 /// BLAKE3 over the llama.cpp patch series the engine is built with (every file of
 /// tools/keryx-llama/patches, in the order the build applies them): two rigs reproduce each
@@ -155,6 +155,7 @@ pub fn patch_set_hash() -> [u8; 32] {
         &include_bytes!("../tools/keryx-llama/vulkan-patches/0009-decision-head-without-lm-head.patch")[..],
         &include_bytes!("../tools/keryx-llama/vulkan-patches/0010-bounded-buffer-writes.patch")[..],
         &include_bytes!("../tools/keryx-llama/vulkan-patches/0011-split-ffn-and-iq4-nl-products.patch")[..],
+        &include_bytes!("../tools/keryx-llama/vulkan-patches/0012-sequence-state-of-a-position-range.patch")[..],
         &include_bytes!("../tools/keryx-llama/keryx_vk_trace.inc.cpp")[..],
         &include_bytes!("vulkan_trace_seq.rs")[..],
     ] {
@@ -949,11 +950,25 @@ mod engine {
             open_pieces(gguf, gpu, &m, &pctx, &trace, &seed, &request_hash, [0u8; 32], index.get(), None)?;
         }
         let extra = extra_self_check_seeds();
+        let mut node_refused = 0usize;
         for (i, seed) in extra.iter().enumerate() {
-            open_pieces(gguf, gpu, &m, &pctx, &trace, seed, &request_hash, [0u8; 32], index.get(), None)
-                .map_err(|e| format!("extra seed {i}: {e}"))?;
+            match open_pieces(gguf, gpu, &m, &pctx, &trace, seed, &request_hash, [0u8; 32], index.get(), None) {
+                Ok(_) => {}
+                // keryx-node v1.6.9 `chain::verify_loop_feed` accepts only ROLE_PRODUCT down products
+                // at the expert and dense sites of a split-FFN layer, so a residual draw on those
+                // sites of a TRIMMED last layer (its products are ROLE_OUTPUT) is refused whatever
+                // the miner opens. Counted here, never hidden: every other failure still fails.
+                Err(e) if e.contains("residual point: Manifest") && split_last_layer_site(m.chain.as_ref(), seed) => {
+                    node_refused += 1;
+                    log::warn!("Trace '{}': extra seed {i} draws a last-layer split-FFN site the node's verifier refuses ({e})", spec.name);
+                }
+                Err(e) => return Err(format!("extra seed {i}: {e}")),
+            }
             if (i + 1) % 25 == 0 || i + 1 == extra.len() {
-                log::info!("Trace '{}': {} of {} extra self-check seeds passed on GPU {}", spec.name, i + 1, extra.len(), gpu);
+                log::info!(
+                    "Trace '{}': {} of {} extra self-check seeds done on GPU {} ({} refused by the node's last-layer rule)",
+                    spec.name, i + 1, extra.len(), gpu, node_refused
+                );
             }
         }
         Ok(())
@@ -965,6 +980,16 @@ mod engine {
     fn extra_self_check_seeds() -> Vec<[u8; 32]> {
         let n = std::env::var("KERYX_TRACE_SELF_CHECK_EXTRA").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(5000);
         (0..n).map(|i| *blake3::hash(format!("keryx self-check seed {i}").as_bytes()).as_bytes()).collect()
+    }
+
+    /// Whether the residual draw of `seed` lands on the expert or dense site of the trimmed last
+    /// layer of a split-FFN model (see the note in `chain_self_check`).
+    fn split_last_layer_site(ctx: Option<&keryx_verifiable_inference::chain::ChainCtx>, seed: &[u8; 32]) -> bool {
+        use keryx_verifiable_inference::{chain, draw};
+        let Some(ctx) = ctx.filter(|c| c.n_moe_out > 0 && c.trim_last && c.n_layers > 0) else { return false };
+        let d = draw::point(seed, chain::RESID_POINT);
+        let sel = chain::resid_site(d[1], 3 * ctx.n_layers as u64);
+        sel / 3 == ctx.n_layers as u64 - 1 && sel % 3 != 0
     }
 
     /// The fixed decision request of the decision self-check (upstream H18 `decision_self_check`).

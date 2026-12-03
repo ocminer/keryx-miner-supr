@@ -1,0 +1,48 @@
+diff --git a/include/llama.h b/include/llama.h
+index 8f5b976..5a93376 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -657,6 +657,9 @@ extern "C" {
+     // Keryx zero-dup: enumerate the loaded model's weight tensors (name-ordered as
+     // loaded) so an external same-process consumer can map them via the ggml-vulkan
+     // keryx exports. Returns NULL when `i` is out of range.
++    // Keryx trace: restrict the next sequence-state reads of this thread to the cells of
++    // positions [p0, p1); p1 <= p0 lifts the restriction.
++    LLAMA_API void llama_keryx_state_range(llama_pos p0, llama_pos p1);
+     LLAMA_API int32_t                    llama_model_keryx_n_tensors(const struct llama_model * model);
+     LLAMA_API const struct ggml_tensor * llama_model_keryx_tensor  (const struct llama_model * model, int32_t i);
+ 
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 5978f74..71e83df 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -2068,6 +2068,17 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
+     return gf;
+ }
+ 
++// keryx: when set (p1 > p0), a sequence state holds only the cells of positions [p0, p1). The
++// miner reads the cache rows of a traced evaluation in such slices while it runs, so a
++// sliding-window cache need not keep every row until the end.
++static thread_local llama_pos keryx_state_p0 = -1;
++static thread_local llama_pos keryx_state_p1 = -1;
++
++void llama_keryx_state_range(llama_pos p0, llama_pos p1) {
++    keryx_state_p0 = p0;
++    keryx_state_p1 = p1;
++}
++
+ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+     if (other) {
+@@ -2105,6 +2116,11 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+                 add_cell = !is_masked;
+             }
+ 
++            if (add_cell && keryx_state_p1 > keryx_state_p0) {
++                const llama_pos p = cells.pos_get(i);
++                add_cell = p >= keryx_state_p0 && p < keryx_state_p1;
++            }
++
+             if (add_cell) {
+                 ++cell_count;
+                 if (cell_range_begin == cells.size()) {

@@ -1069,6 +1069,8 @@ impl MinerManager {
                                         if let Some(permit) =
                                             InflightProofPermit::try_acquire(&inflight_proofs, MAX_INFLIGHT_PROOFS)
                                         {
+                                            // The model this nonce was walked over (upstream v0.6.3).
+                                            let pad_model = keryx_miner::pom::mining_model_id(wdid);
                                             let s_clone = s.clone();
                                             let tx = send_channel.clone();
                                             let task_c = task_arc.clone();
@@ -1077,7 +1079,7 @@ impl MinerManager {
                                                 let _permit = permit;
                                                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                                     if let Some(mut block_seed) =
-                                                        s_clone.generate_block_if_pom_task(nonce, &proof_index.0, tier, wdid, task_c.as_deref())
+                                                        s_clone.generate_block_if_pom_task(nonce, &proof_index.0, tier, wdid, pad_model, task_c.as_deref())
                                                     {
                                                         if let crate::pow::BlockSeed::PartialBlock { device_id, .. } =
                                                             &mut block_seed
@@ -1105,7 +1107,7 @@ impl MinerManager {
                             let built = if proof_spawned { None } else { effective_state.and_then(|s| {
                                 keryx_miner::pom::active_index_for(wdid).and_then(|index| {
                                     let tier = keryx_miner::pom_gpu::current_tier(wdid, s.daa_score)?;
-                                    s.generate_block_if_pom_task(nonce, &index.0, tier, wdid, task_arc.as_deref())
+                                    s.generate_block_if_pom_task(nonce, &index.0, tier, wdid, keryx_miner::pom::mining_model_id(wdid), task_arc.as_deref())
                                 })
                             }) };
                             // SOLO (and the overlap-declined fallback) keep the synchronous submit.
@@ -1137,6 +1139,7 @@ impl MinerManager {
                                     if let Some(permit) =
                                         InflightProofPermit::try_acquire(&inflight_proofs, MAX_INFLIGHT_PROOFS)
                                     {
+                                        let pad_model = keryx_miner::pom::mining_model_id(wdid);
                                         let s_clone = s.clone();
                                         let tier = *tier;
                                         let tx = send_channel.clone();
@@ -1144,7 +1147,7 @@ impl MinerManager {
                                             let _permit = permit;
                                             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                                 if let Some(mut block_seed) =
-                                                    s_clone.generate_block_if_pom(nonce, proof_index, tier, wdid)
+                                                    s_clone.generate_block_if_pom(nonce, proof_index, tier, wdid, pad_model)
                                                 {
                                                     if let crate::pow::BlockSeed::PartialBlock { device_id, .. } =
                                                         &mut block_seed

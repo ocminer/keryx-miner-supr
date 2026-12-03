@@ -2,7 +2,7 @@
 //! model lifetime, generation and replay serialized; the caller drains mining.
 use super::{engine, sym, select_gpu, Engine};
 use crate::trace::{SeqCapture, SeqLayer, REPLAY_MAX_CAPTURES};
-use crate::vulkan_trace_seq::{parse_kv_state, seq_capture, seq_leaf_bytes, RecurSink, SeqAttn, SeqRecur, SeqSpec};
+use crate::vulkan_trace_seq::{parse_kv_state, seq_capture, seq_leaf_bytes, KvSink, RecurSink, SeqAttn, SeqRecur, SeqSpec};
 use std::ffi::{c_char, c_int, c_void, CStr};
 
 type Configure = unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> c_int;
@@ -26,8 +26,12 @@ type Tokenize = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, c_int, *
 type TraceTokens = unsafe extern "C" fn(*mut c_void, *const i32, c_int) -> c_int;
 type DecisionRows = unsafe extern "C" fn(*mut c_void, *mut u32, c_int, *mut f32, usize, *mut c_int) -> c_int;
 type LastLogits = unsafe extern "C" fn(*mut c_void, *const i32, c_int, *mut f32) -> c_int;
-/// Trace ABI of the sidecar this build needs (2 = H18 decision entry points).
-const TRACE_ABI: c_int = 2;
+/// Trace ABI 3: cache rows read in slices (`keryx_llama_vk_sequence_windowed`,
+/// `keryx_llama_vk_sequence_state_range`).
+type Windowed = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type StateRange = unsafe extern "C" fn(*mut c_void, u32, u32, *mut u8, usize) -> usize;
+/// Trace ABI of the sidecar this build needs (2 = H18 decision entry points, 3 = cache slices).
+const TRACE_ABI: c_int = 3;
 const CAPTURE_CAP: usize = 4 << 20;
 
 #[derive(Clone, Copy)]
@@ -38,6 +42,7 @@ struct Api {
     sequence: SeqConfigure, callback: Callback, recurrent: Recurrent,
     state: SeqState, lse: Lse, seq_replay: SeqReplay, error: Error, identity: Identity,
     tokenize: Tokenize, trace_tokens: TraceTokens, decision_rows: DecisionRows, last_logits: LastLogits,
+    windowed: Windowed, state_range: StateRange,
 }
 
 pub(super) struct State {
@@ -45,6 +50,8 @@ pub(super) struct State {
     manifest: Vec<u8>,
     leaves: usize,
     sequence: Option<SeqSpec>,
+    /// The engine keeps only the window of sliding-window layers: cache rows are read in slices.
+    windowed: bool,
 }
 
 impl State {
@@ -63,8 +70,9 @@ impl State {
                 generate_n: sym(lib, "keryx_llama_generate_traced_n"),
                 tokenize: sym(lib, "keryx_llama_tokenize")?, trace_tokens: sym(lib, "keryx_llama_trace_tokens")?,
                 decision_rows: sym(lib, "keryx_llama_decision_rows")?, last_logits: sym(lib, "keryx_llama_last_logits")?,
+                windowed: sym(lib, "keryx_llama_vk_sequence_windowed")?, state_range: sym(lib, "keryx_llama_vk_sequence_state_range")?,
             },
-            manifest: Vec::new(), leaves: 0, sequence: None,
+            manifest: Vec::new(), leaves: 0, sequence: None, windowed: false,
         })
     }
 }
@@ -95,11 +103,13 @@ pub fn trace_configure(gguf: &str, gpu: usize, manifest: &[u8]) -> Result<usize,
     if crate::trace::TierManifest::parse(manifest).is_none() { return Err("invalid trace manifest".into()); }
     let mut guard = engine().lock().map_err(|_| "Vulkan engine poisoned")?;
     let e = guard.as_mut().filter(|e| e.gguf == gguf).ok_or("no Vulkan engine hosts this model")?;
-    let s = e.trace.as_mut().ok_or("Vulkan sidecar lacks trace ABI 2 (H18)")?;
+    let s = e.trace.as_mut().ok_or("Vulkan sidecar lacks trace ABI 3")?;
     // Clear host capability before configuring: a failed native reconfiguration cannot retain it.
     s.leaves = 0;
     s.manifest.clear();
     s.sequence = None;
+    s.windowed = false;
+    unsafe { (s.api.windowed)(e.model, 0) };
     let rc = unsafe { (s.api.configure)(e.model, manifest.as_ptr().cast(), manifest.len(), 0) };
     if rc != 0 { return Err(detail(s.api, "Vulkan trace configuration failed")); }
     let n = unsafe { (s.api.count)(e.model) };
@@ -153,8 +163,13 @@ pub fn seq_configure(gguf: &str, gpu: usize, layers: &[SeqLayer], n_attn: u32, n
     let (nl, nh) = spec.as_ref().map_or((0, 0), SeqSpec::lse_shape);
     let rows = spec.as_ref().map_or_else(Vec::new, SeqSpec::recur_rows);
     s.sequence = None;
+    s.windowed = false;
     let rc = unsafe { (s.api.sequence)(e.model, nl, nh, rows.as_ptr().cast(), rows.len() as u32, interval) };
-    if rc != 0 { return Err(detail(s.api, "Vulkan sequence configuration failed")); }
+    if rc != 0 { unsafe { (s.api.windowed)(e.model, 0) }; return Err(detail(s.api, "Vulkan sequence configuration failed")); }
+    // A model with sliding-window layers: read the cache rows in slices so those layers keep only
+    // their window (a refusal leaves the full cache, as before).
+    let want = spec.as_ref().is_some_and(KvSink::wanted);
+    s.windowed = unsafe { (s.api.windowed)(e.model, want as c_int) } == 0 && want;
     let n = spec.as_ref().map_or(0, SeqSpec::n_leaves);
     s.sequence = spec;
     Ok(n)
@@ -164,10 +179,13 @@ pub fn seq_configure(gguf: &str, gpu: usize, layers: &[SeqLayer], n_attn: u32, n
 /// Drop removes the native pointer even on every Rust early-return or panic path.
 struct Capture {
     model: *mut c_void, api: Api, sink: Option<RecurSink>, error: Option<String>,
+    /// Cache rows read in slices (`State::windowed`), with the layout they are parsed by.
+    kv: Option<(KvSink, SeqSpec)>,
 }
 impl Capture {
     fn install(e: &Engine, s: &State, keep: &[u32]) -> Result<Box<Self>, String> {
-        let mut c = Box::new(Self { model: e.model, api: s.api, sink: s.sequence.as_ref().and_then(|s| RecurSink::new(s, keep)), error: None });
+        let kv = s.sequence.as_ref().filter(|_| s.windowed).map(|spec| (KvSink::new(), spec.clone()));
+        let mut c = Box::new(Self { model: e.model, api: s.api, sink: s.sequence.as_ref().and_then(|s| RecurSink::new(s, keep)), error: None, kv });
         let rc = unsafe { (s.api.callback)(e.model, Some(after_batch), (&mut *c as *mut Self).cast()) };
         if rc != 0 { return Err("cannot install Vulkan trace capture".into()); }
         Ok(c)
@@ -193,6 +211,10 @@ unsafe extern "C" fn after_batch(data: *mut c_void, count: u32) -> c_int {
                 Ok((n, checkpoint))
             }).map_err(|e| e.to_string())?;
         }
+        if let Some((kv, spec)) = c.kv.as_mut() {
+            let (api, model) = (c.api, c.model);
+            kv.after_batch_with(count as usize, spec, |p0, p1| read_state_range(api, model, p0, p1)).map_err(|e| e.to_string())?;
+        }
         Ok(())
     }));
     match result {
@@ -202,8 +224,31 @@ unsafe extern "C" fn after_batch(data: *mut c_void, count: u32) -> c_int {
     }
 }
 
-fn read_sequence(e: &Engine, s: &State, n_pos: usize) -> Result<Vec<Vec<u8>>, String> {
+/// The sequence state of positions `p0..p1` (`keryx_llama_vk_sequence_state_range`).
+fn read_state_range(api: Api, model: *mut c_void, p0: usize, p1: usize) -> anyhow::Result<Vec<u8>> {
+    let (a, b) = (u32::try_from(p0)?, u32::try_from(p1)?);
+    let size = unsafe { (api.state_range)(model, a, b, std::ptr::null_mut(), 0) };
+    if size == 0 || size > 8usize << 30 { return Err(anyhow::anyhow!("invalid Vulkan cache slice size {size} for positions {p0}..{p1}")); }
+    let mut state = Vec::new();
+    state.try_reserve_exact(size).map_err(|e| anyhow::anyhow!("Vulkan cache slice allocation: {e}"))?;
+    state.resize(size, 0u8);
+    if unsafe { (api.state_range)(model, a, b, state.as_mut_ptr(), state.len()) } != size { return Err(anyhow::anyhow!("Vulkan cache slice readback incomplete")); }
+    Ok(state)
+}
+
+fn read_sequence(e: &Engine, s: &State, n_pos: usize, capture: &mut Capture) -> Result<Vec<Vec<u8>>, String> {
     let spec = s.sequence.as_ref().ok_or("sequence capture not armed")?;
+    if let Some((kv, kv_spec)) = capture.kv.as_mut() {
+        let (api, model) = (capture.api, capture.model);
+        kv.flush(kv_spec, |p0, p1| read_state_range(api, model, p0, p1)).map_err(|e| e.to_string())?;
+        let cache = kv.layers(n_pos).map_err(|e| e.to_string())?;
+        let (layers, heads) = spec.lse_shape();
+        let n_lse = (layers as usize).checked_mul(n_pos).and_then(|n| n.checked_mul(heads as usize)).ok_or("Vulkan sequence size overflow")?;
+        let mut lse = vec![0.0f32; n_lse];
+        let rc = unsafe { (s.api.lse)(e.model, lse.as_mut_ptr(), lse.len(), n_pos as u32) };
+        if rc != 0 { return Err(detail(s.api, "Vulkan attention mass read failed")); }
+        return seq_leaf_bytes(spec, cache, &lse, n_pos).map_err(|e| e.to_string());
+    }
     let size = unsafe { (s.api.state)(e.model, std::ptr::null_mut(), 0) };
     if size == 0 || size > 8usize << 30 { return Err(format!("invalid Vulkan cache state size {size}")); }
     let mut state = Vec::new();
@@ -242,7 +287,7 @@ pub fn generate_traced(gguf: &str, gpu: usize, prompt: &str, prefix: Option<Prom
         Some(_) => return Err(GenError::Failed("invalid prefix bounds".into())),
         None => (std::ptr::null(), 0, 0),
     };
-    let capture = Capture::install(e, s, &[]).map_err(GenError::Failed)?;
+    let mut capture = Capture::install(e, s, &[]).map_err(GenError::Failed)?;
     let mut buf = vec![0u8; 64 * 1024];
     let mut tokens = vec![0i32; e.n_ctx.max(1) as usize];
     let (mut n_prompt, mut n_fed) = (0, 0);
@@ -259,14 +304,14 @@ pub fn generate_traced(gguf: &str, gpu: usize, prompt: &str, prefix: Option<Prom
     if n as usize >= buf.len() || n_prompt <= 0 || n_fed < n_prompt || n_fed as usize > tokens.len() { return Err(GenError::Failed("invalid native trace lengths".into())); }
     buf.truncate(n as usize); tokens.truncate(n_fed as usize);
     let text = String::from_utf8(buf).map_err(|_| GenError::Failed("generated text is not UTF-8".into()))?;
-    let (ubatch, leaves, seq) = read_trace(e, s, &capture, tokens.len()).map_err(GenError::Failed)?;
+    let (ubatch, leaves, seq) = read_trace(e, s, &mut capture, tokens.len()).map_err(GenError::Failed)?;
     let n_pos = tokens.len() as u32;
     Ok(TracedGeneration { text, tokens, n_prompt: n_prompt as u32, n_pos, ubatch, leaves, seq })
 }
 
 /// The batching, leaves and sequence roots of the traced evaluation that just fed `n_tokens`.
 #[allow(clippy::type_complexity)]
-fn read_trace(e: &Engine, s: &State, capture: &Capture, n_tokens: usize) -> Result<(Vec<u32>, Vec<[u8; 32]>, Option<Vec<[u8; 32]>>), String> {
+fn read_trace(e: &Engine, s: &State, capture: &mut Capture, n_tokens: usize) -> Result<(Vec<u32>, Vec<[u8; 32]>, Option<Vec<[u8; 32]>>), String> {
     capture.check(n_tokens)?;
     let mut leaves = vec![[0u8; 32]; n_tokens.checked_mul(s.leaves).ok_or("trace size overflow")?];
     let mut ubatch = vec![0u32; n_tokens];
@@ -274,7 +319,7 @@ fn read_trace(e: &Engine, s: &State, capture: &Capture, n_tokens: usize) -> Resu
     let rc = unsafe { (s.api.read)(e.model, leaves.as_mut_ptr().cast(), leaves.len() * 32, ubatch.as_mut_ptr(), ubatch.len(), &mut n_pos) };
     if rc != 0 || n_pos as usize != n_tokens { return Err(detail(s.api, "Vulkan trace read incomplete")); }
     let seq = if s.sequence.is_some() {
-        let all = read_sequence(e, s, n_tokens)?;
+        let all = read_sequence(e, s, n_tokens, capture)?;
         let mut roots: Vec<_> = all.iter().map(|b| *blake3::hash(b).as_bytes()).collect();
         if let Some(sink) = &capture.sink { sink.hashes_into(&mut roots); }
         Some(roots)
@@ -317,13 +362,13 @@ fn trace_prompt(e: &Engine, s: &State, tokens: &[i32]) -> Result<(Vec<u32>, Vec<
     if tokens.len() + 16 > e.n_ctx.max(0) as usize {
         return Err(GenError::PromptTooLong(format!("{} prompt tokens do not fit the {}-token context", tokens.len(), e.n_ctx)));
     }
-    let capture = Capture::install(e, s, &[]).map_err(GenError::Failed)?;
+    let mut capture = Capture::install(e, s, &[]).map_err(GenError::Failed)?;
     let rc = unsafe { (s.api.trace_tokens)(e.model, tokens.as_ptr(), tokens.len() as c_int) };
     if rc != 0 {
         let d = capture.error.clone().unwrap_or_else(|| detail(s.api, "Vulkan traced evaluation failed"));
         return Err(if rc == -2 { GenError::PromptTooLong(d) } else { GenError::Failed(d) });
     }
-    read_trace(e, s, &capture, tokens.len()).map_err(GenError::Failed)
+    read_trace(e, s, &mut capture, tokens.len()).map_err(GenError::Failed)
 }
 
 /// Traces `tokens` as the prompt of a decision model and reads its head rows.
@@ -386,11 +431,11 @@ pub fn seq_replay(gguf: &str, gpu: usize, tokens: &[i32], n_prompt: u32, spans: 
     let spec = s.sequence.as_ref().ok_or("no Vulkan sequence configured")?;
     let keep: Vec<_> = spans.iter().map(|s| s.0).collect();
     if keep.iter().any(|&l| l as usize >= spec.n_leaves()) { return Err("sequence capture outside trace".into()); }
-    let capture = Capture::install(e, s, &keep)?;
+    let mut capture = Capture::install(e, s, &keep)?;
     let rc = unsafe { (s.api.seq_replay)(e.model, tokens.as_ptr(), tokens.len() as c_int, n_prompt as c_int) };
     if rc != 0 { return Err(capture.error.clone().unwrap_or_else(|| detail(s.api, "Vulkan sequence replay failed"))); }
     capture.check(tokens.len())?;
-    let all = read_sequence(e, s, tokens.len())?;
+    let all = read_sequence(e, s, tokens.len(), &mut capture)?;
     spans.iter().map(|&(leaf, lo, hi)| {
         let bytes = capture.sink.as_ref().and_then(|s| s.kept(leaf)).unwrap_or(&all[leaf as usize]);
         let cap = seq_capture(bytes, lo, hi).map_err(|e| e.to_string())?;

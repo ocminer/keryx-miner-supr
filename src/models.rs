@@ -777,7 +777,14 @@ pub const AMD_H18_T2_MIN_VRAM_MB: u64 = 19_000;
 pub fn h18_backend_tier(tier: Tier) -> Tier {
     #[cfg(feature = "pom-opencl")]
     {
-        h18_backend_tier_for(tier, true, crate::pom_opencl::gpu0_global_mem_mb())
+        // `KERYX_AMD_T2_MIN_VRAM_MB` moves the t2 threshold (qualification runs on other cards).
+        let vram = crate::pom_opencl::gpu0_global_mem_mb();
+        match std::env::var("KERYX_AMD_T2_MIN_VRAM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            Some(min) if tier as usize >= Tier::Default as usize => {
+                if vram.is_some_and(|v| v < min) { Tier::Light } else { Tier::Default }
+            }
+            _ => h18_backend_tier_for(tier, true, vram),
+        }
     }
     #[cfg(not(feature = "pom-opencl"))]
     {

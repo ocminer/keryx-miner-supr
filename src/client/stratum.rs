@@ -2627,6 +2627,17 @@ impl StratumHandler {
             }
             return;
         }
+        // Upstream v0.6.3: an untraced request is refused once answers must be verifiable.
+        if request.trace.is_none() {
+            if let Some(reason) = trace_refusal(&request, LAST_DAA_SCORE.load(std::sync::atomic::Ordering::Relaxed)) {
+                warn!("AI request {:.16}: {} (dispatch id {:?})", request.task_id, reason, pool_id);
+                keryx_miner::runtime_stats::record_inference_failed_request(keryx_miner::runtime_stats::InferenceKind::PoolTask);
+                if let Some(reply) = request.refusal(pool_id, reason) {
+                    let _ = self.send_channel.send(reply).await;
+                }
+                return;
+            }
+        }
         // H15 traced answer: the tier must be the model's own (its manifests define the trace).
         // H18 (upstream): "own" is the tier the model serves at the LAST JOB'S DAA — the lineups
         // before and after the gate give the same tier to different models.
@@ -3662,12 +3673,20 @@ impl ModelAnnouncement {
 /// Why the trace `request` asks for cannot be served at `job_daa` (upstream H18): the tier must be
 /// the one its model serves in the lineup active at the job's DAA.
 fn trace_refusal(request: &ai::AiRequest, job_daa: u64) -> Option<&'static str> {
-    let trace = request.trace.as_ref()?;
+    // Before the first job its DAA is unknown: nothing that depends on it can be checked yet.
+    let known = job_daa != 0;
+    // Upstream v0.6.3: stratum refuses what solo mode refuses - an untraced request once answers
+    // must be verifiable, and a traced one without attention once the attention rule is active.
+    let Some(trace) = request.trace.as_ref() else {
+        return (known && job_daa >= keryx_miner::pom::verifiable_inference_activation_daa()).then_some("untraced answers are not served");
+    };
     if !trace.chain {
         return Some("untraced-chain answers are not served");
     }
-    // Before the first job its DAA is unknown: the tier cannot be checked yet.
-    if job_daa != 0 && pom_tier_index(&request.model_id, job_daa) != Some(trace.tier) {
+    if known && !trace.attention && keryx_miner::trace::attention_active(job_daa) {
+        return Some("answers without attention are not served");
+    }
+    if known && pom_tier_index(&request.model_id, job_daa) != Some(trace.tier) {
         return Some("trace tier does not match the model");
     }
     None
@@ -3722,6 +3741,23 @@ mod h18_trace_selection_tests {
         assert_eq!(trace_refusal(&legacy, h18), mismatch);
         assert_eq!(trace_refusal(&next, h18), None);
         assert_eq!(trace_refusal(&wrong_tier, h18), mismatch);
+
+        // Upstream v0.6.3: stratum refuses what solo mode refuses.
+        let with_ext = |ext: Option<serde_json::Value>| {
+            let hash = "ab".repeat(32);
+            ai::AiRequest::parse_ext(
+                (hash.clone(), hash.clone(), hash, hex::encode(GEMMA_4_26B_A4B.model_id), BASE64.encode("Describe a leaf."), 24, "0".into()),
+                ext.as_ref(),
+            )
+            .unwrap()
+        };
+        let untraced = with_ext(None);
+        let no_attention = with_ext(Some(serde_json::json!({ "trace": { "tier": 2, "chain": true, "attention": false } })));
+        assert!(untraced.trace.is_none());
+        assert_eq!(trace_refusal(&untraced, 0), None);
+        assert_eq!(trace_refusal(&untraced, h18), Some("untraced answers are not served"));
+        assert_eq!(trace_refusal(&no_attention, 0), None);
+        assert_eq!(trace_refusal(&no_attention, h18), Some("answers without attention are not served"));
     }
 }
 
