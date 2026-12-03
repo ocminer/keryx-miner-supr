@@ -255,11 +255,15 @@ pub(crate) fn parse_kv_range(b: &[u8], p0: usize, n_pos: usize, spec: &SeqSpec) 
 }
 
 /// The cache rows of a traced evaluation, read in slices while it runs so that sliding-window
-/// layers need not keep every row until the end (`keryx_llama_vk_sequence_windowed`).
+/// layers need not keep every row until the end (`keryx_llama_vk_sequence_windowed`). Every key
+/// and value leaf is hashed as it grows, so a long prompt costs no host memory; the leaves named
+/// at creation are also kept whole (a replay's spans).
 pub(crate) struct KvSink {
-    layers: Vec<LayerCache>,
     fed: usize,
     captured: usize,
+    /// One hasher per sequence leaf; only the key and value leaves are fed here.
+    hashers: Vec<blake3::Hasher>,
+    keep: Vec<(u32, Vec<u8>)>,
 }
 
 impl KvSink {
@@ -272,8 +276,13 @@ impl KvSink {
         spec.attn.iter().any(|a| a.swa)
     }
 
-    pub(crate) fn new() -> Self {
-        Self { layers: Vec::new(), fed: 0, captured: 0 }
+    /// A sink for `spec`, keeping the key/value leaves of `keep` whole.
+    pub(crate) fn new(spec: &SeqSpec, keep: &[u32]) -> Self {
+        let n_kv = 2 * spec.heads as usize * spec.n_attn as usize;
+        let mut leaves: Vec<u32> = keep.iter().copied().filter(|&l| (l as usize) < n_kv).collect();
+        leaves.sort_unstable();
+        leaves.dedup();
+        Self { fed: 0, captured: 0, hashers: vec![blake3::Hasher::new(); spec.n_leaves()], keep: leaves.into_iter().map(|l| (l, Vec::new())).collect() }
     }
 
     /// Notes a decoded batch of `n_tokens`; reads the pending positions once [`Self::STEP`] are due.
@@ -291,32 +300,98 @@ impl KvSink {
         if self.fed == self.captured {
             return Ok(());
         }
+        let n = self.fed - self.captured;
         let state = read(self.captured, self.fed)?;
-        let part = parse_kv_range(&state, self.captured, self.fed - self.captured, spec)?;
-        if self.layers.is_empty() {
-            self.layers = part;
-        } else {
-            if part.len() != self.layers.len() {
-                return Err(anyhow!("cache slice has {} layers, expected {}", part.len(), self.layers.len()));
+        let part = parse_kv_range(&state, self.captured, n, spec)?;
+        let heads = spec.heads as usize;
+        for a in &spec.attn {
+            let lc = part.get(a.slot as usize).ok_or_else(|| anyhow!("no cache slice for layer {}", a.layer))?;
+            let hb = a.head_dim as usize / 32 * 34;
+            let nkv = a.n_head_kv as usize;
+            if lc.k_row != nkv * hb || lc.v_row != if a.mla { 0 } else { nkv * hb } {
+                return Err(anyhow!("cache rows of layer {} are {}/{} bytes for {nkv} heads of {hb}", a.layer, lc.k_row, lc.v_row));
             }
-            for (l, p) in self.layers.iter_mut().zip(part) {
-                if l.k_row != p.k_row || l.v_row != p.v_row {
-                    return Err(anyhow!("cache slice rows changed size"));
+            for h in 0..nkv {
+                let kl = 2 * (a.slot as usize * heads + h);
+                for (leaf, rows, row) in [(kl, &lc.k, lc.k_row), (kl + 1, &lc.v, lc.v_row)] {
+                    if row == 0 {
+                        continue;
+                    }
+                    let hasher = self.hashers.get_mut(leaf).ok_or_else(|| anyhow!("cache leaf outside the layout"))?;
+                    let kept = self.keep.iter_mut().find(|(l, _)| *l as usize == leaf);
+                    let mut kept = kept.map(|(_, b)| b);
+                    for t in 0..n {
+                        let bytes = &rows[t * row + h * hb..t * row + (h + 1) * hb];
+                        hasher.update(bytes);
+                        if let Some(b) = kept.as_mut() {
+                            b.extend_from_slice(bytes);
+                        }
+                    }
                 }
-                l.k.extend_from_slice(&p.k);
-                l.v.extend_from_slice(&p.v);
             }
         }
         self.captured = self.fed;
         Ok(())
     }
 
-    /// The rows of positions `0..n_pos` of every layer, once all of them were read.
-    pub(crate) fn layers(&self, n_pos: usize) -> Result<&[LayerCache]> {
+    fn check(&self, n_pos: usize) -> Result<()> {
         if self.captured != n_pos || self.fed != n_pos {
             return Err(anyhow!("cache rows of {} positions read for {n_pos} ({} fed)", self.captured, self.fed));
         }
-        Ok(&self.layers)
+        Ok(())
+    }
+
+    /// The bytes of the mass leaf of (`a`, key head `h`) from the masses the backend read back.
+    fn mass_leaf(spec: &SeqSpec, a: &SeqAttn, h: usize, lse: &[f32], n_pos: usize) -> Result<Vec<u8>> {
+        let (_, lse_heads) = spec.lse_shape();
+        let lse_heads = lse_heads as usize;
+        let g = (a.n_head / a.n_head_kv) as usize;
+        let mut m = Vec::with_capacity(n_pos * g * 4);
+        for t in 0..n_pos {
+            for qi in 0..g {
+                let x = *lse.get((a.layer as usize * n_pos + t) * lse_heads + h * g + qi).ok_or_else(|| anyhow!("mass outside the readback"))?;
+                if !x.is_finite() {
+                    return Err(anyhow!("no softmax mass for layer {} position {t} head {}", a.layer, h * g + qi));
+                }
+                m.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        Ok(m)
+    }
+
+    /// The hash of every sequence leaf once all `n_pos` positions were read (recurrent leaves are
+    /// left as the hash of nothing: the recurrent sink writes them).
+    pub(crate) fn roots(&self, spec: &SeqSpec, lse: &[f32], n_pos: usize) -> Result<Vec<[u8; 32]>> {
+        self.check(n_pos)?;
+        let (lse_layers, lse_heads) = spec.lse_shape();
+        if lse.len() != lse_layers as usize * n_pos * lse_heads as usize {
+            return Err(anyhow!("{} masses for {lse_layers} layers of {n_pos} positions", lse.len()));
+        }
+        let heads = spec.heads as usize;
+        let mut out: Vec<[u8; 32]> = self.hashers.iter().map(|h| *h.finalize().as_bytes()).collect();
+        for a in &spec.attn {
+            for h in 0..a.n_head_kv as usize {
+                let leaf = 2 * heads * (spec.n_attn + spec.n_recur) as usize + a.slot as usize * heads + h;
+                *out.get_mut(leaf).ok_or_else(|| anyhow!("mass leaf outside the layout"))? = *blake3::hash(&Self::mass_leaf(spec, a, h, lse, n_pos)?).as_bytes();
+            }
+        }
+        Ok(out)
+    }
+
+    /// The whole bytes of sequence leaf `leaf`: a kept key/value leaf, or a mass leaf.
+    pub(crate) fn leaf(&self, spec: &SeqSpec, lse: &[f32], n_pos: usize, leaf: u32) -> Result<Vec<u8>> {
+        self.check(n_pos)?;
+        if let Some((_, b)) = self.keep.iter().find(|(l, _)| *l == leaf) {
+            return Ok(b.clone());
+        }
+        let heads = spec.heads as usize;
+        let base = 2 * heads * (spec.n_attn + spec.n_recur) as usize;
+        let i = (leaf as usize).checked_sub(base).ok_or_else(|| anyhow!("sequence leaf {leaf} was not kept"))?;
+        let (slot, h) = (i / heads, i % heads);
+        match spec.attn.iter().find(|a| a.slot as usize == slot) {
+            Some(a) if h < a.n_head_kv as usize => Self::mass_leaf(spec, a, h, lse, n_pos),
+            _ => Ok(Vec::new()),
+        }
     }
 }
 
@@ -611,24 +686,28 @@ mod tests {
         assert!(parse_kv_range(&state(&[5, 3, 6]), 3, 3, &spec).is_err());
         assert!(parse_kv_range(&state(&[5, 3, 3]), 3, 3, &spec).is_err());
         assert!(parse_kv_range(&state(&[3, 4]), 3, 3, &spec).is_err());
-        // The sink joins slices into the rows of every position.
-        let mut sink = KvSink::new();
+        // The sink hashes the slices into the same leaves the whole state gives.
         assert!(KvSink::wanted(&spec));
+        let n = KvSink::STEP + 3;
+        let lse = vec![0.25f32; n];
+        let whole = parse_kv_state(&state(&(0..n as u32).collect::<Vec<_>>()), n, &spec).unwrap();
+        let want_bytes = seq_leaf_bytes(&spec, &whole, &lse, n).unwrap();
+        let want: Vec<[u8; 32]> = want_bytes.iter().map(|b| *blake3::hash(b).as_bytes()).collect();
+        let mut sink = KvSink::new(&spec, &[1]);
         let mut reads = Vec::new();
         for _ in 0..(KvSink::STEP / 8) {
             sink.after_batch_with(8, &spec, |p0, p1| { reads.push((p0, p1)); Ok(state(&(p0 as u32..p1 as u32).rev().collect::<Vec<_>>())) }).unwrap();
         }
         assert_eq!(reads, vec![(0, KvSink::STEP)]);
         sink.after_batch_with(3, &spec, |_, _| unreachable!()).unwrap();
-        let n = KvSink::STEP + 3;
-        assert!(sink.layers(n).is_err());
+        assert!(sink.roots(&spec, &lse, n).is_err());
         sink.flush(&spec, |p0, p1| { reads.push((p0, p1)); Ok(state(&(p0 as u32..p1 as u32).collect::<Vec<_>>())) }).unwrap();
         assert_eq!(reads[1], (KvSink::STEP, n));
-        let layers = sink.layers(n).unwrap();
-        assert_eq!(layers[0].k.len(), n * 34);
-        assert!((0..n).all(|t| layers[0].k[t * 34] == t as u8 && layers[0].v[t * 34] == t as u8 + 100));
-        let leaves = seq_leaf_bytes(&spec, layers, &vec![0.0; n], n).unwrap();
-        assert_eq!(leaves[0], layers[0].k);
+        assert_eq!(sink.roots(&spec, &lse, n).unwrap(), want);
+        // The kept value leaf and the mass leaf come back whole; an unkept key leaf does not.
+        assert_eq!(sink.leaf(&spec, &lse, n, 1).unwrap(), want_bytes[1]);
+        assert_eq!(sink.leaf(&spec, &lse, n, 2).unwrap(), want_bytes[2]);
+        assert!(sink.leaf(&spec, &lse, n, 0).is_err());
         let plain = SeqSpec { attn: vec![SeqAttn { swa: false, ..a }], ..spec.clone() };
         assert!(!KvSink::wanted(&plain));
     }

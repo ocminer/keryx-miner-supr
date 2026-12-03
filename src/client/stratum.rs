@@ -2721,6 +2721,8 @@ impl StratumHandler {
                 attention: t.attention,
             });
             let result = tokio::task::spawn_blocking(move || {
+                // Keeps the stall supervisor away while this request is answered.
+                let _work = keryx_miner::inference_coord::ai_work();
                 let result = match traced {
                     Some(t) => keryx_miner::slm::try_load_and_run_traced_inference_on(gpu, &model_id, &prompt, max_tokens, t)
                         .map(|g| (g.text, g.decision, g.trace)),
@@ -2890,6 +2892,7 @@ impl StratumHandler {
         tokio::spawn(async move {
             info!("AI opening {:.16}: replaying for response {:.16} (phase {})", op.request_hash, op.response_txid_hex, op.path.len());
             let body = tokio::task::spawn_blocking(move || {
+                let _work = keryx_miner::inference_coord::ai_work();
                 let lease = match k.gpu {
                     Some(g) => keryx_miner::slm::acquire_inference_card_on(g, 120_000),
                     None => keryx_miner::slm::acquire_inference_card(&k.model_id, 120_000),

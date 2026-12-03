@@ -184,7 +184,7 @@ struct Capture {
 }
 impl Capture {
     fn install(e: &Engine, s: &State, keep: &[u32]) -> Result<Box<Self>, String> {
-        let kv = s.sequence.as_ref().filter(|_| s.windowed).map(|spec| (KvSink::new(), spec.clone()));
+        let kv = s.sequence.as_ref().filter(|_| s.windowed).map(|spec| (KvSink::new(spec, keep), spec.clone()));
         let mut c = Box::new(Self { model: e.model, api: s.api, sink: s.sequence.as_ref().and_then(|s| RecurSink::new(s, keep)), error: None, kv });
         let rc = unsafe { (s.api.callback)(e.model, Some(after_batch), (&mut *c as *mut Self).cast()) };
         if rc != 0 { return Err("cannot install Vulkan trace capture".into()); }
@@ -236,19 +236,27 @@ fn read_state_range(api: Api, model: *mut c_void, p0: usize, p1: usize) -> anyho
     Ok(state)
 }
 
-fn read_sequence(e: &Engine, s: &State, n_pos: usize, capture: &mut Capture) -> Result<Vec<Vec<u8>>, String> {
+/// The attention masses of every layer, position and query head, as the backend recorded them.
+fn read_masses(e: &Engine, s: &State, spec: &SeqSpec, n_pos: usize) -> Result<Vec<f32>, String> {
+    let (layers, heads) = spec.lse_shape();
+    let n_lse = (layers as usize).checked_mul(n_pos).and_then(|n| n.checked_mul(heads as usize)).ok_or("Vulkan sequence size overflow")?;
+    let mut lse = vec![0.0f32; n_lse];
+    let rc = unsafe { (s.api.lse)(e.model, lse.as_mut_ptr(), lse.len(), n_pos as u32) };
+    if rc != 0 { return Err(detail(s.api, "Vulkan attention mass read failed")); }
+    Ok(lse)
+}
+
+/// Reads the last cache slice of a windowed evaluation and returns its masses.
+fn finish_windowed(e: &Engine, s: &State, n_pos: usize, capture: &mut Capture) -> Result<Vec<f32>, String> {
     let spec = s.sequence.as_ref().ok_or("sequence capture not armed")?;
-    if let Some((kv, kv_spec)) = capture.kv.as_mut() {
-        let (api, model) = (capture.api, capture.model);
-        kv.flush(kv_spec, |p0, p1| read_state_range(api, model, p0, p1)).map_err(|e| e.to_string())?;
-        let cache = kv.layers(n_pos).map_err(|e| e.to_string())?;
-        let (layers, heads) = spec.lse_shape();
-        let n_lse = (layers as usize).checked_mul(n_pos).and_then(|n| n.checked_mul(heads as usize)).ok_or("Vulkan sequence size overflow")?;
-        let mut lse = vec![0.0f32; n_lse];
-        let rc = unsafe { (s.api.lse)(e.model, lse.as_mut_ptr(), lse.len(), n_pos as u32) };
-        if rc != 0 { return Err(detail(s.api, "Vulkan attention mass read failed")); }
-        return seq_leaf_bytes(spec, cache, &lse, n_pos).map_err(|e| e.to_string());
-    }
+    let (api, model) = (capture.api, capture.model);
+    let (kv, kv_spec) = capture.kv.as_mut().ok_or("no cache slices")?;
+    kv.flush(kv_spec, |p0, p1| read_state_range(api, model, p0, p1)).map_err(|e| e.to_string())?;
+    read_masses(e, s, spec, n_pos)
+}
+
+fn read_sequence(e: &Engine, s: &State, n_pos: usize) -> Result<Vec<Vec<u8>>, String> {
+    let spec = s.sequence.as_ref().ok_or("sequence capture not armed")?;
     let size = unsafe { (s.api.state)(e.model, std::ptr::null_mut(), 0) };
     if size == 0 || size > 8usize << 30 { return Err(format!("invalid Vulkan cache state size {size}")); }
     let mut state = Vec::new();
@@ -318,9 +326,13 @@ fn read_trace(e: &Engine, s: &State, capture: &mut Capture, n_tokens: usize) -> 
     let mut n_pos = 0;
     let rc = unsafe { (s.api.read)(e.model, leaves.as_mut_ptr().cast(), leaves.len() * 32, ubatch.as_mut_ptr(), ubatch.len(), &mut n_pos) };
     if rc != 0 || n_pos as usize != n_tokens { return Err(detail(s.api, "Vulkan trace read incomplete")); }
-    let seq = if s.sequence.is_some() {
-        let all = read_sequence(e, s, n_tokens, capture)?;
-        let mut roots: Vec<_> = all.iter().map(|b| *blake3::hash(b).as_bytes()).collect();
+    let seq = if let Some(spec) = s.sequence.as_ref() {
+        let mut roots: Vec<[u8; 32]> = if capture.kv.is_some() {
+            let lse = finish_windowed(e, s, n_tokens, capture)?;
+            capture.kv.as_ref().ok_or("no cache slices")?.0.roots(spec, &lse, n_tokens).map_err(|e| e.to_string())?
+        } else {
+            read_sequence(e, s, n_tokens)?.iter().map(|b| *blake3::hash(b).as_bytes()).collect()
+        };
         if let Some(sink) = &capture.sink { sink.hashes_into(&mut roots); }
         Some(roots)
     } else { None };
@@ -435,9 +447,19 @@ pub fn seq_replay(gguf: &str, gpu: usize, tokens: &[i32], n_prompt: u32, spans: 
     let rc = unsafe { (s.api.seq_replay)(e.model, tokens.as_ptr(), tokens.len() as c_int, n_prompt as c_int) };
     if rc != 0 { return Err(capture.error.clone().unwrap_or_else(|| detail(s.api, "Vulkan sequence replay failed"))); }
     capture.check(tokens.len())?;
-    let all = read_sequence(e, s, tokens.len(), &mut capture)?;
+    // Windowed: only the kept leaves exist whole; else every leaf is rebuilt from the cache state.
+    let (all, lse) = if capture.kv.is_some() {
+        (Vec::new(), finish_windowed(e, s, tokens.len(), &mut capture)?)
+    } else {
+        (read_sequence(e, s, tokens.len())?, Vec::new())
+    };
     spans.iter().map(|&(leaf, lo, hi)| {
-        let bytes = capture.sink.as_ref().and_then(|s| s.kept(leaf)).unwrap_or(&all[leaf as usize]);
+        let owned;
+        let bytes: &[u8] = match (capture.sink.as_ref().and_then(|s| s.kept(leaf)), capture.kv.as_ref()) {
+            (Some(b), _) => b,
+            (None, Some((kv, _))) => { owned = kv.leaf(spec, &lse, tokens.len(), leaf).map_err(|e| e.to_string())?; &owned }
+            (None, None) => all.get(leaf as usize).ok_or("sequence leaf outside the trace")?,
+        };
         let cap = seq_capture(bytes, lo, hi).map_err(|e| e.to_string())?;
         if cap.cvs.len() > max_chunks as usize { return Err("sequence capture exceeds chunk bound".into()); }
         Ok(cap)

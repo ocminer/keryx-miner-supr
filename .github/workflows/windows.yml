@@ -311,8 +311,9 @@ jobs:
           Manual example:
             keryx-miner-supr.exe -s stratum+tcp://krx.suprnova.cc:4404 -a <keryx-address>.<worker> --tier auto
 
-          H18 (new model lineup): AMD cards mine tier t0 (Kev-4B, 8 GB) and t1 (GLiDE-9B,
-          12 GB and more); a card on a higher tier mines t1 from the gate. At the gate the
+          H18 (new model lineup): AMD cards mine tier t0 (Kev-4B, 8 GB), t1 (GLiDE-9B,
+          12 GB) and t2 (Gemma-4-26B-A4B, 16 GB); a card on a higher tier mines t2 from
+          the gate. At the gate the
           miner exits with code 75 and start.bat starts it again with the H18 model, which
           was downloaded in the background. If you start the .exe yourself, restart it on
           exit code 75.

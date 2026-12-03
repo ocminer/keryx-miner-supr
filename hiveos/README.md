@@ -3,8 +3,8 @@
 The AMD package includes Vulkan H15 mining, verifiable inference and audit replay.
 Mining and inference share the same GPU and resident model. Mining pauses during
 an inference request or audit and resumes afterward. Install the complete package
-so the miner and its Vulkan sidecars have matching interfaces. From v0.18.1 the
-AMD package mines the H18 tiers t0 and t1 (a higher tier mines t1) and restarts
+so the miner and its Vulkan sidecars have matching interfaces. The AMD package
+mines the H18 tiers t0, t1 and (from v0.18.2) t2; a higher tier mines t2. It restarts
 the miner at the H18 gate (mainnet DAA 171,205,000) to load the H18 model. See
 [docs/H18.md](../docs/H18.md).
 

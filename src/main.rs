@@ -1395,11 +1395,24 @@ async fn run() -> Result<(), Error> {
 
     // Publish the declaration latch before ANY warmer can earn a route. Warmers must still run
     // while it holds: their first proof allows templates through so workers can install walks.
-    if opt.wait_ready || opt.low_ram {
+    // AMD/OpenCL loads its cards one after the other (one host-load permit), and a request that
+    // arrives while a sibling card loads is refused as busy: hold mining and the declaration
+    // until every selected card is set up, as --wait-ready does.
+    if opt.wait_ready || opt.low_ram || cfg!(feature = "pom-opencl") {
         keryx_miner::wait_ready::enable();
+        let implied_amd = cfg!(feature = "pom-opencl") && !opt.wait_ready && !opt.low_ram;
+        if implied_amd {
+            keryx_miner::wait_ready::set_default_timeout_secs(900);
+        }
         info!(
             "--wait-ready{}: mining and OPoI declaration held until ALL cards are fully set up.",
-            if opt.low_ram && !opt.wait_ready { " (implied by --low-ram)" } else { "" }
+            if implied_amd {
+                " (always on AMD; a card that is not set up after 15 minutes no longer holds the others)"
+            } else if opt.low_ram && !opt.wait_ready {
+                " (implied by --low-ram)"
+            } else {
+                ""
+            }
         );
     }
 
@@ -2125,6 +2138,13 @@ async fn run() -> Result<(), Error> {
                 // accepted shares is the expected state, not a wedge.
                 #[cfg(feature = "pom-opencl")]
                 if keryx_miner::pom_opencl::h18_stopped() {
+                    continue;
+                }
+                // A request being answered or an opening being built is work, not a wedge: a long
+                // prompt or opening can take longer than the stall limit (AMD cards feed a traced
+                // evaluation eight tokens at a time). The limit restarts when that work ends.
+                if keryx_miner::inference_coord::ai_work_active() {
+                    last_change = Instant::now();
                     continue;
                 }
                 if acc > last_acc {

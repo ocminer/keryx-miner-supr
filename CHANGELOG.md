@@ -19,9 +19,14 @@ All cards — the four fixes of upstream keryx-miner
 
 AMD cards:
 
+- **Audits of t0/t1 answers:** v0.18.1 failed about 1 in 100 audit draws of a
+  GLiDE-9B (t1) answer on AMD. Recurrent-layer records were packed to half
+  precision with a shader built-in whose rounding the driver chooses, and
+  Mesa RADV truncated very small values. They are now rounded to nearest
+  explicitly. AMD rigs on v0.18.1 should update before the gate.
 - H18 tier **t2 (Gemma-4-26B-A4B, 16 GB class)** is mined and served: mining,
   chat requests and their audit openings. AMD now serves t0, t1 and t2; a card
-  on a higher tier mines t2, or t1 when it has less than @@T2MIN@@ of VRAM.
+  on a higher tier mines t2, or t1 when it has less than 15.5 GB of VRAM.
 - The attention cache rows that audits need are read while a request runs.
   Sliding-window layers keep only their window, which saves about 3 GB of VRAM
   at the 32k context of t2.
@@ -35,7 +40,27 @@ Known, outside the miner: keryx-node v1.6.9 refuses residual audit draws on
 the expert and dense sites of the last layer of the t2 model, on every
 vendor. That is about 3 of 4,095 audits of a t2 answer. Reported upstream.
 
-@@TESTED@@
+Tested on real cards, H18 gate simulated on an isolated test setup (no pool
+or node has accepted an AMD H18 share yet):
+
+- AMD t2: mining, a chat request and its audit opening on an RX 7900 XTX
+  (24 GB) and an RX 9070 XT (16 GB); a 3,100-token prompt with ten audit
+  openings on the RX 7900 XTX; proofs of 428,641 bytes, as on NVIDIA. The same
+  request on NVIDIA and AMD gives the same first 39 answer tokens.
+- Extra audit draws in the self-check, none failing apart from the node-side
+  case above: t2 150 on the RX 9070 XT and 160 on the RX 7900 XTX, t1 150 and
+  t0 150 after the rounding fix (t1 failed 1 of 100 before it).
+- The tiers AMD mines until the gate, with the changed engine: t0, t1 and t3 on
+  the RX 7900 XTX and t2 on the RX 9070 XT pass their self-check with 10 to 25
+  extra draws each.
+- NVIDIA with the upstream fixes: old t2 model, gate, swap to the new t2 model
+  in 10 s, chat request and audit opening, 312 proofs without a rejected one
+  (RTX 5090). 300 extra audit draws for t1 and 80 for t2 pass.
+- Unit tests: NVIDIA configuration 175 + 156 + 1, AMD configuration
+  171 + 156 + 1.
+
+Not run: AMD cards with 8 GB or 12 GB, RDNA1/RDNA2 and older AMD cards,
+Windows AMD hardware.
 
 # Keryx Miner Supr v0.18.1 — H18 on AMD cards (t0 and t1)
 

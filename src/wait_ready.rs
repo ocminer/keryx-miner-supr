@@ -51,8 +51,20 @@ fn sets() -> &'static Mutex<(BTreeSet<u64>, BTreeSet<u64>)> {
     S.get_or_init(|| Mutex::new((BTreeSet::new(), BTreeSet::new())))
 }
 
+static DEFAULT_TIMEOUT_SECS: AtomicU64 = AtomicU64::new(2700);
+
+/// Changes the safety-valve default (`KERYX_WAIT_READY_TIMEOUT_SECS` still wins). The AMD build
+/// holds by default and uses a shorter one: a card that never sets up must not idle the others
+/// for 45 minutes on a rig whose operator never asked for the hold.
+pub fn set_default_timeout_secs(secs: u64) {
+    DEFAULT_TIMEOUT_SECS.store(secs, Ordering::Relaxed);
+}
+
 fn timeout_secs() -> u64 {
-    std::env::var("KERYX_WAIT_READY_TIMEOUT_SECS").ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(2700)
+    std::env::var("KERYX_WAIT_READY_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or_else(|| DEFAULT_TIMEOUT_SECS.load(Ordering::Relaxed))
 }
 
 /// How long to hold with ZERO registered workers before concluding that no GPU backend produced

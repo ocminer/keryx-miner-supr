@@ -149,3 +149,45 @@ mod tests {
         });
     }
 }
+
+
+static AI_WORK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A request being answered or an audit opening being built. While any is alive the stall
+/// supervisor must not restart the process: on an AMD card a long prompt or a long opening can
+/// keep the card away from mining for more than its ten minutes, and a restart there would lose
+/// the answer or the opening.
+pub struct AiWork(());
+
+/// Marks AI work as running until the returned guard is dropped.
+pub fn ai_work() -> AiWork {
+    AI_WORK.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    AiWork(())
+}
+
+impl Drop for AiWork {
+    fn drop(&mut self) {
+        AI_WORK.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Whether a request or an opening is being worked on right now.
+pub fn ai_work_active() -> bool {
+    AI_WORK.load(std::sync::atomic::Ordering::Acquire) > 0
+}
+
+#[cfg(test)]
+mod ai_work_tests {
+    #[test]
+    fn ai_work_is_active_while_any_guard_lives() {
+        // Other tests of this binary do not touch the counter.
+        assert!(!super::ai_work_active());
+        let a = super::ai_work();
+        let b = super::ai_work();
+        assert!(super::ai_work_active());
+        drop(a);
+        assert!(super::ai_work_active());
+        drop(b);
+        assert!(!super::ai_work_active());
+    }
+}
