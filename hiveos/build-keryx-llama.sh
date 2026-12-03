@@ -15,12 +15,12 @@
 # ggml CPU path with NO runtime dispatch — pre-AVX rig CPUs (Celeron/Pentium, pre-Sandy-Bridge
 # Xeon) SIGILL on it (v0.7.2 fix); the miner auto-selects the -noavx file on such CPUs.
 #
-# llama.cpp PINNED to b10015 — the SAME pin as build-llama-server.sh and the byte-identity
+# llama.cpp PINNED to b12835 — the SAME pin as build-llama-server.sh and the byte-identity
 # proof in tools/llama_zerodup_spike. Bump all together, then re-verify the spike.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LINE="$1"; JOBS="${2:-16}"; VARIANT="${3:-avx}"
-TAG=b10015
+TAG=b12835
 case "$VARIANT" in
   avx)   OUTNAME=libkeryx-llama.so;       SIMD_FLAGS="" ;;
   noavx) OUTNAME=libkeryx-llama-noavx.so; SIMD_FLAGS="-DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_BMI2=OFF -DGGML_AVX_VNNI=OFF" ;;
@@ -70,7 +70,7 @@ docker run --rm --network host \
       -DCMAKE_CUDA_COMPILER=$KCUDA/bin/nvcc $SIMD_FLAGS
     /tmp/cmk/bin/cmake --build $B --target llama -j "$JOBS"
     MINCC="${ARCHS%%;*}"
-    g++ -O2 -std=c++17 -shared -fPIC -fopenmp /repo/tools/keryx-llama/keryx_llama.cpp \
+    g++ -O2 -std=c++17 -shared -fPIC -fopenmp -Wno-deprecated-declarations /repo/tools/keryx-llama/keryx_llama.cpp \
       -DKERYX_LLAMA_MIN_CC="${MINCC//[^0-9]/}" \
       -I /llama/include -I /llama/ggml/include -I /llama/src -I /llama/common \
       -I $KCUDA/include \

@@ -24,6 +24,7 @@ use crate::pow::BlockSeed::PartialBlock;
 use crate::{miner::MinerManager, Error, Uint256};
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
+use keryx_miner::models::pom_tier_index;
 use keryx_miner::slm::InferenceError;
 use log::{error, info, warn};
 use num::Float;
@@ -1055,7 +1056,10 @@ pub struct StratumHandler {
     /// authorized before its model was ready declared `models:[]` and never re-announced.
     /// None until this connection has sent its first declaration. `Some(vec![])` is meaningful:
     /// it explicitly clears capability state retained by a bridge across reconnects.
-    declared_model_ids: Option<Vec<String>>,
+    /// H18 (upstream "Use job DAA for Stratum trace model selection"): the announcement also holds
+    /// the trace model and its tier AT THE LAST JOB'S DAA, so the declaration is refreshed when the
+    /// first job arrives and when a lineup gate (H18) changes which model is traced.
+    declared: Option<ModelAnnouncement>,
     /// When we last SENT a `mining.declare_capabilities` (regardless of change). The declaration is a
     /// fire-and-forget notification with no pool ACK, so a single one lost to a race (pool not yet
     /// ready to associate it with the worker) or a bridge/registry reset would leave the pool showing
@@ -1260,7 +1264,11 @@ impl StratumHandler {
     async fn declare_capabilities_if_changed(&mut self) -> Result<(), Error> {
         // Declare only PROVEN-serveable models (passed the inference self-test / answered live), never
         // aspirationally: the pool must not route us a request for a tier we cannot actually serve.
-        let model_ids: Vec<String> = keryx_miner::slm::serveable_model_ids().into_iter().map(hex::encode).collect();
+        let announcement = ModelAnnouncement::new(
+            keryx_miner::slm::serveable_model_ids(),
+            LAST_DAA_SCORE.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        let model_ids = &announcement.ids;
         // Avoid startup churn, but an explicit nonempty -> empty transition is essential: otherwise
         // the pool retains stale capabilities and continues assigning work/strikes after the last
         // serveable route disappears.
@@ -1271,7 +1279,8 @@ impl StratumHandler {
         // self-heal without spamming a declaration on every job.
         const REDECLARE_EVERY: std::time::Duration = std::time::Duration::from_secs(90);
         let stale = self.last_declare_at.map_or(true, |t| t.elapsed() >= REDECLARE_EVERY);
-        if self.declared_model_ids.as_ref() == Some(&model_ids) && !stale {
+        // Upstream H18: "changed" covers the trace capability at the job DAA too, not only the ids.
+        if self.declared.as_ref() == Some(&announcement) && !stale {
             return Ok(()); // unchanged and freshly declared — don't re-spam every job
         }
         info!(
@@ -1289,7 +1298,7 @@ impl StratumHandler {
                 error: None,
             })
             .await?;
-        self.declared_model_ids = Some(model_ids);
+        self.declared = Some(announcement);
         self.last_declare_at = Some(std::time::Instant::now());
         Ok(())
     }
@@ -1438,7 +1447,7 @@ impl StratumHandler {
             telemetry_req_ids: HashSet::new(),
             ai_response_ids: HashSet::new(),
             start_time: std::time::Instant::now(),
-            declared_model_ids: None,
+            declared: None,
             last_declare_at: None,
             runtime_generation,
             subscribe_id: None,
@@ -2600,9 +2609,13 @@ impl StratumHandler {
         } else {
             keryx_miner::slm::validate_inference_request
         };
+        // H18: a decision model is asked with max_tokens == 0 (enforced by `AiRequest::parse_ext`,
+        // as upstream); the fork's admission check keeps its other limits for it.
+        let budget =
+            if keryx_miner::models::is_decision_model(&request.model_id) { request.max_tokens.max(1) } else { request.max_tokens };
         if let Err(reason) = validate(
             &request.prompt,
-            request.max_tokens,
+            budget,
             keryx_miner::slm::DEFAULT_INFERENCE_DEADLINE_MS,
         ) {
             warn!("AI request {:.16}: {}", request.task_id, reason);
@@ -2615,16 +2628,22 @@ impl StratumHandler {
             return;
         }
         // H15 traced answer: the tier must be the model's own (its manifests define the trace).
+        // H18 (upstream): "own" is the tier the model serves at the LAST JOB'S DAA — the lineups
+        // before and after the gate give the same tier to different models.
         if let Some(t) = request.trace.as_ref() {
-            let own = keryx_miner::models::pom_tier_index(&request.model_id, u64::MAX);
-            if own != Some(t.tier) || !keryx_miner::traced::supported() || !t.chain {
+            let job_daa = LAST_DAA_SCORE.load(std::sync::atomic::Ordering::Relaxed);
+            let own = pom_tier_index(&request.model_id, job_daa);
+            let refusal = trace_refusal(&request, job_daa);
+            if refusal.is_some() || !keryx_miner::traced::supported() {
                 warn!(
-                    "AI request {:.16}: traced answer for tier {} cannot be served (model tier {:?}, trace engine {}, chain {})",
+                    "AI request {:.16}: traced answer for tier {} cannot be served (model tier {:?} at daa {}, trace engine {}, chain {}{})",
                     request.task_id,
                     t.tier,
                     own,
+                    job_daa,
                     keryx_miner::traced::supported(),
-                    t.chain
+                    t.chain,
+                    refusal.map(|r| format!(": {r}")).unwrap_or_default()
                 );
                 keryx_miner::runtime_stats::record_inference_failed_request(keryx_miner::runtime_stats::InferenceKind::PoolTask);
                 if let Some(reply) = request.refusal(pool_id, "traced request cannot be served on this rig") {
@@ -2660,6 +2679,17 @@ impl StratumHandler {
                 }
                 return;
             };
+            // Upstream H18: a request that waited (here: for a card) may have crossed a model
+            // activation meanwhile — the tier is checked again at the DAA of the job current now.
+            if let Some(reason) = trace_refusal(&request, LAST_DAA_SCORE.load(std::sync::atomic::Ordering::Relaxed)) {
+                warn!("AI request {:.16}: {} (dispatch id {:?})", request.task_id, reason, pool_id);
+                runtime_attempt.failed();
+                drop(lease);
+                if let Some(reply) = request.refusal(pool_id, reason) {
+                    let _ = send_channel.send(reply).await;
+                }
+                return;
+            }
             let gpu = lease.gpu();
             runtime_attempt.set_gpu(gpu);
             let pause = crate::miner::begin_network_inference_pause();
@@ -2682,8 +2712,10 @@ impl StratumHandler {
             let result = tokio::task::spawn_blocking(move || {
                 let result = match traced {
                     Some(t) => keryx_miner::slm::try_load_and_run_traced_inference_on(gpu, &model_id, &prompt, max_tokens, t)
-                        .map(|g| (g.text, g.trace)),
-                    None => keryx_miner::slm::try_load_and_run_inference_on(gpu, &model_id, &prompt, max_tokens).map(|t| (t, None)),
+                        .map(|g| (g.text, g.decision, g.trace)),
+                    None => {
+                        keryx_miner::slm::try_load_and_run_inference_on(gpu, &model_id, &prompt, max_tokens).map(|t| (t, None, None))
+                    }
                 };
                 drop(lease);
                 drop(pause);
@@ -2691,8 +2723,13 @@ impl StratumHandler {
             })
             .await
             .unwrap_or(Err(InferenceError::Failed));
-            let (text, trace) = match result {
-                Ok((text, trace)) if !text.is_empty() && (request.trace.is_none() || trace.is_some()) => (text, trace),
+            // H18: a decision model answers with bytes of its own (`decision`) and an empty text.
+            let (text, decision, trace) = match result {
+                Ok((text, decision, trace))
+                    if (!text.is_empty() || (decision.is_some() && trace.is_some())) && (request.trace.is_none() || trace.is_some()) =>
+                {
+                    (text, decision, trace)
+                }
                 Ok(_) | Err(InferenceError::Failed) => {
                     warn!("AI request {:.16}: inference produced no answer", request.task_id);
                     runtime_attempt.failed();
@@ -2715,7 +2752,14 @@ impl StratumHandler {
             let traced_parts = trace.map(|tr| {
                 let tr = std::sync::Arc::new(tr);
                 let commitment = tr.commitment().to_bytes();
-                let body = keryx_miner::traced::answer_body(&text, Some(&tr));
+                // Upstream H18: the body commits the decision bytes when there are any, else the text.
+                let plain = decision.unwrap_or_else(|| text.clone().into_bytes());
+                let body = if tr.record.stage == keryx_miner::trace::STAGE_CHAIN {
+                    let ids: Vec<u32> = tr.tokens[tr.record.n_prompt as usize..].iter().map(|&v| v as u32).collect();
+                    keryx_verifiable_inference::answer::encode(&plain, &ids)
+                } else {
+                    plain
+                };
                 info!(
                     "AI request {:.16}: traced answer (root {}, {} prompt / {} positions) kept for openings",
                     request.task_id,
@@ -3594,6 +3638,89 @@ fn ai_busy_wait_ms() -> u64 {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&ms| (1..=keryx_miner::slm::DEFAULT_INFERENCE_DEADLINE_MS).contains(&ms))
         .unwrap_or(5_000)
+}
+
+/// What a connection last told the pool about its models (upstream H18): the declared model ids and
+/// the model this worker traces with its tier, both as of the last job's DAA.
+#[derive(Debug, PartialEq, Eq)]
+struct ModelAnnouncement {
+    ids: Vec<String>,
+    trace_model: Option<([u8; 32], u8)>,
+}
+
+impl ModelAnnouncement {
+    /// `loaded` keeps the fork's declaration order (upstream sorts the ids).
+    fn new(loaded: Vec<[u8; 32]>, job_daa: u64) -> Self {
+        let trace_model = loaded.iter().find_map(|id| pom_tier_index(id, job_daa).map(|tier| (*id, tier)));
+        let ids: Vec<_> = loaded.into_iter().map(hex::encode).collect();
+        Self { ids, trace_model }
+    }
+}
+
+/// Why the trace `request` asks for cannot be served at `job_daa` (upstream H18): the tier must be
+/// the one its model serves in the lineup active at the job's DAA.
+fn trace_refusal(request: &ai::AiRequest, job_daa: u64) -> Option<&'static str> {
+    let trace = request.trace.as_ref()?;
+    if !trace.chain {
+        return Some("untraced-chain answers are not served");
+    }
+    // Before the first job its DAA is unknown: the tier cannot be checked yet.
+    if job_daa != 0 && pom_tier_index(&request.model_id, job_daa) != Some(trace.tier) {
+        return Some("trace tier does not match the model");
+    }
+    None
+}
+
+#[cfg(test)]
+mod h18_trace_selection_tests {
+    use super::{ai, trace_refusal, ModelAnnouncement};
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+
+    #[test]
+    fn inference_announcement_refreshes_on_first_job_and_h18() {
+        use keryx_miner::models::{GEMMA_4_12B_ABLITERATED, GEMMA_4_26B_A4B};
+
+        let h18 = keryx_miner::pom::h18_activation_daa();
+        let legacy = GEMMA_4_12B_ABLITERATED.model_id;
+        let next = GEMMA_4_26B_A4B.model_id;
+        let unknown = ModelAnnouncement::new(vec![legacy, next], 0);
+        let before = ModelAnnouncement::new(vec![legacy, next], h18 - 1);
+        let after = ModelAnnouncement::new(vec![legacy, next], h18);
+
+        assert_eq!(unknown.trace_model, None);
+        assert_eq!(before.trace_model, Some((legacy, 2)));
+        assert_eq!(after.trace_model, Some((next, 2)));
+        assert_eq!(unknown.ids, before.ids);
+        assert_eq!(before.ids, after.ids);
+        assert_ne!(unknown, before);
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn trace_requests_use_the_active_model_and_tier() {
+        use keryx_miner::models::{GEMMA_4_12B_ABLITERATED, GEMMA_4_26B_A4B};
+
+        let h18 = keryx_miner::pom::h18_activation_daa();
+        let request = |model_id: [u8; 32], tier: u8| {
+            let hash = "ab".repeat(32);
+            ai::AiRequest::parse_ext(
+                (hash.clone(), hash.clone(), hash, hex::encode(model_id), BASE64.encode("Describe a leaf."), 24, "0".into()),
+                Some(&serde_json::json!({ "trace": { "tier": tier, "chain": true } })),
+            )
+            .unwrap()
+        };
+        let legacy = request(GEMMA_4_12B_ABLITERATED.model_id, 2);
+        let next = request(GEMMA_4_26B_A4B.model_id, 2);
+        let wrong_tier = request(GEMMA_4_26B_A4B.model_id, 1);
+        let mismatch = Some("trace tier does not match the model");
+
+        assert_eq!(trace_refusal(&legacy, 0), None);
+        assert_eq!(trace_refusal(&legacy, h18 - 1), None);
+        assert_eq!(trace_refusal(&next, h18 - 1), mismatch);
+        assert_eq!(trace_refusal(&legacy, h18), mismatch);
+        assert_eq!(trace_refusal(&next, h18), None);
+        assert_eq!(trace_refusal(&wrong_tier, h18), mismatch);
+    }
 }
 
 #[cfg(test)]

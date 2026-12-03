@@ -9,11 +9,11 @@
 #   pascal: /tmp/cuda124 (12.4), arch 61                    (GTX 10-series; no P100)
 # Output: hiveos/dist-<line>/llama-server  (package-line.sh bundles it when present)
 #
-# llama.cpp is PINNED to release tag b10015 (2026-07). Bump deliberately, then re-run all lines.
+# llama.cpp is PINNED to release tag b12835 (2026-07). Bump deliberately, then re-run all lines.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LINE="$1"; JOBS="${2:-16}"
-TAG=b10015
+TAG=b12835
 case "$LINE" in
   modern) ARCHS="75;80;86;89;90;120"; CUDAMOUNT=(); KCUDA=/usr/local/cuda ;;
   legacy) ARCHS="61;70;75;80;86;89;90"; CUDAMOUNT=(-v /tmp/cuda124:/opt/cuda:ro); KCUDA=/opt/cuda ;;

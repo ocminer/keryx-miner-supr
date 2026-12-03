@@ -20,9 +20,14 @@ pub const POM_V5_PAD_TILES_H14: [u64; 5] = [638_976, 3_213_312, 4_804_608, 6_471
 /// Context-pad tiles from the node's H16 `pad_margin_activation` gate.
 pub const POM_V5_PAD_TILES_H16: [u64; 5] = [434_176, 3_008_512, 4_599_808, 6_266_880, 2_245_632];
 
+/// Context pad tiles of each H18 tier. Mirror of the node's `POM_V5_PAD_TILES_H18`.
+pub const POM_V5_PAD_TILES_H18: &[u64] = &[2_345_984, 1_465_344, 1_019_904, 4_113_408, 1_979_392, 11_763_712, 2_916_352, 9_437_184];
+
 /// Consensus pad size for the job's own DAA score; an unknown tier has no pad.
 pub fn pom_v5_pad_tiles(tier: u8, daa: u64) -> u64 {
-    let table = if daa >= crate::pom::pad_margin_activation_daa() {
+    let table: &[u64] = if daa >= crate::pom::h18_activation_daa() {
+        POM_V5_PAD_TILES_H18
+    } else if daa >= crate::pom::pad_margin_activation_daa() {
         &POM_V5_PAD_TILES_H16
     } else {
         &POM_V5_PAD_TILES_H14
@@ -244,7 +249,8 @@ mod tests {
     #[test]
     fn pad_tables_and_gate_match_h16_node() {
         assert_eq!(crate::pom::POM_H16_ACTIVATION_DAA, 147_000_000);
-        assert_eq!(crate::pom::TESTNET_H16_ACTIVATION_DAA, 180_000);
+        assert_eq!(crate::pom::TESTNET_H16_ACTIVATION_DAA, 1);
+        assert_eq!(POM_V5_PAD_TILES_H18, [2_345_984, 1_465_344, 1_019_904, 4_113_408, 1_979_392, 11_763_712, 2_916_352, 9_437_184]);
         assert_eq!(POM_V5_PAD_TILES_H14, [638_976, 3_213_312, 4_804_608, 6_471_680, 2_450_432]);
         assert_eq!(POM_V5_PAD_TILES_H16, [434_176, 3_008_512, 4_599_808, 6_266_880, 2_245_632]);
         let gate = crate::pom::pad_margin_activation_daa();
@@ -258,6 +264,15 @@ mod tests {
         assert_eq!(pom_v5_pad_tiles(5, gate - 1), 0);
         assert_eq!(pom_v5_pad_tiles(5, gate), 0);
         assert_eq!(pom_v5_pad_tiles(u8::MAX, gate), 0);
+        // H18: eight tiers, switching on the job's own DAA like the H16 table.
+        let h18 = crate::pom::h18_activation_daa();
+        assert!(h18 > gate);
+        for tier in 0..POM_V5_PAD_TILES_H18.len() {
+            assert_eq!(pom_v5_pad_tiles(tier as u8, h18), POM_V5_PAD_TILES_H18[tier]);
+            let before = POM_V5_PAD_TILES_H16.get(tier).copied().unwrap_or(0);
+            assert_eq!(pom_v5_pad_tiles(tier as u8, h18 - 1), before);
+        }
+        assert_eq!(pom_v5_pad_tiles(8, h18), 0);
         // Reorgs and interleaved old/new jobs must use their own DAA. Crossing
         // the gate once must never latch the H16 table for a pre-gate job.
         for daa in [gate - 1, gate, gate.saturating_add(1), gate - 1, gate] {

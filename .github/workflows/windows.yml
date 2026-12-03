@@ -511,7 +511,7 @@ jobs:
         if: steps.cuda_engine_cache.outputs.hit != 'true'
         shell: pwsh
         run: |
-          $tag = "b10015"
+          $tag = "b12835"
           if (-not (Test-Path "llama-src")) {
             # LF checkout: the canonical-trace patch (tools/keryx-llama/patches) is applied at CMake
             # configure time and will not apply onto an autocrlf (CRLF) working tree.

@@ -14,6 +14,9 @@
 #include "llama.h"
 #include "llama-model.h"
 #include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cuda.h"
 #include "gguf.h"
 #ifdef __APPLE__
 // Metal: llama.cpp's ggml-metal backend stores quantized tensors in unified-memory MTLBuffers.
@@ -24,11 +27,20 @@
 #include <cuda_runtime.h>
 #endif
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <set>
+#include <sstream>
+#include <thread>
 #include <string>
 #include <vector>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 // Lowest CUDA compute capability (major*10+minor) whose SASS/PTX this build carries. Set by the
 // build scripts from the first CMAKE_CUDA_ARCHITECTURES entry (modern 75, legacy 61). 0 = no gate.
@@ -44,10 +56,18 @@ static void keryx_set_last_error(const std::string& e) {
     g_last_error = e;
     fprintf(stderr, "[keryx-llama] %s\n", e.c_str());
 }
+// Upstream's two-argument form ("stage: detail"), kept so code shared with upstream reads the same.
+static void keryx_set_error(const char* stage, const std::string& detail) {
+    keryx_set_last_error(std::string(stage) + ": " + detail);
+}
+static void keryx_clear_last_error() {
+    std::lock_guard<std::mutex> g(g_err_mu);
+    g_last_error.clear();
+}
 
 #ifndef __APPLE__
-// H15 canonical trace leaves (ggml-cuda/q8canon.cu, added to llama.cpp b10015 by
-// tools/keryx-llama/patches/0001-canonical-trace.patch — cherry-picked from upstream v0.5.8).
+// Canonical trace leaves (ggml-cuda/q8canon.cu, added to llama.cpp b12835 by the series in
+// tools/keryx-llama/patches — upstream H18).
 extern "C" {
 int  ggml_cuda_q8c_configure(int device, const void* manifest, size_t manifest_len, uint32_t max_pos);
 void ggml_cuda_q8c_release(int device);
@@ -58,8 +78,11 @@ int  ggml_cuda_q8c_read(int device, uint8_t* leaves, size_t leaves_cap, uint32_t
 int  ggml_cuda_q8c_read_capture(int device, uint8_t* x, size_t x_cap, uint8_t* y, size_t y_cap, uint32_t* x_len, uint32_t* y_len);
 int  ggml_cuda_q8c_arm_captures(int device, const uint32_t* pos, const uint32_t* leaf, uint32_t n, uint32_t slot_bytes);
 int  ggml_cuda_q8c_read_captures(int device, uint8_t* out, size_t out_cap, uint32_t* lens, uint32_t n);
-// Sequence leaves (ggml-cuda/q8seq.cu, patches/0002-sequence-leaves.patch — upstream v0.5.8): the KV cache,
-// attention softmax mass and recurrent state rows a private answer commits next to its position leaves.
+int  ggml_cuda_q8c_set_pos(int device, uint32_t pos, uint32_t n);
+int  ggml_cuda_q8c_read_range(int device, uint32_t first, uint32_t n, uint8_t* leaves, size_t leaves_cap, uint32_t* ubatch,
+                              size_t ubatch_cap);
+// Sequence leaves (ggml-cuda/q8seq.cu, patches/0006-sequence-leaves.patch): the KV cache, attention
+// softmax mass and recurrent state rows a private answer commits next to its position leaves.
 int  ggml_cuda_q8s_configure(int device, const uint32_t* layers, uint32_t n, uint32_t n_attn, uint32_t n_recur,
                              uint32_t seq_heads, uint32_t interval, uint32_t max_tokens);
 void ggml_cuda_q8s_release(int device);
@@ -98,9 +121,21 @@ struct KeryxLlama {
     int            gpu    = 0;
     bool           traced = false;
     bool           sequenced = false;   // 0.15.3: sequence leaves armed (keryx_llama_seq_configure)
-    llama_context_params cparams{};
+    llama_context_params cparams{}; // parameters the context was created with at load
     std::string    kv;
+    bool fast_kv = true;            // single-GPU engine (always, here); false for a pipeline head
+    std::string timing;             // timing report of the load and the last generation, one line per step
+    bool decision = false;          // decision model: every position is an output row
+    llama_token decision_marker = -1;
+    std::vector<uint32_t> decision_pos;
+    std::vector<float> decision_rows;
+    bool decision_ok = false;
+    bool full_last = false;         // last layer runs over every row
 };
+
+static void keryx_apply_full_last(KeryxLlama* h) {
+    if (h->ctx) llama_set_embeddings_nextn(h->ctx, h->full_last, false);
+}
 
 static std::string keryx_ctx_info(KeryxLlama* h) {
     if (!h->ctx) return "no context";
@@ -115,16 +150,41 @@ static bool keryx_has_ctx(KeryxLlama* h) {
     return false;
 }
 
+static double keryx_ms_since(const std::chrono::steady_clock::time_point& t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// Keeps the head rows of the marker positions and of the last position of a decision prompt.
+static void keryx_keep_decision_rows(KeryxLlama* h, const llama_token* toks, int i, int len, int n) {
+    const int width = llama_model_n_embd_out(h->model);
+    for (int j = 0; j < len && h->decision_ok; j++) {
+        const int p = i + j;
+        if (toks[p] != h->decision_marker && p != n - 1) continue;
+        const float* row = llama_get_embeddings_ith(h->ctx, j);
+        if (!row || width <= 0) {
+            h->decision_ok = false;
+            break;
+        }
+        h->decision_pos.push_back((uint32_t)p);
+        h->decision_rows.insert(h->decision_rows.end(), row, row + width);
+    }
+}
+
 // Feeds `toks` in n_batch chunks; the replay MUST split the same way (ubatch boundaries are part
 // of the canonical trace).
 static int keryx_feed_prompt(KeryxLlama* h, const llama_token* toks, int n) {
     const int n_batch = std::max(1, (int)llama_n_batch(h->ctx));
+    h->decision_pos.clear();
+    h->decision_rows.clear();
+    h->decision_ok = h->decision;
     for (int i = 0; i < n; i += n_batch) {
         llama_batch batch = llama_batch_get_one(const_cast<llama_token*>(toks) + i, std::min(n_batch, n - i));
-        if (llama_decode(h->ctx, batch) != 0) {
-            keryx_set_last_error("decode: llama_decode failed while reading the prompt");
+        const int rc = llama_decode(h->ctx, batch);
+        if (rc != 0) {
+            keryx_set_error("decode", "llama_decode failed while reading the prompt (" + std::to_string(rc) + ")");
             return -3;
         }
+        if (h->decision) keryx_keep_decision_rows(h, toks, i, std::min(n_batch, n - i), n);
     }
     return 0;
 }
@@ -138,6 +198,16 @@ static int keryx_trace_reset(KeryxLlama* h) {
     if (h->sequenced && ggml_cuda_q8s_begin_response(h->gpu) != 0) return -1;
     return h->traced ? ggml_cuda_q8c_begin_response(h->gpu) : 0;
 #endif
+}
+
+// Whether the model answers decisions by a pointer head (`<arch>.decision.type` = kev). Other
+// decision types read output-head logits and run as a plain model.
+static bool keryx_is_decision_model(const llama_model* model) {
+    char arch[64] = {0};
+    char v[64] = {0};
+    if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) < 0) return false;
+    if (llama_model_meta_val_str(model, (std::string(arch) + ".decision.type").c_str(), v, sizeof(v)) < 0) return false;
+    return std::string(v) == "kev";
 }
 
 // Token fed as padding: a newline, else the end-of-sequence token (upstream v0.5.8).
@@ -195,9 +265,14 @@ static bool keryx_needs_glm4_rope_fix(const char* gguf_path) {
 // Context with an 8-bit KV cache and flash attention (upstream v0.5.6 d5ccad3): half the
 // per-token VRAM of f16, so >=32k tokens fit next to the PoM walk. Falls back to the default f16
 // cache for an architecture the fast path cannot serve. *kv receives the cache type used.
-static llama_context* keryx_make_ctx(llama_model* model, int n_ctx, const char** kv, llama_context_params* out) {
+// `decision`: a decision model (H18 Kev pointer head) hands back every position's head row.
+static llama_context* keryx_make_ctx(llama_model* model, int n_ctx, bool decision, const char** kv, llama_context_params* out) {
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = n_ctx > 0 ? n_ctx : 4096;
+    if (decision) {
+        cp.embeddings = true;
+        cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
+    }
     // The logical batch bounds one decode call; the physical one bounds the compute buffers,
     // which grow with it and not with the context.
     cp.n_batch = std::min(2048u, cp.n_ctx);
@@ -253,13 +328,64 @@ static std::mutex g_sys_mu;
 static std::string g_sys_prompt;
 static std::string keryx_system_prompt() { std::lock_guard<std::mutex> g(g_sys_mu); return g_sys_prompt; }
 
+// User-facing sampling (DRY -> repeat penalty -> temperature 0.7 / top_p 0.9) — the OPoI text is
+// not consensus-relevant, but keep the flavor consistent. The repetition penalty is essential:
+// without it the small quantized models (9B Q4 especially) degenerate into verbatim sentence
+// loops; DRY ahead of it penalises the continuation of an already-seen sequence, growing with its
+// length, which the flat 256-token penalty cannot see. Standard settings: multiplier 0.8, base
+// 1.75, loops allowed up to 2 tokens, scanning the whole context (-1); the break tokens keep
+// normal structure (newlines, list markers, quotes) from counting as repetition.
+// (llama.cpp b12835 signatures: DRY without n_ctx_train, penalties with the vocabulary size.)
+static llama_sampler* keryx_make_sampler(const llama_model* model) {
+    static const char* dry_breakers[] = { "\n", ":", "\"", "*" };
+    llama_sampler* smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    llama_sampler_chain_add(smpl, llama_sampler_init_dry(
+        llama_model_get_vocab(model),
+        0.8f, 1.75f, 2, -1, dry_breakers, sizeof(dry_breakers) / sizeof(dry_breakers[0])));
+    llama_sampler_chain_add(smpl, llama_sampler_init_penalties(llama_vocab_n_tokens(llama_model_get_vocab(model)), 256, 1.10f, 0.0f, 0.0f));
+    llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.9f, 1));
+    llama_sampler_chain_add(smpl, llama_sampler_init_temp(0.7f));
+    llama_sampler_chain_add(smpl, llama_sampler_init_dist(42));
+    return smpl;
+}
+
+// Path of `name` in the directory of `path` when that file exists, else empty.
+static std::string keryx_sibling(const char* path, const char* name) {
+    std::string p(path);
+    const size_t slash = p.find_last_of("/\\");
+    const std::string sib = (slash == std::string::npos ? std::string() : p.substr(0, slash + 1)) + name;
+    FILE* f = std::fopen(sib.c_str(), "rb");
+    if (!f) {
+        return std::string();
+    }
+    std::fclose(f);
+    return sib;
+}
+
+#ifndef __APPLE__
+// Manifest each GPU's trace was last configured with by a range, empty when none.
+static std::mutex keryx_range_cfg_mu;
+static std::string keryx_range_cfg[16];
+#endif
+
 extern "C" {
 
 // ABI version — the miner refuses to use a mismatched .so. 3 = H15: context acquire/release +
 // canonical trace (trace_configure/trace_tokens/trace_read/replay/replay_multi) are REQUIRED.
 // 4 = 0.15.3: traced private answers (generate_traced) + sequence leaves (seq_configure/seq_roots/
 // seq_replay) and the verifier-exact attention/RoPE kernels of patches 0002-0005 (upstream v0.5.8, ABI 9).
-int keryx_llama_abi() { return 4; }
+// 5 = H18 (upstream ABI 16, llama.cpp b12835): decision_rows/last_logits/tokenize are REQUIRED,
+// set_full_last is looked up softly; decision models, n-gram table shard, the H18 trace leaves.
+int keryx_llama_abi() { return 5; }
+
+// Runs the last layer over every row instead of the output rows only (kept across context swaps).
+int keryx_llama_set_full_last(KeryxLlama* h, int on) {
+    if (!h) return -1;
+    std::lock_guard<std::mutex> g(h->gen_lock);
+    h->full_last = on != 0;
+    keryx_apply_full_last(h);
+    return 0;
+}
 
 // Optional (v0.14.1): human-readable reason of the last failed load ("" if none). Additive — the
 // host resolves it with dlsym and tolerates its absence in older engines.
@@ -315,7 +441,8 @@ static KeryxLlama* keryx_load_impl(const char* gguf_path, int gpu, const int* la
     mp.n_gpu_layers = 999;
     mp.split_mode   = LLAMA_SPLIT_MODE_NONE; // ONE GPU — never layer-split across mining cards
     mp.main_gpu     = gpu;
-    mp.use_mmap     = true;
+    mp.load_mode    = LLAMA_LOAD_MODE_MMAP;
+    const auto t_model = std::chrono::steady_clock::now();
     llama_model_kv_override overrides[2] = {};               // zeroed tail terminates the list
     if (keryx_needs_glm4_rope_fix(gguf_path)) {
         overrides[0].tag = LLAMA_KV_OVERRIDE_TYPE_INT;
@@ -330,18 +457,29 @@ static KeryxLlama* keryx_load_impl(const char* gguf_path, int gpu, const int* la
         keryx_llama_canonical_base = nullptr;
         keryx_llama_canonical_bytes = 0;
     }
-    llama_model* model = llama_model_load_from_file(gguf_path, mp);
+    // n-gram tables kept beside the model load with it, as a per-layer embedding shard
+    const std::string table = keryx_sibling(gguf_path, "engram.gguf");
+    llama_model* model = nullptr;
+    if (!table.empty()) {
+        const char* paths[2] = { gguf_path, table.c_str() };
+        model = llama_model_load_from_splits(paths, 2, mp);
+    } else {
+        model = llama_model_load_from_file(gguf_path, mp);
+    }
     void* const canon_base = keryx_llama_canonical_base;
     const size_t canon_bytes = keryx_llama_canonical_bytes;
     keryx_llama_canonical_weights = false;
     if (!model) return nullptr;
+    const double model_ms = keryx_ms_since(t_model);
+    const bool decision = keryx_is_decision_model(model);
 
     llama_context* ctx = nullptr;
     llama_context_params cp{};
     const char* kv = "f16";
     long free_after = -1;
+    const auto t_ctx = std::chrono::steady_clock::now();
     for (int i = 0; i < n_ladder && !ctx; ++i) {
-        ctx = keryx_make_ctx(model, ladder[i], &kv, &cp);
+        ctx = keryx_make_ctx(model, ladder[i], decision, &kv, &cp);
         if (!ctx) continue;                                   // context did not fit: next size
         free_after = keryx_free_mib(gpu);
         const bool last = (i == n_ladder - 1);
@@ -352,37 +490,25 @@ static KeryxLlama* keryx_load_impl(const char* gguf_path, int gpu, const int* la
     }
     if (!ctx) { llama_model_free(model); return nullptr; }
 
-    // Same user-facing sampling the candle path uses (repeat penalty -> temperature 0.7 /
-    // top_p 0.9) — the OPoI text is not consensus-relevant, but keep the flavor consistent.
-    // The repetition penalty is essential: without it the small quantized models (9B Q4
-    // especially) degenerate into verbatim sentence loops. 256-token window because the
-    // observed loops are whole sentences (~25 tokens each), far beyond the classic 64-token
-    // window; 1.10 is the battle-tested llama.cpp default. (Upstream 76047d9.)
-    llama_sampler* smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
-    // DRY (Don't Repeat Yourself) ahead of the flat penalty: the 256-window repeat penalty scores
-    // single tokens and cannot see a whole clause repeating with different filler between copies —
-    // the exact loop the 9B Q4 models fall into. DRY matches the longest suffix that already
-    // appeared and penalizes its continuation, so a re-emerging sentence gets choked at token ~3
-    // instead of running to completion. Params are the llama.cpp/text-gen-webui defaults
-    // (multiplier 0.8, base 1.75, allowed-length 2, whole-context window -1); the seq breakers stop
-    // matches from spanning sentence/quote boundaries. (Ported from upstream Keryx-Labs f8d6ba4b.)
-    static const char* dry_breakers[] = { "\n", ":", "\"", "*" };
-    llama_sampler_chain_add(smpl, llama_sampler_init_dry(
-        llama_model_get_vocab(model), llama_model_n_ctx_train(model),
-        0.8f, 1.75f, 2, -1, dry_breakers,
-        sizeof(dry_breakers) / sizeof(dry_breakers[0])));
-    llama_sampler_chain_add(smpl, llama_sampler_init_penalties(256, 1.10f, 0.0f, 0.0f));
-    llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.9f, 1));
-    llama_sampler_chain_add(smpl, llama_sampler_init_temp(0.7f));
-    llama_sampler_chain_add(smpl, llama_sampler_init_dist(42));
+    llama_sampler* smpl = keryx_make_sampler(model);
 
     auto* h = new KeryxLlama();
     h->model = model; h->ctx = ctx; h->smpl = smpl;
     h->canon_base = canon_base; h->canon_bytes = canon_bytes;
-    h->gpu = gpu; h->cparams = cp; h->kv = kv;
+    h->gpu = gpu; h->cparams = cp; h->kv = kv; h->fast_kv = true;
+    h->decision = decision;
+    if (decision) {
+        llama_token t[4];
+        const int k = llama_tokenize(llama_model_get_vocab(model), "<|box_end|>", 11, t, 4, false, true);
+        h->decision_marker = k == 1 ? t[0] : -1;
+        h->decision = k == 1;
+    }
     h->ctx_info = keryx_ctx_info(h) + " vram_free_after=" + std::to_string(free_after) + "MiB";
     for (auto& p : model->tensors_by_name) h->names.push_back(p.first);
     std::sort(h->names.begin(), h->names.end());
+    char buf[128];
+    snprintf(buf, sizeof(buf), "load model %.0f ms, context %.0f ms\n", model_ms, keryx_ms_since(t_ctx));
+    h->timing += buf;
     return h;
 }
 
@@ -421,8 +547,13 @@ int keryx_llama_context_acquire(KeryxLlama* h, int n_ctx) {
     std::lock_guard<std::mutex> g(h->gen_lock);
     llama_context_params cp = h->cparams;
     if (n_ctx > 0) cp.n_ctx = (uint32_t)n_ctx;
-    cp.n_batch = std::min(2048u, cp.n_ctx);
-    cp.n_ubatch = std::min(512u, cp.n_batch);
+    if (h->fast_kv) {
+        cp.n_batch = std::min(2048u, cp.n_ctx);
+        cp.n_ubatch = std::min(512u, cp.n_batch);
+    } else {
+        cp.n_batch = std::min(cp.n_batch, cp.n_ctx);
+        cp.n_ubatch = std::min(cp.n_ubatch, std::max(1u, cp.n_ctx / 4));
+    }
     if (h->ctx && llama_n_ctx(h->ctx) == cp.n_ctx) return (int)cp.n_ctx;
     if (h->ctx) {
         llama_free(h->ctx);
@@ -434,6 +565,7 @@ int keryx_llama_context_acquire(KeryxLlama* h, int n_ctx) {
         keryx_set_last_error("context: llama_init_from_model failed for a " + std::to_string(cp.n_ctx) + "-token context");
         return -1;
     }
+    keryx_apply_full_last(h);
     return (int)llama_n_ctx(h->ctx);
 }
 
@@ -458,6 +590,10 @@ int keryx_llama_trace_configure(KeryxLlama* h, const void* manifest, size_t mani
     if (max_pos <= 0 && !keryx_has_ctx(h)) return -2;
     const uint32_t mp = max_pos > 0 ? (uint32_t)max_pos : (uint32_t)llama_n_ctx(h->ctx);
     const int rc = ggml_cuda_q8c_configure(h->gpu, manifest, manifest_len, mp);
+    if (h->gpu >= 0 && h->gpu < 16) {
+        std::lock_guard<std::mutex> cl(keryx_range_cfg_mu);
+        keryx_range_cfg[h->gpu].clear();
+    }
     h->traced = rc == 0;
     if (rc != 0) keryx_set_last_error("trace: configuration failed (" + std::to_string(rc) + ")");
     return rc;
@@ -692,6 +828,45 @@ int keryx_llama_generate_traced(KeryxLlama* h, const char* prompt, const int32_t
                                          tokens_cap, n_prompt_out, n_fed_out, min_prompt, answer_bytes_per_position);
 }
 
+// Token ids of `text` (no BOS), special tokens parsed when `parse_special`. Returns the count, or
+// -1 (arguments), -6 (buffer).
+int keryx_llama_tokenize(KeryxLlama* h, const char* text, int len, int parse_special, int32_t* out, int cap) {
+    if (!h || !text || len < 0 || !out) return -1;
+    const int n = llama_tokenize(llama_model_get_vocab(h->model), text, len, out, cap, false, parse_special != 0);
+    return n < 0 ? -6 : n;
+}
+
+// Decision-head rows of the last prompt fed to a decision model: the marker positions, then the
+// last position. Returns the row width, -1 (arguments or not a decision model), -6 (buffers).
+int keryx_llama_decision_rows(KeryxLlama* h, uint32_t* positions, int pos_cap, float* rows, size_t rows_cap, int* n_rows) {
+    if (!h || !n_rows) return -1;
+    std::lock_guard<std::mutex> g(h->gen_lock);
+    if (!h->decision || !h->decision_ok) return -1;
+    const int width = llama_model_n_embd_out(h->model);
+    const int n = (int)h->decision_pos.size();
+    *n_rows = n;
+    if (!positions || !rows || n > pos_cap || h->decision_rows.size() > rows_cap) return -6;
+    memcpy(positions, h->decision_pos.data(), (size_t)n * sizeof(uint32_t));
+    memcpy(rows, h->decision_rows.data(), h->decision_rows.size() * sizeof(float));
+    return width;
+}
+
+// Logits of tokens `ids` at the last position of the last prompt fed to a plain model. Returns 0,
+// -1 (arguments or a pointer-head model), -6 (no logits).
+int keryx_llama_last_logits(KeryxLlama* h, const int32_t* ids, int n, float* out) {
+    if (!h || !ids || !out || n <= 0) return -1;
+    std::lock_guard<std::mutex> g(h->gen_lock);
+    if (!keryx_has_ctx(h) || h->decision) return -1;
+    const float* l = llama_get_logits_ith(h->ctx, -1);
+    if (!l) return -6;
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(h->model));
+    for (int i = 0; i < n; i++) {
+        if (ids[i] < 0 || ids[i] >= n_vocab) return -1;
+        out[i] = l[ids[i]];
+    }
+    return 0;
+}
+
 // Enables the sequence leaves on the engine's GPU: `layers` holds `n` rows of (layer, kind, slot,
 // heads, head_dim), `interval` positions between recurrent state checkpoints; `n` = 0 disables
 // them. Returns 0 on success.
@@ -901,16 +1076,56 @@ int keryx_llama_generate(KeryxLlama* h, const char* prompt, int max_tokens, char
     const int n_ctx_tok = (int)llama_n_ctx(h->ctx);
     const int n_batch_tok = std::max(1, (int)llama_n_batch(h->ctx));
     if (n <= 0 || n > n_ctx_tok - 16) return -2;
+    // Deadline checked between tokens only (upstream H18; off unless the variable is set).
+    long deadline_ms = 0;
+    if (const char* d = getenv("KERYX_LLAMA_GEN_DEADLINE_MS")) deadline_ms = atol(d);
+
+    // Timing report (keryx_llama_last_trace): keep the load lines, drop the previous generation's.
+    const size_t load_end = h->timing.find("prompt ");
+    if (load_end != std::string::npos) h->timing.erase(load_end);
+    char line[256];
+    snprintf(line, sizeof(line), "prompt %d tokens, max %d\n", n, max_tokens);
+    h->timing += line;
+    std::vector<double> step_ms;
+
+    const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i + n_batch_tok < n; i += n_batch_tok) {
-        if (llama_decode(h->ctx, llama_batch_get_one(toks.data() + i, n_batch_tok)) != 0) return -3;
+        const int rc = llama_decode(h->ctx, llama_batch_get_one(toks.data() + i, n_batch_tok));
+        if (rc != 0) {
+            snprintf(line, sizeof(line), "llama_decode failed while reading the prompt (%d)\n", rc);
+            h->timing += line;
+            return -3;
+        }
     }
     const int tail = ((n - 1) % n_batch_tok) + 1;
     llama_batch batch = llama_batch_get_one(toks.data() + (n - tail), (int32_t)tail);
+    double prefill_ms = 0.0;
     int written = 0;
+    int tokens = 0;
     std::string acc; // mirrors `out` for cross-piece stop-string scanning
     for (int i = 0; i < max_tokens; i++) {
-        if (llama_decode(h->ctx, batch) != 0) break;
+        // The first decode of the loop is the prompt's last chunk; the others feed one sampled token.
+        const auto t_step = std::chrono::steady_clock::now();
+        const int rc = llama_decode(h->ctx, batch);
+        if (i == 0) {
+            prefill_ms = keryx_ms_since(t0);
+            snprintf(line, sizeof(line), "prefill %.0f ms\n", prefill_ms);
+        } else {
+            const double ms = keryx_ms_since(t_step);
+            step_ms.push_back(ms);
+            snprintf(line, sizeof(line), "tok %d %.0f ms\n", tokens, ms);
+        }
+        h->timing += line;
+        if (i > 0 && rc < 0) {
+            // Upstream H18: a failed decode of a generated token is an error, not a short answer.
+            keryx_set_last_error("llama_decode failed (" + std::to_string(rc) + ")");
+            snprintf(line, sizeof(line), "llama_decode failed (%d)\n", rc);
+            h->timing += line;
+            return -1;
+        }
+        if (rc != 0) break; // prompt tail refused (as before: no text), or the context is full
         llama_token tok = llama_sampler_sample(h->smpl, h->ctx, -1);
+        tokens++;
         if (llama_vocab_is_eog(vocab, tok)) break;
         char piece[256];
         int pn = llama_token_to_piece(vocab, tok, piece, sizeof(piece), 0, true);
@@ -929,11 +1144,35 @@ int keryx_llama_generate(KeryxLlama* h, const char* prompt, int max_tokens, char
         size_t cut = std::string::npos;
         for (const char* s : STOPS) { size_t p = acc.find(s); if (p < cut) cut = p; }
         if (cut != std::string::npos) { written = (int)cut; break; }
+        if (deadline_ms > 0) {
+            const long elapsed = (long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            if (elapsed > deadline_ms) {
+                keryx_set_last_error("generation deadline exceeded after " + std::to_string(tokens) + " tokens");
+                snprintf(line, sizeof(line), "deadline after %d tokens\n", tokens);
+                h->timing += line;
+                return -1;
+            }
+        }
         batch = llama_batch_get_one(&tok, 1);
     }
+    const double total_ms = keryx_ms_since(t0);
+    if (!step_ms.empty()) {
+        std::vector<double> sorted = step_ms;
+        std::sort(sorted.begin(), sorted.end());
+        double sum = 0.0;
+        for (double v : sorted) sum += v;
+        snprintf(line, sizeof(line), "summary %d tokens %d bytes in %.0f ms: prefill %.0f ms, per token mean %.0f median %.0f min %.0f max %.0f ms\n",
+                 tokens, written, total_ms, prefill_ms, sum / sorted.size(), sorted[sorted.size() / 2], sorted.front(), sorted.back());
+    } else {
+        snprintf(line, sizeof(line), "summary %d tokens %d bytes in %.0f ms: prefill %.0f ms\n", tokens, written, total_ms, prefill_ms);
+    }
+    h->timing += line;
     out[written] = 0;
     return written;
 }
+
+// Timing report of the load and the last generation on `h`: one line per step (optional export).
+const char* keryx_llama_last_trace(KeryxLlama* h) { return h ? h->timing.c_str() : ""; }
 
 // Present (=1) when keryx_llama_generate chunks the prompt by n_batch and refuses (-2) a prompt
 // that does not fit the context instead of aborting. The miner looks it up softly: an older
@@ -951,5 +1190,472 @@ void keryx_llama_free(KeryxLlama* h) {
     if (h->model) llama_model_free(h->model);
     delete h;
 }
+
+
+// ── Network-model shard (H14) ─────────────────────────────────────────────────────────────────
+// A shard GGUF holds a layer range of the network model and is not a model llama can run. The
+// miner loads it ONCE on its mining GPU: the PoM walk gathers over these tensors exactly like
+// over llama's (same info/device contract), and the layer range binds the same buffer by name —
+// one VRAM copy for walk and service.
+struct KeryxShard {
+    gguf_context*          gguf = nullptr;
+    ggml_context*          ctx  = nullptr;
+    ggml_backend_buffer_t  buf  = nullptr;
+    int                    gpu  = -1;
+    std::vector<std::string> names;              // canonical (byte-lexicographic) order
+    std::vector<ggml_tensor*> tensors;           // parallel to names
+};
+
+KeryxShard* keryx_shard_load(const char* gguf_path, int gpu) {
+    keryx_clear_last_error();
+#ifdef __APPLE__
+    (void)gguf_path; (void)gpu;
+    keryx_set_error("shard", "shard serving is CUDA-only");
+    return nullptr;
+#else
+    llama_backend_init();
+    ggml_context* meta = nullptr;
+    gguf_init_params gp = { /*no_alloc=*/ true, /*ctx=*/ &meta };
+    gguf_context* g = gguf_init_from_file(gguf_path, gp);
+    if (!g || !meta) {
+        keryx_set_error("shard", std::string("gguf_init_from_file failed for ") + gguf_path);
+        if (g) gguf_free(g);
+        return nullptr;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_cuda_buffer_type(gpu);
+    if (!buft) {
+        keryx_set_error("shard", "no CUDA buffer type for gpu " + std::to_string(gpu));
+        ggml_free(meta); gguf_free(g);
+        return nullptr;
+    }
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(meta, buft);
+    if (!buf) {
+        keryx_set_error("shard", "ggml_backend_alloc_ctx_tensors_from_buft failed (out of memory?)");
+        ggml_free(meta); gguf_free(g);
+        return nullptr;
+    }
+    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    FILE* f = fopen(gguf_path, "rb");
+    if (!f) {
+        keryx_set_error("shard", std::string("cannot open ") + gguf_path);
+        ggml_backend_buffer_free(buf); ggml_free(meta); gguf_free(g);
+        return nullptr;
+    }
+    const size_t data_off = gguf_get_data_offset(g);
+    std::vector<uint8_t> chunk(64u << 20);
+    const int64_t n = gguf_get_n_tensors(g);
+    for (int64_t i = 0; i < n; i++) {
+        const char* name = gguf_get_tensor_name(g, i);
+        ggml_tensor* t = ggml_get_tensor(meta, name);
+        if (!t || !t->data) {
+            keryx_set_error("shard", std::string("tensor without device storage: ") + name);
+            fclose(f); ggml_backend_buffer_free(buf); ggml_free(meta); gguf_free(g);
+            return nullptr;
+        }
+        const size_t nbytes = ggml_nbytes(t);
+        if (nbytes != gguf_get_tensor_size(g, i)) {
+            keryx_set_error("shard", std::string("tensor size mismatch: ") + name);
+            fclose(f); ggml_backend_buffer_free(buf); ggml_free(meta); gguf_free(g);
+            return nullptr;
+        }
+#if defined(_WIN32)
+        _fseeki64(f, (long long)(data_off + gguf_get_tensor_offset(g, i)), SEEK_SET);
+#else
+        fseeko(f, (off_t)(data_off + gguf_get_tensor_offset(g, i)), SEEK_SET);
+#endif
+        size_t done = 0;
+        while (done < nbytes) {
+            const size_t want = std::min(chunk.size(), nbytes - done);
+            if (fread(chunk.data(), 1, want, f) != want) {
+                keryx_set_error("shard", std::string("short read in ") + name);
+                fclose(f); ggml_backend_buffer_free(buf); ggml_free(meta); gguf_free(g);
+                return nullptr;
+            }
+            ggml_backend_tensor_set(t, chunk.data(), done, want);
+            done += want;
+        }
+    }
+    fclose(f);
+    auto* h = new KeryxShard();
+    h->gguf = g; h->ctx = meta; h->buf = buf; h->gpu = gpu;
+    for (int64_t i = 0; i < n; i++) h->names.push_back(gguf_get_tensor_name(g, i));
+    std::sort(h->names.begin(), h->names.end());
+    for (auto& nm : h->names) h->tensors.push_back(ggml_get_tensor(meta, nm.c_str()));
+    return h;
+#endif
+}
+
+size_t keryx_shard_tensor_count(KeryxShard* h) { return h ? h->names.size() : 0; }
+
+bool keryx_shard_tensor_info(KeryxShard* h, size_t i, const char** name, void** data,
+                                          size_t* nbytes, int* is_device) {
+    if (!h || i >= h->names.size()) return false;
+    const ggml_tensor* t = h->tensors[i];
+    if (!t || !t->data) return false;
+    *name = h->names[i].c_str();
+    *data = t->data;
+    *nbytes = ggml_nbytes(t);
+    *is_device = 1;
+    return true;
+}
+
+int keryx_shard_tensor_device(KeryxShard* h, size_t i) {
+    if (!h || i >= h->names.size()) return -1;
+    return h->gpu;
+}
+
+void keryx_shard_free(KeryxShard* h) {
+    if (!h) return;
+    if (h->buf) ggml_backend_buffer_free(h->buf);
+    if (h->ctx) ggml_free(h->ctx);
+    if (h->gguf) gguf_free(h->gguf);
+    delete h;
+}
+
+// ── Layer range of the network model (protocol-restricted pipeline) ──────────────────────────────
+// A link runs its own layers on a received hyper-connection residual and hands the residual (or,
+// on the last range, the logits) back; nothing but numbers crosses the network.
+
+#ifndef __APPLE__
+extern "C" {
+extern thread_local int32_t keryx_llama_range_start;
+extern thread_local int32_t keryx_llama_range_end;
+extern thread_local ggml_backend_buffer_t keryx_llama_local_resident_buf;
+extern thread_local size_t                keryx_llama_local_resident_n;
+extern thread_local const char * const *  keryx_llama_local_resident_names;
+extern thread_local void * const *        keryx_llama_local_resident_datas;
+extern thread_local const size_t *        keryx_llama_local_resident_nbytes;
+}
+#endif
+
+#ifndef __APPLE__
+struct KeryxRange {
+    llama_model*   model = nullptr;
+    llama_context* ctx   = nullptr;
+    ggml_backend_buffer_t resident = nullptr;
+    int  first = 0, last = 0;
+    bool head  = false;
+    int  n_hc  = 0;
+    int  n_vocab = 0;
+    int  n_ctx = 0;
+    int  n_seq = 0;
+    int  n_ubatch = 0;
+    std::vector<int32_t> len;
+    llama_sampler* smpl = nullptr;
+    int  sample_seq = -1;
+    int  gpu    = 0;
+    bool traced = false;
+    std::mutex mu;
+};
+
+static const int KERYX_RANGE_MAX_UBATCH = 512;
+
+// Loads layers [first, last] of `gguf_path` on `gpu`. The `n_resident` tensors already held in
+// device memory [resident_base, resident_base + resident_size) are bound by name, not loaded.
+KeryxRange* keryx_range_load(const char* gguf_path, int gpu, int first, int last,
+                                          void* resident_base, size_t resident_size, size_t n_resident,
+                                          const char* const* names, void* const* datas, const size_t* nbytes,
+                                          int n_ctx, int n_seq) {
+    keryx_clear_last_error();
+    if (!gguf_path || first < 0 || last < first || n_ctx <= 0 || n_seq <= 0 || n_seq > 16
+        || (n_resident > 0 && (!resident_base || !names || !datas || !nbytes))) {
+        keryx_set_error("range", "bad range parameters");
+        return nullptr;
+    }
+    for (size_t i = 0; i < n_resident; i++) {
+        const char* d = (const char*) datas[i];
+        const char* b = (const char*) resident_base;
+        if (!names[i] || d < b || nbytes[i] > resident_size || (size_t) (d - b) > resident_size - nbytes[i]) {
+            keryx_set_error("range", "resident tensor outside the resident buffer");
+            return nullptr;
+        }
+    }
+    llama_backend_init();
+    ggml_backend_buffer_t resident = nullptr;
+    if (n_resident > 0) {
+        resident = ggml_backend_cuda_buffer_from_ptr(gpu, resident_base, resident_size);
+        if (!resident) {
+            keryx_set_error("range", "cannot wrap the resident buffer");
+            return nullptr;
+        }
+    }
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 999;
+    mp.main_gpu = gpu;
+    mp.split_mode = LLAMA_SPLIT_MODE_NONE;
+    keryx_llama_range_start = first;
+    keryx_llama_range_end = last;
+    keryx_llama_local_resident_buf = resident;
+    keryx_llama_local_resident_n = n_resident;
+    keryx_llama_local_resident_names = names;
+    keryx_llama_local_resident_datas = datas;
+    keryx_llama_local_resident_nbytes = nbytes;
+    llama_model* model = llama_model_load_from_file(gguf_path, mp);
+    keryx_llama_range_start = -1;
+    keryx_llama_range_end = -1;
+    keryx_llama_local_resident_buf = nullptr;
+    keryx_llama_local_resident_n = 0;
+    keryx_llama_local_resident_names = nullptr;
+    keryx_llama_local_resident_datas = nullptr;
+    keryx_llama_local_resident_nbytes = nullptr;
+    if (!model) {
+        if (resident) ggml_backend_buffer_free(resident);
+        keryx_set_error("range", std::string("llama_model_load_from_file failed for ") + gguf_path);
+        return nullptr;
+    }
+    const int n_layer = llama_model_n_layer(model);
+    if (last >= n_layer) {
+        llama_model_free(model);
+        if (resident) ggml_backend_buffer_free(resident);
+        keryx_set_error("range", "range beyond the model's layers");
+        return nullptr;
+    }
+    const bool head = last == n_layer - 1;
+    llama_context_params cp = llama_context_default_params();
+    cp.n_seq_max = (uint32_t) n_seq;
+    cp.n_ctx = (uint32_t) n_ctx * (uint32_t) n_seq;
+    cp.n_batch = KERYX_RANGE_MAX_UBATCH;
+    cp.n_ubatch = KERYX_RANGE_MAX_UBATCH;
+    cp.swa_full = false;
+    cp.kv_unified = false;
+    cp.embeddings = !head;
+    cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    llama_context* ctx = llama_init_from_model(model, cp);
+    if (!ctx) {
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        ctx = llama_init_from_model(model, cp);
+    }
+    if (!ctx) {
+        llama_model_free(model);
+        if (resident) ggml_backend_buffer_free(resident);
+        keryx_set_error("range", "llama_init_from_model failed");
+        return nullptr;
+    }
+    auto* r = new KeryxRange();
+    r->model = model;
+    r->ctx = ctx;
+    r->resident = resident;
+    r->first = first;
+    r->last = last;
+    r->head = head;
+    r->n_hc = head ? (int) llama_model_n_embd_inp(model) : (int) llama_model_n_embd_out(model);
+    r->n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    r->n_ctx = n_ctx;
+    r->n_seq = n_seq;
+    r->n_ubatch = KERYX_RANGE_MAX_UBATCH;
+    r->len.assign((size_t) n_seq, 0);
+    r->gpu = gpu;
+    if (head) r->smpl = keryx_make_sampler(model);
+    return r;
+}
+
+// Residual floats per token and vocabulary size of a loaded range.
+void keryx_range_dims(KeryxRange* r, int* n_hc, int* n_vocab, int* head) {
+    if (!r) return;
+    if (n_hc) *n_hc = r->n_hc;
+    if (n_vocab) *n_vocab = r->n_vocab;
+    if (head) *head = r->head ? 1 : 0;
+}
+
+// Forgets sequence `seq`.
+void keryx_range_clear(KeryxRange* r, int seq) {
+    if (!r || seq < 0 || seq >= r->n_seq) return;
+    std::lock_guard<std::mutex> lock(r->mu);
+    llama_memory_seq_rm(llama_get_memory(r->ctx), seq, -1, -1);
+    r->len[(size_t) seq] = 0;
+}
+
+static int keryx_range_step_locked(KeryxRange* r, int seq, int pos0, int n, const int32_t* tokens, const float* in,
+                                   float* out, size_t out_floats, uint8_t* leaves, size_t leaves_cap, uint32_t* ubatch,
+                                   size_t ubatch_cap) {
+    r->sample_seq = -1;
+    if (seq < 0 || seq >= r->n_seq || n <= 0 || n > r->n_ubatch) return -2;
+    if (pos0 != r->len[(size_t) seq] || pos0 + n > r->n_ctx) return -3;
+    const bool from_tokens = r->first == 0;
+    if (from_tokens ? (tokens == nullptr || in != nullptr) : (in == nullptr || tokens != nullptr)) return -4;
+    if (from_tokens) {
+        for (int i = 0; i < n; i++) {
+            if (tokens[i] < 0 || tokens[i] >= r->n_vocab) return -5;
+        }
+    } else {
+        const size_t m = (size_t) n * (size_t) r->n_hc;
+        for (size_t i = 0; i < m; i++) {
+            if (!std::isfinite(in[i])) return -6;
+        }
+    }
+    const size_t want = r->head ? (size_t) r->n_vocab : (size_t) n * (size_t) r->n_hc;
+    if (!out || out_floats != want) return -7;
+
+    llama_batch batch = llama_batch_init(n, from_tokens ? 0 : r->n_hc, 1);
+    batch.n_tokens = n;
+    for (int i = 0; i < n; i++) {
+        if (from_tokens) batch.token[i] = tokens[i];
+        batch.pos[i] = pos0 + i;
+        batch.n_seq_id[i] = 1;
+        batch.seq_id[i][0] = seq;
+        batch.logits[i] = r->head ? (i == n - 1) : 1;
+    }
+    if (!from_tokens) {
+        std::memcpy(batch.embd, in, (size_t) n * (size_t) r->n_hc * sizeof(float));
+    }
+#ifndef __APPLE__
+    if (r->traced && ggml_cuda_q8c_set_pos(r->gpu, (uint32_t) pos0, (uint32_t) n) != 0) {
+        llama_batch_free(batch);
+        return -10;
+    }
+#else
+    (void) leaves; (void) leaves_cap; (void) ubatch; (void) ubatch_cap;
+#endif
+    const int rc = llama_decode(r->ctx, batch);
+    llama_batch_free(batch);
+    if (rc != 0) {
+        llama_memory_seq_rm(llama_get_memory(r->ctx), seq, -1, -1);
+        r->len[(size_t) seq] = 0;
+        return -8;
+    }
+    const float* res = r->head ? llama_get_logits_ith(r->ctx, n - 1) : llama_get_embeddings(r->ctx);
+    if (!res) {
+        llama_memory_seq_rm(llama_get_memory(r->ctx), seq, -1, -1);
+        r->len[(size_t) seq] = 0;
+        return -9;
+    }
+    std::memcpy(out, res, want * sizeof(float));
+#ifndef __APPLE__
+    if (leaves && ggml_cuda_q8c_read_range(r->gpu, (uint32_t) pos0, (uint32_t) n, leaves, leaves_cap, ubatch, ubatch_cap) != 0) {
+        llama_memory_seq_rm(llama_get_memory(r->ctx), seq, -1, -1);
+        r->len[(size_t) seq] = 0;
+        return -10;
+    }
+#endif
+    r->len[(size_t) seq] += n;
+    if (r->head) r->sample_seq = seq;
+    return 0;
+}
+
+// Runs `n` tokens at positions [pos0, pos0+n) of sequence `seq` through the range. The first
+// range takes `tokens`, the others the residual `in` (n × n_hc floats). Writes the residual
+// (n × n_hc floats) or, for the head range, the last token's logits (n_vocab floats) to `out`.
+// 0 on success; a negative code leaves the sequence cleared.
+int keryx_range_step(KeryxRange* r, int seq, int pos0, int n, const int32_t* tokens, const float* in,
+                                  float* out, size_t out_floats) {
+    if (!r) return -1;
+    std::lock_guard<std::mutex> lock(r->mu);
+    return keryx_range_step_locked(r, seq, pos0, n, tokens, in, out, out_floats, nullptr, 0, nullptr, 0);
+}
+
+// keryx_range_step on a traced range, also copying the trace leaves (n × leaf count × 32 bytes) and
+// ubatch sizes of the step's positions. -10 when the trace fails.
+int keryx_range_step_traced(KeryxRange* r, int seq, int pos0, int n, const int32_t* tokens, const float* in,
+                                         float* out, size_t out_floats, uint8_t* leaves, size_t leaves_cap,
+                                         uint32_t* ubatch, size_t ubatch_cap) {
+    if (!r || !leaves || !ubatch) return -1;
+    std::lock_guard<std::mutex> lock(r->mu);
+    if (!r->traced) return -10;
+    return keryx_range_step_locked(r, seq, pos0, n, tokens, in, out, out_floats, leaves, leaves_cap, ubatch, ubatch_cap);
+}
+
+// Traces the range on its GPU for `manifest` (`max_pos` positions per sequence). 0 on success.
+int keryx_range_trace_configure(KeryxRange* r, const void* manifest, size_t manifest_len, int max_pos) {
+#ifndef __APPLE__
+    if (!r || !manifest || max_pos <= 0 || r->gpu < 0 || r->gpu >= 16) return -1;
+    std::lock_guard<std::mutex> lock(r->mu);
+    std::lock_guard<std::mutex> cl(keryx_range_cfg_mu);
+    std::string* cfg = keryx_range_cfg;
+    const std::string want = std::string((const char*) manifest, manifest_len) + std::to_string(max_pos);
+    int rc = 0;
+    if (cfg[r->gpu] != want) {
+        rc = ggml_cuda_q8c_configure(r->gpu, manifest, manifest_len, (uint32_t) max_pos);
+        cfg[r->gpu] = rc == 0 ? want : std::string();
+    }
+    r->traced = rc == 0;
+    if (rc != 0) keryx_set_error("range", "trace configuration failed (" + std::to_string(rc) + ")");
+    return rc;
+#else
+    (void) r; (void) manifest; (void) manifest_len; (void) max_pos;
+    keryx_set_error("range", "built without range traces");
+    return -1;
+#endif
+}
+
+// Leaves per traced position of the range, -1 when not traced.
+int keryx_range_trace_leaf_count(KeryxRange* r) {
+#ifndef __APPLE__
+    return r && r->traced ? ggml_cuda_q8c_leaf_count(r->gpu) : -1;
+#else
+    (void) r;
+    return -1;
+#endif
+}
+
+// Arms the capture of leaf `leaf[k]` at position `pos[k]` for the next traced steps.
+int keryx_range_arm_captures(KeryxRange* r, const uint32_t* pos, const uint32_t* leaf, uint32_t n,
+                                          uint32_t slot_bytes) {
+#ifndef __APPLE__
+    if (!r || !r->traced) return -1;
+    std::lock_guard<std::mutex> lock(r->mu);
+    return ggml_cuda_q8c_arm_captures(r->gpu, pos, leaf, n, slot_bytes);
+#else
+    (void) r; (void) pos; (void) leaf; (void) n; (void) slot_bytes;
+    return -1;
+#endif
+}
+
+// Copies the armed captures into `out + k * slot_bytes`, their lengths into `lens`.
+int keryx_range_read_captures(KeryxRange* r, uint8_t* out, size_t out_cap, uint32_t* lens, uint32_t n) {
+#ifndef __APPLE__
+    if (!r || !r->traced) return -1;
+    std::lock_guard<std::mutex> lock(r->mu);
+    return ggml_cuda_q8c_read_captures(r->gpu, out, out_cap, lens, n);
+#else
+    (void) r; (void) out; (void) out_cap; (void) lens; (void) n;
+    return -1;
+#endif
+}
+
+// Tokenizes `text` (`len` bytes) with the model's vocabulary, special tokens parsed. Returns the
+// token count, or minus the count needed when `cap` is too small.
+int keryx_range_tokenize(KeryxRange* r, const char* text, int len, int32_t* out, int cap) {
+    if (!r || !text || len < 0 || cap < 0 || (!out && cap > 0)) return INT32_MIN;
+    const llama_vocab* vocab = llama_model_get_vocab(r->model);
+    return llama_tokenize(vocab, text, len, out, cap, true, true);
+}
+
+// Clears the head range's sampling history (start of a new generation).
+void keryx_range_sampler_reset(KeryxRange* r) {
+    if (!r || !r->smpl) return;
+    std::lock_guard<std::mutex> lock(r->mu);
+    llama_sampler_reset(r->smpl);
+}
+
+// Samples the next token of `seq` from the logits its last head step left; -1 when there are none.
+int32_t keryx_range_sample(KeryxRange* r, int seq) {
+    if (!r || !r->smpl) return -1;
+    std::lock_guard<std::mutex> lock(r->mu);
+    if (r->sample_seq != seq || seq < 0) return -1;
+    r->sample_seq = -1;
+    return llama_sampler_sample(r->smpl, r->ctx, -1);
+}
+
+// Text of token `tok` into `buf`: its byte length, -2 for an end-of-generation token, -1 on error.
+int keryx_range_piece(KeryxRange* r, int32_t tok, char* buf, int cap) {
+    if (!r || !buf || cap <= 0) return -1;
+    const llama_vocab* vocab = llama_model_get_vocab(r->model);
+    if (tok < 0 || tok >= llama_vocab_n_tokens(vocab)) return -1;
+    if (llama_vocab_is_eog(vocab, tok)) return -2;
+    const int n = llama_token_to_piece(vocab, tok, buf, cap, 0, true);
+    return n < 0 ? -1 : n;
+}
+
+void keryx_range_free(KeryxRange* r) {
+    if (!r) return;
+    if (r->smpl) llama_sampler_free(r->smpl);
+    if (r->ctx) llama_free(r->ctx);
+    if (r->model) llama_model_free(r->model);
+    if (r->resident) ggml_backend_buffer_free(r->resident);
+    delete r;
+}
+
+#endif // __APPLE__
 
 } // extern "C"

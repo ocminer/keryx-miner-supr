@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/vecdotq.cuh b/ggml/src/ggml-cuda/vecdotq.cuh
-index d1741cc..c867346 100644
+index d5ff93b..e2df041 100644
 --- a/ggml/src/ggml-cuda/vecdotq.cuh
 +++ b/ggml/src/ggml-cuda/vecdotq.cuh
-@@ -531,8 +531,10 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_mmq(
+@@ -535,8 +535,10 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_mmq(
      const int * __restrict__ v, const int * __restrict__ u, const uint8_t * __restrict__ sc,
      const uint8_t * __restrict__ m, const half2 & dm4, const half2 * __restrict__ ds8) {
  
@@ -15,7 +15,7 @@ index d1741cc..c867346 100644
  
  #pragma unroll
      for (int i = 0; i < QR4_K*VDR_Q4_K_Q8_1_MMQ/QI8_1; ++i) {
-@@ -544,14 +546,12 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_mmq(
+@@ -548,14 +550,12 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_mmq(
          }
  
          const float2 ds8f = __half22float2(ds8[i]);
@@ -33,7 +33,7 @@ index d1741cc..c867346 100644
  }
  
  #define VDR_Q5_K_Q8_1_MMVQ 2
-@@ -594,8 +594,10 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
+@@ -598,8 +598,10 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
      const int * __restrict__ v, const int * __restrict__ u, const uint8_t * __restrict__ sc,
      const uint8_t * __restrict__ m, const half2 & dm4, const half2 * __restrict__ ds8) {
  
@@ -46,7 +46,7 @@ index d1741cc..c867346 100644
  
  #pragma unroll
      for (int i = 0; i < QR5_K*VDR_Q5_K_Q8_1_MMQ/QI8_1; ++i) {
-@@ -607,14 +609,12 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
+@@ -611,14 +613,12 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
          }
  
          const float2 ds8f = __half22float2(ds8[i]);
@@ -63,4 +63,4 @@ index d1741cc..c867346 100644
 +    return sumf;
  }
  
- #define VDR_Q6_K_Q8_1_MMVQ 1
+ #define VDR_Q6_K_Q8_1_MMVQ 2

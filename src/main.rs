@@ -132,12 +132,6 @@ fn filter_plugins(dirname: &str) -> Vec<String> {
     }
 }
 
-/// Query GPU stats via nvidia-smi and warn on power/VRAM issues for the selected model tier.
-///
-/// Current H6 auto-select floors (weights + KV/workspace allowance): Qwen3.5-9B 7 GB,
-/// GLM-4-9B 11 GB, Gemma-4-12B 15 GB, Qwen3.6-27B 22 GB, Kimi-Linear-48B 28 GB.
-///
-/// Power thresholds empirically derived: Xid 32 observed at ≤300W on RTX 3090 with 32B GGUF.
 fn first_visible_cuda_device(visible: Option<&str>) -> Option<&str> {
     visible?.split(',').next().map(str::trim).filter(|token| !token.is_empty())
 }
@@ -155,7 +149,12 @@ fn pin_nvidia_smi_to_visible_device(command: &mut std::process::Command) {
     pin_nvidia_smi_to_device(command, std::env::var("CUDA_VISIBLE_DEVICES").ok().as_deref());
 }
 
-fn check_gpu_power_limit(needs_high: bool, needs_very_high: bool) {
+/// Query GPU stats via nvidia-smi and warn on power/VRAM issues for the selected model tier.
+///
+/// The VRAM floor of a tier is its model's `min_vram_mb`.
+///
+/// Power thresholds empirically derived: Xid 32 observed at ≤300W on RTX 3090 with 32B GGUF.
+fn check_gpu_power_limit(tier: keryx_miner::models::Tier) {
     let mut command = std::process::Command::new("nvidia-smi");
     pin_nvidia_smi_to_visible_device(&mut command);
     let output = command
@@ -179,27 +178,59 @@ fn check_gpu_power_limit(needs_high: bool, needs_very_high: bool) {
         _ => return,
     };
 
-    // VRAM check for the current top tier. On 24 GB cards the Kimi-Linear-48B
-    // model cannot coexist with its KV/workspace and will OOM.
-    if needs_very_high && vram_mb < 30_000 {
+    // VRAM check for the tier assigned to this GPU: its staged model's `min_vram_mb` (weights +
+    // KV cache + workspace). Below it the model cannot coexist with its KV/workspace and will OOM.
+    let spec = tier.pom_spec();
+    let model_label = format!("{} ({})", spec.dir_name, tier_flag(tier));
+    let min_vram_mb = spec.min_vram_mb;
+
+    if vram_mb < min_vram_mb {
         log::error!(
-            "✗  Kimi-Linear-48B requires about 30 GB VRAM — \
+            "✗  {} requires about {} GB VRAM — \
              this GPU has only {} MB ({} GB).",
+            model_label,
+            min_vram_mb / 1024,
             vram_mb,
             vram_mb / 1024
         );
-        log::error!("   Use --high (Qwen3.6/3.8-27B) or a smaller tier.");
-        // Non-fatal: let candle fail with its own OOM so the miner logs the actual error.
-    }
-
-    let model_label = if needs_very_high {
-        "Kimi-Linear-48B (very-high)"
-    } else if needs_high {
-        "Qwen3-27B (high)"
+        log::error!("   Use a smaller tier (--tier t0..t7 / --high / --light / --very-light) or leave the tier on auto.");
+        // Non-fatal: let the engine fail with its own OOM so the miner logs the actual error. Do
+        // NOT then claim the model is "ready" on the same GPU.
     } else {
-        "Qwen3.5-9B / GLM-9B / Gemma-12B"
-    };
-    log::info!("GPU: {}W PL, {} MB VRAM — ready for {}", current_w, vram_mb, model_label);
+        log::info!("GPU: {}W PL, {} MB VRAM — ready for {}", current_w, vram_mb, model_label);
+    }
+}
+
+/// Command-line name of a tier.
+#[cfg_attr(feature = "pom-opencl", allow(dead_code))]
+fn tier_flag(t: keryx_miner::models::Tier) -> &'static str {
+    use keryx_miner::models::Tier::*;
+    match t {
+        VeryLight => "--very-light",
+        Light => "--light",
+        Default => "--tier default",
+        High => "--high",
+        VeryHigh => "--very-high",
+        Ultra => "--ultra",
+        VeryUltra => "--very-ultra",
+        Max => "--max",
+    }
+}
+
+/// Ordinal rank of a tier (VeryLight=0 … Max=7) = its `tN` number.
+#[cfg_attr(feature = "pom-opencl", allow(dead_code))]
+fn tier_rank(t: keryx_miner::models::Tier) -> u8 {
+    use keryx_miner::models::Tier::*;
+    match t {
+        VeryLight => 0,
+        Light => 1,
+        Default => 2,
+        High => 3,
+        VeryHigh => 4,
+        Ultra => 5,
+        VeryUltra => 6,
+        Max => 7,
+    }
 }
 
 /// Primary mining GPU VRAM (MB). An OpenCL build must ask the OpenCL driver first because
@@ -355,14 +386,15 @@ const AUTO_TIER_HEADROOM_MB: u64 = 5_120;
 /// worker card's VRAM
 /// (`CL_DEVICE_GLOBAL_MEM_SIZE` via `pom_opencl::gpu0_global_mem_mb`) with the AMD margin above.
 /// The tier is PROCESS-WIDE on AMD (one resident model for all cards — no per-card map), so it is
-/// gated on that primary worker. Falls back to VeryLight (Qwen3.5-9B) if VRAM cannot be
+/// gated on that primary worker. Falls back to VeryLight (tier 0) if VRAM cannot be
 /// queried.
 #[cfg(feature = "pom-opencl")]
 fn select_tier_auto() -> keryx_miner::models::Tier {
     use keryx_miner::models::{self, Tier};
     let Some(vram_mb) = query_vram_mb() else {
         warn!(
-            "AMD/OpenCL --tier auto: cannot query the selected primary worker's VRAM — falling back to --very-light (Qwen3.5-9B)."
+            "AMD/OpenCL --tier auto: cannot query the selected primary worker's VRAM — falling back to --very-light ({}).",
+            Tier::VeryLight.pom_spec().dir_name
         );
         return Tier::VeryLight;
     };
@@ -382,7 +414,8 @@ fn select_tier_auto() -> keryx_miner::models::Tier {
 }
 
 /// Resolve the model tier for the NVIDIA (pom-cuda) path. `--tier <value>` takes precedence over
-/// the legacy `--light/--high/--very-high` bool flags (clap enforces they are mutually exclusive).
+/// the legacy `--very-light/--light/--high/--very-high/--ultra/--very-ultra/--max` bool flags (clap
+/// enforces they are mutually exclusive).
 ///
 /// `--tier auto` queries THIS process's visible GPU VRAM (one process per GPU) and picks the
 /// LARGEST tier that fits with `AUTO_TIER_HEADROOM_MB` margin. If the largest-fitting tier's model
@@ -396,50 +429,46 @@ fn select_tier_nvidia(opt: &cli::Opt) -> keryx_miner::models::Tier {
     // Explicit string tier (new --tier flag) wins.
     if let Some(raw) = opt.tier.as_deref() {
         let t = raw.trim().to_ascii_lowercase();
-        match t.as_str() {
-            "auto" => return select_tier_auto(),
-            "very-light" | "verylight" | "very_light" => {
-                info!("--tier very-light: tier 0 — mines Qwen3.5-9B under PoM.");
-                return Tier::VeryLight;
-            }
-            "light" => {
-                info!("--tier light: tier 1 — mines GLM-4-9B under PoM.");
-                return Tier::Light;
-            }
-            "default" => {
-                info!("--tier default: tier 2 — mines Gemma-4-12B under PoM.");
-                return Tier::Default;
-            }
-            "high" => {
-                info!("--tier high: tier 3 — mines {} under PoM (Qwen3.6-27B before H14, Qwen3.8-27B from it).", Tier::High.pom_spec().name);
-                return Tier::High;
-            }
-            "very-high" | "veryhigh" | "very_high" => {
-                info!("--tier very-high: tier 4 — mines Kimi-Linear-48B under PoM.");
-                return Tier::VeryHigh;
-            }
-            other => {
-                warn!(
-                    "--tier '{}' not recognised (expected auto|light|default|high|very-high) — defaulting to auto.",
-                    other
-                );
-                return select_tier_auto();
-            }
+        if t == "auto" {
+            return select_tier_auto();
         }
+        // Same names as `--force-model` (t0..t7 and the flag names); the model follows the staged lineup.
+        return match parse_tier_name(&t) {
+            Some(tier) => {
+                info!("--tier {}: tier {} — mines {} under PoM.", t, tier_rank(tier), tier.pom_spec().dir_name);
+                tier
+            }
+            None => {
+                warn!(
+                    "--tier '{}' not recognised (expected auto|t0..t7|very-light|light|default|high|very-high|ultra|very-ultra|max) — defaulting to auto.",
+                    t
+                );
+                select_tier_auto()
+            }
+        };
     }
 
     // Legacy bool flags pin an explicit tier (override auto).
-    if opt.very_high {
-        info!("--very-high mode: tier 4 — mines Kimi-Linear-48B under PoM.");
+    if opt.max {
+        info!("--max mode: tier 7 — mines {} under PoM.", Tier::Max.pom_spec().dir_name);
+        Tier::Max
+    } else if opt.very_ultra {
+        info!("--very-ultra mode: tier 6 — mines {} under PoM.", Tier::VeryUltra.pom_spec().dir_name);
+        Tier::VeryUltra
+    } else if opt.ultra {
+        info!("--ultra mode: tier 5 — mines {} under PoM.", Tier::Ultra.pom_spec().dir_name);
+        Tier::Ultra
+    } else if opt.very_high {
+        info!("--very-high mode: tier 4 — mines {} under PoM.", Tier::VeryHigh.pom_spec().dir_name);
         Tier::VeryHigh
     } else if opt.high {
-        info!("--high mode: tier 3 — mines {} under PoM (Qwen3.6-27B before H14, Qwen3.8-27B from it).", Tier::High.pom_spec().name);
+        info!("--high mode: tier 3 — mines {} under PoM.", Tier::High.pom_spec().dir_name);
         Tier::High
     } else if opt.light {
-        info!("--light mode: tier 1 — mines GLM-4-9B under PoM.");
+        info!("--light mode: tier 1 — mines {} under PoM.", Tier::Light.pom_spec().dir_name);
         Tier::Light
     } else if opt.very_light {
-        info!("--very-light mode: tier 0 — mines Qwen3.5-9B under PoM.");
+        info!("--very-light mode: tier 0 — mines {} under PoM.", Tier::VeryLight.pom_spec().dir_name);
         Tier::VeryLight
     } else {
         // No tier flag given at all → AUTO is the default: pick the largest tier that fits this
@@ -447,8 +476,8 @@ fn select_tier_nvidia(opt: &cli::Opt) -> keryx_miner::models::Tier {
         // (TIER_REWARD_BPS 82%→100% of the miner cut, active post-fork). The auto resolver is fully
         // OOM-safe (conservative VRAM margin keeps 8 GB cards on Light) and never blocks on a slow
         // IPFS fetch (it falls back to the largest fitting tier already downloaded). Pin a tier with
-        // --light / --high / --very-high / --tier <name> to override.
-        info!("no tier flag given — defaulting to AUTO (largest tier that fits this GPU's VRAM). Use --light/--high/--very-high/--tier to pin a tier.");
+        // --light / --high / --very-high / --ultra / --very-ultra / --max / --tier <name> to override.
+        info!("no tier flag given — defaulting to AUTO (largest tier that fits this GPU's VRAM). Use --tier t0..t7 (or --light/--high/--very-high/...) to pin a tier.");
         select_tier_auto()
     }
 }
@@ -468,7 +497,10 @@ fn select_tier_auto() -> keryx_miner::models::Tier {
     // tier is the smallest model (fits any card) so an unknown VRAM never stages an unloadable tier.
     let vram_mb = all_gpus_vram().into_iter().map(|(_, m)| m).max().or_else(query_vram_mb);
     let Some(vram_mb) = vram_mb else {
-        warn!("--tier auto: cannot query GPU VRAM (CUDA driver + nvidia-smi both failed) — falling back to --very-light (Qwen3.5-9B, smallest, fits any card).");
+        warn!(
+            "--tier auto: cannot query GPU VRAM (CUDA driver + nvidia-smi both failed) — falling back to --very-light ({}, smallest, fits any card).",
+            Tier::VeryLight.pom_spec().dir_name
+        );
         return Tier::VeryLight;
     };
 
@@ -532,6 +564,9 @@ fn parse_tier_name(s: &str) -> Option<keryx_miner::models::Tier> {
         "default" | "t2" | "tier2" | "2" => Some(Tier::Default),
         "high" | "t3" | "tier3" | "3" => Some(Tier::High),
         "very-high" | "veryhigh" | "very_high" | "t4" | "tier4" | "4" => Some(Tier::VeryHigh),
+        "ultra" | "t5" | "tier5" | "5" => Some(Tier::Ultra),
+        "very-ultra" | "veryultra" | "very_ultra" | "t6" | "tier6" | "6" => Some(Tier::VeryUltra),
+        "max" | "t7" | "tier7" | "7" => Some(Tier::Max),
         _ => None,
     }
 }
@@ -543,7 +578,13 @@ fn pinned_tier(opt: &cli::Opt) -> Option<keryx_miner::models::Tier> {
         let t = raw.trim().to_ascii_lowercase();
         return if t == "auto" { None } else { parse_tier_name(&t) };
     }
-    if opt.very_high {
+    if opt.max {
+        Some(Tier::Max)
+    } else if opt.very_ultra {
+        Some(Tier::VeryUltra)
+    } else if opt.ultra {
+        Some(Tier::Ultra)
+    } else if opt.very_high {
         Some(Tier::VeryHigh)
     } else if opt.high {
         Some(Tier::High)
@@ -626,7 +667,7 @@ fn resolve_device_tiers(opt: &cli::Opt) -> Vec<(u32, keryx_miner::models::Tier, 
             }
             None => {
                 if forced.get(slot).is_some() {
-                    warn!("GPU {}: --force-model entry unrecognised — using auto (names: t0..t4 or very-light|light|default|high|very-high).", dev);
+                    warn!("GPU {}: --force-model entry unrecognised — using auto (names: t0..t7 or very-light|light|default|high|very-high|ultra|very-ultra|max).", dev);
                 }
                 if let Some(t) = pinned {
                     (t, false)
@@ -771,6 +812,10 @@ fn main() -> Result<(), Error> {
         std::process::exit(keryx_miner::native_env::ci_check());
     }
     keryx_miner::native_env::export_trace_env();
+    // H18 (upstream): compressed attention openings (DeepSeek-V4.1) expect the selected rows.
+    if !std::env::var_os("KERYX_DIAG_NO_TRACE_ENV").is_some_and(|v| v == "1") {
+        keryx_miner::native_env::set("LLAMA_DSV41_SPARSE", "1");
+    }
     // Force CUDA's device enumeration to PCI-bus order BEFORE any CUDA library initializes. The whole
     // codebase assumes CUDA's ordinal == nvidia-smi's ordinal (see the CUDA_VISIBLE_DEVICES handling
     // below and gpu_health.rs) — an assumption that only holds under CUDA_DEVICE_ORDER=PCI_BUS_ID.
@@ -1348,10 +1393,10 @@ async fn run() -> Result<(), Error> {
 
     // Phase-3 OPoI: load inference models before mining starts.
     //   (no flag)    → AUTO: largest PoM tier that fits this GPU's VRAM (per-process)
-    // PoM: one flag = one H6 tier. Each GPU mines AND serves exactly the single model it
+    // PoM: one flag = one tier. Each GPU mines AND serves exactly the single model it
     // proves possession of (multi-tier coverage is a network property, not per-GPU).
-    //   --very-light → Qwen3.5-9B; --light → GLM-9B; default → Gemma-12B;
-    //   --high → Qwen3.6-27B; --very-high → Kimi-48B (no flag → AUTO).
+    //   --very-light → tier 0, --light → 1, --tier default → 2, --high → 3, --very-high → 4,
+    //   --ultra → 5, --very-ultra → 6, --max → 7 (models per era in `models.rs`; no flag → AUTO).
     // AMD: ONE tier per process (the OpenCL PoM backend keeps a single resident blob — no
     // per-card model map like CUDA's set_device_model). An explicit user override (--force-model /
     // --tier / --light etc.) is honored PROCESS-WIDE; AUTO selects from the current H6 floors. A forced
@@ -1364,7 +1409,7 @@ async fn run() -> Result<(), Error> {
             let entries: Vec<&str> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
             let first = entries.first().and_then(|s| parse_tier_name(s));
             if first.is_none() {
-                warn!("AMD/OpenCL: --force-model entry unrecognised — ignoring (names: very-light|light|default|high|very-high).");
+                warn!("AMD/OpenCL: --force-model entry unrecognised — ignoring (names: t0..t7 or very-light|light|default|high|very-high|ultra|very-ultra|max).");
             } else if entries.iter().any(|e| parse_tier_name(e) != first) {
                 warn!("AMD/OpenCL: --force-model is PROCESS-WIDE on AMD (one resident tier, no per-card map) — applying the FIRST entry to ALL cards.");
             }
@@ -1415,12 +1460,12 @@ async fn run() -> Result<(), Error> {
 
     // Warn if GPU power limit is below safe threshold for the RESOLVED model tier (post-auto).
     // Low PL causes CUDA FIFO instability (Xid 32) under large GEMM workloads. Driven by the
-    // resolved tier (not the raw flags) so an auto-picked High/VeryHigh card gets the right warning.
+    // resolved tier (not the raw flags) so an auto-picked card gets the right warning — and by the
+    // tier ASSIGNED to the queried card (device 0 = first visible GPU), not the rig's biggest tier.
     #[cfg(not(feature = "pom-opencl"))]
-    {
-        use keryx_miner::models::Tier;
-        check_gpu_power_limit(matches!(tier, Tier::High | Tier::VeryHigh), matches!(tier, Tier::VeryHigh));
-    }
+    check_gpu_power_limit(
+        device_tiers.iter().find(|(id, _, _)| *id == 0).or(device_tiers.first()).map_or(tier, |(_, t, _)| *t),
+    );
     // --force-model contract: the forced model loads REGARDLESS of VRAM fit (power-user knob), so
     // the capability gate is skipped for it — otherwise filter_specs_by_vram silently drops the
     // forced spec and PoM never configures (the "--force-model ignored" bug class, issue #7).
@@ -1527,9 +1572,8 @@ async fn run() -> Result<(), Error> {
     };
     if !era_extra.is_empty() {
         info!(
-            "H14: will also stage {} for the tier-3 switch at DAA {} (background, after the current lineup).",
-            era_extra.iter().map(|s| s.name).collect::<Vec<_>>().join(", "),
-            keryx_miner::pom::private_inference_activation_daa()
+            "Era switch: will also stage {} for the next lineup gate (background, after the current lineup).",
+            era_extra.iter().map(|s| s.name).collect::<Vec<_>>().join(", ")
         );
     }
     info!("Prefetching model files in the background — PoW stays OPoI-gated until they're ready…");

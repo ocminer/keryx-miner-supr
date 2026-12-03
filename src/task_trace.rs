@@ -4,6 +4,10 @@
 //! the model a device mines comes from `pom_gpu::device_model`, its possession index from
 //! `pom::active_index_for`, and the engine calls go through `llama_engine` (ABI 3 trace/replay).
 //!
+//! H18 (upstream `run_block_task` / `open_block_task`): the public entry points take the block's
+//! TIER and map it once to its trace SLOT (`trace::slot(model_id, tier)`); everything below them
+//! works on the slot. Arming also switches the full last layer on for the models traced that way.
+//!
 //! Only the pool-mining path is here. The self-responder (answering `mining.ai_request` with a
 //! traced response, audits, openings of served responses) is NOT ported: the pool serves inference.
 
@@ -21,18 +25,26 @@ fn resident(device: u32, model_id: &[u8; 32]) -> Option<String> {
     Some(gguf)
 }
 
-/// Arms the canonical (stage-2 / chain) trace of `tier` on the engine hosting `gguf` on `device`.
-fn arm_trace(gguf: &str, device: u32, tier: u8) -> bool {
+/// Arms the canonical (stage-2 / chain) trace of trace slot `tier` on the engine hosting `gguf`
+/// (model `model_id`) on `device`.
+fn arm_trace(gguf: &str, device: u32, model_id: &[u8; 32], tier: u8) -> bool {
     let Some(manifest) = TierManifest::raw_chain(tier) else {
-        log::warn!("Block task: tier {tier} has no chain manifest");
+        log::warn!("Block task: trace slot {tier} has no chain manifest");
         return false;
     };
+    // Upstream H18 `arm_trace`: these models are traced with the last layer run over every row.
+    if crate::models::full_last_layer(model_id) {
+        if let Err(e) = crate::llama_engine::set_full_last(gguf, device as usize, true) {
+            log::warn!("Block task: gpu{device} full last layer unavailable ({e})");
+            return false;
+        }
+    }
     if !crate::llama_engine::traced_with(gguf, device as usize, manifest) {
         if let Err(e) = crate::llama_engine::trace_configure(gguf, device as usize, manifest) {
             log::warn!("Block task: gpu{device} trace unavailable ({e})");
             return false;
         }
-        log::info!("Block task: canonical trace armed on gpu{device} (tier {tier})");
+        log::info!("Block task: canonical trace armed on gpu{device} (trace slot {tier})");
     }
     true
 }
@@ -40,8 +52,9 @@ fn arm_trace(gguf: &str, device: u32, tier: u8) -> bool {
 /// The block task trace of `tier` for the window seeded by `window_seed`, on `device`'s engine
 /// hosting `model_id`. Blocking (one traced 32-token pass). `None` when the device cannot trace.
 pub fn run_block_task(device: u32, model_id: &[u8; 32], tier: u8, window_seed: &[u8; 32]) -> Option<ResponseTrace> {
+    let tier = trace::slot(model_id, tier)?;
     let gguf = resident(device, model_id)?;
-    if !arm_trace(&gguf, device, tier) {
+    if !arm_trace(&gguf, device, model_id, tier) {
         return None;
     }
     // Fail fast, once: before the first task of a (device, tier) is used, prove that this engine's
@@ -50,7 +63,7 @@ pub fn run_block_task(device: u32, model_id: &[u8; 32], tier: u8, window_seed: &
     // block would be invalid), rather than fail quietly one dropped candidate at a time.
     if let Some(idx) = crate::pom::active_index_for(device) {
         if let Err(e) = ensure_self_checked(&gguf, device, tier, &idx.0) {
-            log::error!("Block task: gpu{device} tier {tier} FAILS the block-task self-check ({e}) — not mining post-gate on this device");
+            log::error!("Block task: gpu{device} trace slot {tier} FAILS the block-task self-check ({e}) — not mining post-gate on this device");
             return None;
         }
     }
@@ -73,7 +86,7 @@ fn trace_task(gguf: &str, device: u32, tier: u8, window_seed: &[u8; 32]) -> Resu
     Ok(ResponseTrace { record, tokens, seq: None })
 }
 
-/// Self-check verdict per (device, tier): `Ok` = passed, `Err` = failed (sticky for the process).
+/// Self-check verdict per (device, trace slot): `Ok` = passed, `Err` = failed (sticky for the process).
 fn self_checks() -> &'static std::sync::Mutex<std::collections::HashMap<(u32, u8), Result<(), String>>> {
     static C: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(u32, u8), Result<(), String>>>> = std::sync::OnceLock::new();
     C.get_or_init(Default::default)
@@ -87,8 +100,8 @@ fn ensure_self_checked(gguf: &str, device: u32, tier: u8, index: &crate::pom::We
     let t0 = std::time::Instant::now();
     let verdict = block_task_self_check(gguf, device, tier, index);
     match &verdict {
-        Ok(()) => log::info!("Block task: gpu{device} tier {tier} self-check passed (trace → opening → node verify, {:.1}s)", t0.elapsed().as_secs_f32()),
-        Err(e) => log::error!("Block task: gpu{device} tier {tier} self-check FAILED: {e}"),
+        Ok(()) => log::info!("Block task: gpu{device} trace slot {tier} self-check passed (trace → opening → node verify, {:.1}s)", t0.elapsed().as_secs_f32()),
+        Err(e) => log::error!("Block task: gpu{device} trace slot {tier} self-check FAILED: {e}"),
     }
     self_checks().lock().unwrap_or_else(|p| p.into_inner()).insert((device, tier), verdict.clone());
     verdict
@@ -120,8 +133,9 @@ pub fn open_block_task(
     window_seed: &[u8; 32],
     block_hash: &[u8; 32],
 ) -> Option<Vec<u8>> {
+    let tier = trace::slot(model_id, tier)?;
     let gguf = resident(device, model_id)?;
-    if !arm_trace(&gguf, device, tier) {
+    if !arm_trace(&gguf, device, model_id, tier) {
         return None;
     }
     let idx = crate::pom::active_index_for(device)?;

@@ -43,6 +43,7 @@ pub mod pom_v4;
 pub mod pom_v5;
 pub mod trace;
 pub mod trace_seq;
+pub mod trace_dsv41;
 #[cfg(feature = "pom-opencl")]
 pub(crate) mod vulkan_trace_seq;
 pub mod trace_store;

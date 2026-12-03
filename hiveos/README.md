@@ -30,7 +30,7 @@ hiveos/build-release-legacy.sh
 # -> the equivalent four legacy archives + SHA256SUMS-legacy.txt
 ```
 
-It requires a clean llama.cpp `b10015` checkout and portable CMake >= 3.18 as
+It requires a clean llama.cpp `b12835` checkout and portable CMake >= 3.18 as
 documented at the top of `build-offline.sh`. Both AVX2 and baseline-ISA CUDA
 llama engines are built inside the same `--network none` container; packaging
 fails if either engine, the CUDA worker, or any CUDA runtime library is missing. The

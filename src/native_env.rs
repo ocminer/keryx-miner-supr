@@ -12,7 +12,7 @@
 //! per process, shared by the exe and every /MD DLL). On unix `setenv` is what `set_var` does.
 
 /// The variables the traced engine needs before llama.cpp / ggml initialize.
-pub const TRACE_ENV: [(&str, &str); 2] = [("GGML_CUDA_DISABLE_GRAPHS", "1"), ("LLAMA_ATTN_ROT_DISABLE", "1")];
+pub const TRACE_ENV: [(&str, &str); 3] = [("GGML_CUDA_DISABLE_GRAPHS", "1"), ("LLAMA_ATTN_ROT_DISABLE", "1"), ("LLAMA_DSV41_SPARSE", "1")];
 
 #[cfg(windows)]
 extern "C" {

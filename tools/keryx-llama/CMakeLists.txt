@@ -17,7 +17,7 @@ cmake_minimum_required(VERSION 3.24)
 project(keryx_llama LANGUAGES CXX CUDA)
 
 if(NOT DEFINED LLAMA_SRC)
-  message(FATAL_ERROR "Set -DLLAMA_SRC=<path to a llama.cpp checkout (pinned tag b10015)>")
+  message(FATAL_ERROR "Set -DLLAMA_SRC=<path to a llama.cpp checkout (pinned tag b12835)>")
 endif()
 
 set(CMAKE_CXX_STANDARD 17)
@@ -40,7 +40,7 @@ set(GGML_CUDA_NCCL      OFF CACHE BOOL "" FORCE)
 set(GGML_CUDA_FORCE_MMQ  ON  CACHE BOOL "" FORCE)
 
 # H15 canonical trace: keryx_llama.cpp links against the q8canon leaves added to ggml-cuda by
-# patches/*.patch. Apply them to the (pristine, pinned b10015) checkout at configure time; a tree
+# patches/*.patch. Apply them to the (pristine, pinned b12835) checkout at configure time; a tree
 # that already carries them is accepted, anything else is a hard error (never build an engine
 # that cannot commit a block-task root).
 find_package(Git REQUIRED)

@@ -11,20 +11,28 @@
 //! ggml-cuda kernels added by tools/keryx-llama/patches). Every other backend gets the stub module
 //! in lib.rs and refuses private requests: an untraced private answer is invalid past
 //! gate + SERVICE_LEDGER_HORIZON_DAA (`ResponseWithoutTrace`) and would only earn a strike.
+//!
+//! H18 (upstream `llm.rs` after v0.6.2-PoM): every `tier` argument of this module is a TRACE SLOT
+//! (`trace::slot(model_id, tier)`), mapped once by the `slm` entry points — never map it again
+//! here. Ported from upstream: the decision path (`run_decision`, `render_segments`,
+//! `label_codes`, `decision_trace`, `decision_self_check`, `open_decision`), stage-2 openings in
+//! parts (`chain_parts`, `verify_chain_parts`), selection / compressed-row / n-gram / compressed
+//! attention openings, merged sequence replays, relative and pruned attention partials, and the
+//! full last layer of the pre-H18 qwen3.5 / gemma-4 / qwen3.8 tiers.
 
 use crate::models::{ModelSpec, SYSTEM_PROMPT_NEXT};
 use crate::trace::{ResponseTrace, TierManifest};
 
 /// The chat template of an audited model split around the request-bound prefix: the head the
 /// prefix tokens follow, and the rest after them. `None` for a model without a prefix slot.
-/// VERBATIM upstream v0.5.8: the head must tokenize to exactly the tier's committed prefix offset.
+/// VERBATIM upstream (H18 head): the head must tokenize to exactly the tier's committed prefix offset.
 pub fn format_prompt_parts(name: &str, prompt: &str) -> Option<(String, String)> {
     Some(match name {
         "glm-4-9b-0414" => (
             "[gMASK]<sop><|user|>\nRequest id:".to_string(),
             format!("\n{}\n\n{}\n<|assistant|>\n", SYSTEM_PROMPT_NEXT, prompt),
         ),
-        "qwen3.8-27b" | "qwen3.6-27b" | "qwen3.5-9b-abliterated" => (
+        "qwen3.8-27b" | "qwen3.6-27b" | "qwen3.5-9b-abliterated" | "qwen3.8-27b-turbo" => (
             "<|im_start|>system\nRequest id:".to_string(),
             format!(
                 "\n{}<|im_end|>\n\
@@ -33,7 +41,26 @@ pub fn format_prompt_parts(name: &str, prompt: &str) -> Option<(String, String)>
                 SYSTEM_PROMPT_NEXT, prompt
             ),
         ),
-        "gemma-4-12b-abliterated" => (
+        "ling-3.2-air" => (
+            "<role>SYSTEM</role>Request id:".to_string(),
+            format!(
+                "\n{}\ndetailed thinking off<|role_end|><role>HUMAN</role>{}<|role_end|><role>ASSISTANT</role>\n<think></think>",
+                SYSTEM_PROMPT_NEXT, prompt
+            ),
+        ),
+        "glm-5.3-flash" => (
+            "[gMASK]<sop><|system|>Reasoning Effort: Low<|system|>Request id:".to_string(),
+            format!("\n{}<|user|>{}<|assistant|><think></think>", SYSTEM_PROMPT_NEXT, prompt),
+        ),
+        "inkling-2-mini" => (
+            "<|message_system|><|content_text|>Request id:".to_string(),
+            format!(
+                "\n{}<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|>\
+                 <|message_user|><|content_text|>{}<|end_message|><|message_model|><|content_text|>",
+                SYSTEM_PROMPT_NEXT, prompt
+            ),
+        ),
+        "gemma-4-12b-abliterated" | "gemma-4-26b-a4b" => (
             "<|turn>system\nRequest id:".to_string(),
             format!(
                 "\n{}<turn|>\n\
@@ -41,6 +68,10 @@ pub fn format_prompt_parts(name: &str, prompt: &str) -> Option<(String, String)>
                  <|turn>model\n<|channel>thought\n<channel|>",
                 SYSTEM_PROMPT_NEXT, prompt
             ),
+        ),
+        "deepseek-v4.1-flash" => (
+            "<｜begin▁of▁sentence｜><｜System｜>Request id:".to_string(),
+            format!("\n{}<｜User｜>{}<｜Assistant｜></think>", SYSTEM_PROMPT_NEXT, prompt),
         ),
         "kimi-linear-48b" => (
             "<|im_system|>system<|im_middle|>Request id:".to_string(),
@@ -66,21 +97,40 @@ pub fn self_test_passed() -> bool {
 
 /// Engine ABI of the native trace engine this build expects (llama_engine::ABI).
 #[cfg(not(feature = "pom-opencl"))]
-pub const ENGINE_ABI: u32 = 4;
+pub const ENGINE_ABI: u32 = 5;
+// The record header must name the ABI the engine loader actually requires.
+#[cfg(all(feature = "pom-cuda", not(feature = "pom-opencl"), any(unix, windows)))]
+const _: () = assert!(ENGINE_ABI == crate::llama_engine::ABI as u32);
 #[cfg(feature = "pom-opencl")]
 pub const ENGINE_ABI: u32 = 0x564b0001;
 
-/// BLAKE3 over the llama.cpp patch series the engine is built with (0001–0005, in order): two rigs
-/// reproduce each other's traces only with the same engine arithmetic, so a replaying rig must match it.
+/// BLAKE3 over the llama.cpp patch series the engine is built with (every file of
+/// tools/keryx-llama/patches, in the order the build applies them): two rigs reproduce each
+/// other's traces only with the same engine arithmetic, so a replaying rig must match it.
+/// H18: the series is the b12835 one (0001–0019); keep this list in step with the directory.
 #[cfg(not(feature = "pom-opencl"))]
 pub fn patch_set_hash() -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     for p in [
-        &include_bytes!("../tools/keryx-llama/patches/0001-canonical-trace.patch")[..],
-        &include_bytes!("../tools/keryx-llama/patches/0002-sequence-leaves.patch")[..],
-        &include_bytes!("../tools/keryx-llama/patches/0003-fattn-tile-f32.patch")[..],
-        &include_bytes!("../tools/keryx-llama/patches/0004-rope-f64-angle.patch")[..],
-        &include_bytes!("../tools/keryx-llama/patches/0005-attn-lse-capture.patch")[..],
+        &include_bytes!("../tools/keryx-llama/patches/0001-borrowed-buffers-and-foreign-device-memory.patch")[..],
+        &include_bytes!("../tools/keryx-llama/patches/0002-bind-weights-already-resident-on-the-device.patch")[..],
+        &include_bytes!("../tools/keryx-llama/patches/0003-glm5-next-layer-range.patch")[..],
+        &include_bytes!("../tools/keryx-llama/patches/0004-canonical-trace-of-the-manifest-products.patch")[..],
+        &include_bytes!("../tools/keryx-llama/patches/0005-canonical-float-weight-products.patch")[..],
+        &include_bytes!("../tools/keryx-llama/patches/0006-sequence-leaves.patch")[..],
+        &include_bytes!("../tools/keryx-llama/patches/0007-canonical-attention-rope-angle-and-attention-lse.patch")[..],
+        &include_bytes!("../tools/keryx-llama/patches/0008-canonical-weight-layout.patch")[..],
+        &include_bytes!("../tools/keryx-llama/patches/0009-decision-head-without-lm-head.patch")[..],
+        &include_bytes!("../tools/keryx-llama/patches/0010-glm5-next-trace-leaves.patch")[..],
+        &include_bytes!("../tools/keryx-llama/patches/0011-iq1_m-mmq.patch")[..],
+        &include_bytes!("../tools/keryx-llama/patches/0012-deepseek41-trace-leaves.patch")[..],
+        &include_bytes!("../tools/keryx-llama/patches/0013-canonical-stream-of-the-model-file.patch")[..],
+        &include_bytes!("../tools/keryx-llama/patches/0014-looped-products-by-occurrence.patch")[..],
+        &include_bytes!("../tools/keryx-llama/patches/0015-split-ffn-trace-leaves.patch")[..],
+        &include_bytes!("../tools/keryx-llama/patches/0016-bailingmoe3-trace-names.patch")[..],
+        &include_bytes!("../tools/keryx-llama/patches/0017-bounded-swiglu-trace-leaves.patch")[..],
+        &include_bytes!("../tools/keryx-llama/patches/0018-mla-cache-without-v-rows.patch")[..],
+        &include_bytes!("../tools/keryx-llama/patches/0019-dp4a-kquant-tile-scales.patch")[..],
     ] {
         h.update(&(p.len() as u64).to_le_bytes());
         h.update(p);
@@ -211,18 +261,98 @@ pub struct Traced {
 /// A generated answer and, when the tier is audited, the trace an opening needs.
 pub struct Generated {
     pub text: String,
+    /// Plaintext answer of a decision request, in place of `text` (upstream H18).
+    pub decision: Option<Vec<u8>>,
     pub trace: Option<ResponseTrace>,
 }
 
-/// The private body of a traced answer: the answer text with its generated token ids
-/// (`answer::encode`) for a stage-2 trace, the plain text otherwise. Sealed by the caller.
-pub fn answer_body(text: &str, trace: Option<&ResponseTrace>) -> Vec<u8> {
+/// The private body of a traced answer: the answer plaintext (the `decision` bytes of a decision
+/// request, else the text) with its generated token ids (`answer::encode`) for a stage-2 trace,
+/// the plaintext alone otherwise. Sealed by the caller. Upstream H18 builds it the same way at
+/// its two call sites (`generated.decision.unwrap_or_else(|| text.into_bytes())`).
+pub fn answer_body(text: &str, decision: Option<&[u8]>, trace: Option<&ResponseTrace>) -> Vec<u8> {
+    let plain = decision.unwrap_or(text.as_bytes());
     match trace.filter(|t| t.record.stage == crate::trace::STAGE_CHAIN) {
         Some(t) => {
             let ids: Vec<u32> = t.tokens[t.record.n_prompt as usize..].iter().map(|&v| v as u32).collect();
-            keryx_verifiable_inference::answer::encode(text.as_bytes(), &ids)
+            keryx_verifiable_inference::answer::encode(plain, &ids)
         }
-        None => text.as_bytes().to_vec(),
+        None => plain.to_vec(),
+    }
+}
+
+/// Bytes the seeded envelope adds to an opening body.
+const SEEDED_OVERHEAD: usize = 33;
+
+/// A stage-2 trace opening as sent: whole when it fits the cap, in parts otherwise.
+/// VERBATIM upstream H18 `chain_parts`.
+#[cfg_attr(not(any(feature = "pom-cuda", feature = "pom-opencl")), allow(dead_code))]
+fn chain_parts(body: Vec<u8>) -> Result<Vec<Vec<u8>>, String> {
+    use keryx_verifiable_inference::opening::{ChainPart, Opening, MAX_BODY_LEN};
+    if body.len() + SEEDED_OVERHEAD <= MAX_BODY_LEN {
+        return Ok(vec![body]);
+    }
+    let o = Opening::decode(&body).ok_or("undecodable stage-2 opening")?;
+    let parts = ChainPart::split(&o, MAX_BODY_LEN - SEEDED_OVERHEAD)
+        .ok_or_else(|| format!("stage-2 opening of {} B cannot be split under the cap", body.len()))?;
+    let sent: Vec<Vec<u8>> = parts.iter().map(ChainPart::encode).collect();
+    verify_chain_parts(&body, &sent)?;
+    Ok(sent)
+}
+
+/// Checks that the bodies sent for a stage-2 trace opening fit the cap and carry exactly its
+/// points and prefix point. VERBATIM upstream H18 `verify_chain_parts`.
+#[cfg_attr(not(any(feature = "pom-cuda", feature = "pom-opencl")), allow(dead_code))]
+fn verify_chain_parts(body: &[u8], sent: &[Vec<u8>]) -> Result<(), String> {
+    use keryx_verifiable_inference::opening::{ChainPart, Opening, MAX_BODY_LEN};
+    if let Some(b) = sent.iter().find(|b| b.len() + SEEDED_OVERHEAD > MAX_BODY_LEN) {
+        return Err(format!("stage-2 piece of {} B over the cap", b.len()));
+    }
+    if sent == [body.to_vec()] {
+        return Ok(());
+    }
+    use keryx_verifiable_inference::opening::{LinkOpening, Point, HALF_LINK, HALF_PRODUCT, HALF_WHOLE};
+    let o = Opening::decode(body).ok_or("undecodable stage-2 opening")?;
+    let mut seen = vec![0u8; o.points.len()];
+    let mut prefix = 0;
+    for b in sent {
+        let part = ChainPart::decode(b).ok_or("undecodable stage-2 part")?;
+        if part.response_txid != o.response_txid || part.roots != o.roots {
+            return Err("stage-2 part of another opening".to_string());
+        }
+        for p in &part.points {
+            let i = p.index as usize;
+            let mismatch = || format!("stage-2 part point {i} does not match its opening");
+            let (bits, point, link) = match p.half {
+                HALF_WHOLE => (0b11, o.points.get(i).cloned(), o.links.get(i).map(|l| l.1.clone())),
+                HALF_PRODUCT => (0b01, o.points.get(i).cloned(), Some(LinkOpening::None)),
+                HALF_LINK => {
+                    (0b10, o.points.get(i).map(|q| Point { rows: Vec::new(), bias: None, ..q.clone() }), o.links.get(i).map(|l| l.1.clone()))
+                }
+                _ => return Err(mismatch()),
+            };
+            if i >= seen.len()
+                || seen[i] & bits != 0
+                || Some(&p.point) != point.as_ref()
+                || Some(&p.link) != link.as_ref()
+                || p.tok != o.links[i].0
+                || p.experts != o.experts[i]
+            {
+                return Err(mismatch());
+            }
+            seen[i] |= bits;
+        }
+        if let Some(pp) = &part.prefix {
+            if Some(pp) != o.prefix.as_ref() {
+                return Err("stage-2 part prefix does not match its opening".to_string());
+            }
+            prefix += 1;
+        }
+    }
+    if seen.iter().all(|&s| s == 0b11) && prefix == 1 {
+        Ok(())
+    } else {
+        Err("stage-2 parts miss a point".to_string())
     }
 }
 
@@ -252,9 +382,6 @@ mod engine {
     use crate::llama_engine_vk::tracing::{self as llama_engine, GenError, PromptPrefix};
     use std::collections::{BTreeSet, HashMap};
     use std::sync::{Arc, Mutex, OnceLock};
-
-    /// Bytes the seeded envelope adds to an opening body.
-    const SEEDED_OVERHEAD: usize = 33;
 
     /// Whether this build can trace private answers at all (CUDA in-process engine).
     pub fn supported() -> bool {
@@ -342,15 +469,31 @@ mod engine {
         Ok(caps)
     }
 
-    /// Replays a response for the sequence spans of `plans`.
+    /// Replays `wanted` in as many replays as the capture limit takes. Upstream H18.
+    fn replay_captures_all(
+        gguf: &str,
+        gpu: usize,
+        m: &TierManifest,
+        trace: &ResponseTrace,
+        wanted: &[(u32, u32)],
+    ) -> Result<crate::trace::Captures, String> {
+        let mut caps = crate::trace::Captures::new();
+        for group in wanted.chunks(crate::trace::REPLAY_MAX_CAPTURES) {
+            caps.extend(replay_captures(gguf, gpu, m, trace, group)?);
+        }
+        Ok(caps)
+    }
+
+    /// Replays a response for the sequence spans of `plans`, one capture per leaf range.
     fn replay_spans(
         gguf: &str,
         gpu: usize,
         trace: &ResponseTrace,
         plans: &[crate::trace_seq::SpanPlan],
     ) -> Result<Vec<crate::trace::SeqCapture>, String> {
-        let spans: Vec<(u32, u64, u64)> = plans.iter().map(|p| p.capture()).collect();
-        llama_engine::seq_replay(gguf, gpu, &trace.tokens, trace.record.n_prompt, &spans, crate::trace_seq::max_chunks(plans))
+        let (groups, at) = crate::trace_seq::merge_spans(plans);
+        let caps = llama_engine::seq_replay(gguf, gpu, &trace.tokens, trace.record.n_prompt, &groups, crate::trace_seq::max_chunks(plans))?;
+        crate::trace_seq::split_captures(plans, &groups, &at, caps).ok_or_else(|| "sequence capture out of range".to_string())
     }
 
     /// The attention opening of the draw of `seed` at the phase of `path`, `prev` the partials of
@@ -368,11 +511,19 @@ mod engine {
         prev: Option<&[u8]>,
     ) -> Result<Vec<u8>, String> {
         use crate::trace_seq::{attn_opening, draw_attn, seq_response_ctx};
-        use keryx_verifiable_inference::attn_blocks::{encode_partials, partials_root, pick_partials};
+        use keryx_verifiable_inference::attn_blocks::{encode_partials, partials_root, pick_partials, pick_pruned_partials, PrunedTree};
         use keryx_verifiable_inference::chain::{attn_query, verify_attn_phase};
         let rec = &trace.record;
         let seq = trace.seq.as_ref().ok_or("no sequence leaves")?;
-        let d = draw_attn(m, rec, seed).ok_or("no attention draw")?;
+        if crate::trace_dsv41::draw_comp_attn(m, rec, seed).is_some() {
+            return open_comp_attention(gguf, gpu, m, trace, seed, response_txid, index, path, prev);
+        }
+        let mut d = draw_attn(m, rec, seed).ok_or("no attention draw")?;
+        if let Some((dsa, leaf)) = d.dsa {
+            let sel = replay_captures(gguf, gpu, m, trace, &[(d.t as u32, leaf)])?;
+            let bytes = sel.get(&(d.t as u32, leaf)).ok_or("no selection capture")?;
+            d.keep = Some(keryx_verifiable_inference::chain::dsa_attended(&dsa, d.t, bytes).ok_or("selection out of shape")?);
+        }
         let caps = replay_captures(gguf, gpu, m, trace, &d.captures(path).ok_or("no attention captures")?)?;
         let plans = d.spans(m, rec.n_pos as u64, path).ok_or("no attention spans")?;
         let spans = replay_spans(gguf, gpu, trace, &plans)?;
@@ -384,22 +535,107 @@ mod engine {
         let verify = |op: &keryx_verifiable_inference::opening::AttnOpening| {
             verify_attn_phase(&tier, &ctx, &resp, seed, path, parent_root.as_ref(), op)
         };
+        let rel = matches!(m.entry(ctx.layer_base as u64 + d.layer).chain, keryx_verifiable_inference::manifest::Chain::Layer(ll) if ll.rel.is_some());
         let op = if d.leaf(path) {
             full
+        } else if rel {
+            let check = |p: &[keryx_verifiable_inference::attn::Partial]| verify(&d.phase_fields(&full, path, encode_partials(p))).is_ok();
+            let partials = keryx_verifiable_inference::chain::rel_children_partials(&tier, &ctx, &resp, seed, &full, path, check)
+                .map_err(|e| format!("relative partials {e:?}"))?
+                .ok_or_else(|| format!("no partials verify at layer {}, position {}, path {path:?}", d.layer, d.t))?;
+            d.phase_fields(&full, path, partials)
         } else {
             let (q, scale) = attn_query(&tier, &ctx, &resp, seed, &full).map_err(|e| format!("attention query {e:?}"))?;
             let (keys, values) = d.rows(&full, path).ok_or("no cache rows")?;
-            let p0 = d.tree.node(path).ok_or("no node")?.0;
-            let partials = pick_partials(&q, scale, &keys, &values, p0, &d.tree, path, |p| {
-                verify(&d.phase_fields(&full, path, encode_partials(p))).is_ok()
-            })
+            let p0 = d.node(path).ok_or("no node")?.0;
+            let check = |p: &[keryx_verifiable_inference::attn::Partial]| verify(&d.phase_fields(&full, path, encode_partials(p))).is_ok();
+            let partials = match &d.keep {
+                Some(k) => pick_pruned_partials(&q, scale, &keys, &values, p0, &PrunedTree { tree: d.tree, keep: k }, path, check),
+                None => pick_partials(&q, scale, &keys, &values, p0, &d.tree, path, check),
+            }
             .ok_or_else(|| format!("no partials verify at layer {}, position {}, path {path:?}", d.layer, d.t))?;
             d.phase_fields(&full, path, partials)
         };
         verify(&op).map_err(|e| format!("attention phase {e:?} at layer {}, position {}, path {path:?}", d.layer, d.t))?;
         let body = op.encode();
         if body.len() + SEEDED_OVERHEAD > keryx_verifiable_inference::opening::MAX_BODY_LEN {
-            return Err(format!("attention opening of {} B over the cap", body.len()));
+            return Err(format!("attention opening of {} B over the cap (path {path:?}; {})", body.len(), attn_size_breakdown(&op, body.len())));
+        }
+        Ok(body)
+    }
+
+    /// Bytes each field of an attention opening takes, largest first. VERBATIM upstream H18.
+    fn attn_size_breakdown(op: &keryx_verifiable_inference::opening::AttnOpening, total: usize) -> String {
+        use keryx_verifiable_inference::opening::AttnOpening;
+        let without = |f: &dyn Fn(&mut AttnOpening)| {
+            let mut o = op.clone();
+            f(&mut o);
+            total.saturating_sub(o.encode().len())
+        };
+        #[rustfmt::skip]
+        let mut parts: Vec<(&str, usize)> = vec![
+            ("kcache", without(&|o| o.kcache = Default::default())),
+            ("vcache", without(&|o| o.vcache = Default::default())),
+            ("partials", without(&|o| o.partials.clear())),
+            ("parent", without(&|o| { o.parent.clear(); o.parent_path.clear(); })),
+            ("sel", without(&|o| o.sel = None)),
+            ("rel", without(&|o| o.rel = None)),
+            ("q", without(&|o| o.q.clear())),
+            ("absorb", without(&|o| o.absorb.clear())),
+            ("anchor", without(&|o| { o.anchor_k.clear(); o.anchor_v.clear(); o.anchor_pos_path.clear(); })),
+            ("norms", without(&|o| o.norms.clear())),
+            ("out", without(&|o| o.out = Default::default())),
+            ("lse", without(&|o| o.lse = Default::default())),
+            ("entries", without(&|o| { o.layer = Default::default(); o.q_entry = Default::default(); o.o_entry = Default::default(); })),
+            ("pos_path", without(&|o| o.pos_path.clear())),
+        ];
+        parts.sort_by(|a, b| b.1.cmp(&a.1));
+        parts.iter().filter(|p| p.1 > 0).map(|(n, b)| format!("{n} {b}")).collect::<Vec<_>>().join(", ")
+    }
+
+    /// The compressed attention opening of the draw of `seed` at the phase of `path`, `prev` the
+    /// partials of the previous phase, checked as the node checks it. Upstream H18.
+    #[allow(clippy::too_many_arguments)]
+    fn open_comp_attention(
+        gguf: &str,
+        gpu: usize,
+        m: &TierManifest,
+        trace: &ResponseTrace,
+        seed: &[u8; 32],
+        response_txid: [u8; 32],
+        index: &crate::pom::WeightIndex,
+        path: &[u64],
+        prev: Option<&[u8]>,
+    ) -> Result<Vec<u8>, String> {
+        use crate::trace_dsv41::{comp_attn_opening, comp_attn_step, draw_comp_attn};
+        let rec = &trace.record;
+        let seq = trace.seq.as_ref().ok_or("no sequence leaves")?;
+        let mut d = draw_comp_attn(m, rec, seed).ok_or("no attention draw")?;
+        if let Some(l) = d.sel_leaf {
+            let sel = replay_captures(gguf, gpu, m, trace, &[(d.t as u32, l)])?;
+            let bytes = sel.get(&(d.t as u32, l)).ok_or("no selection capture")?;
+            d = d.with_sel(bytes).ok_or("selection out of shape")?;
+        }
+        let caps = replay_captures_all(gguf, gpu, m, trace, &d.captures(path).ok_or("no attention captures")?)?;
+        let plans = d.spans(m, rec.n_pos as u64, path).ok_or("no attention spans")?;
+        let spans = replay_spans(gguf, gpu, trace, &plans)?;
+        let full = comp_attn_opening(m, rec, seq, index, &d, &caps, &spans, response_txid, path, prev)?;
+        let ctx = m.chain.ok_or("no stage-2 context")?;
+        let parent_root = prev.and_then(|b| keryx_verifiable_inference::attn_blocks::partials_root(b, d.a.head_dim as usize));
+        let op = comp_attn_step(
+            &m.tier_ctx(index),
+            &ctx,
+            &crate::trace_seq::seq_response_ctx(rec, seq),
+            seed,
+            &d,
+            &full,
+            &caps,
+            path,
+            parent_root.as_ref(),
+        )?;
+        let body = op.encode();
+        if body.len() + SEEDED_OVERHEAD > keryx_verifiable_inference::opening::MAX_BODY_LEN {
+            return Err(format!("compressed attention opening of {} B over the cap", body.len()));
         }
         Ok(body)
     }
@@ -458,10 +694,9 @@ mod engine {
         r.roots = o.roots;
         let resid = r.encode();
         let body = o.encode();
-        for (name, b) in [("stage-2", &body), ("residual", &resid)] {
-            if b.len() + SEEDED_OVERHEAD > MAX_BODY_LEN {
-                return Err(format!("{name} opening of {} B over the cap", b.len()));
-            }
+        // H18: the trace opening itself may exceed the cap; it is then sent in parts (`chain_parts`).
+        if resid.len() + SEEDED_OVERHEAD > MAX_BODY_LEN {
+            return Err(format!("residual opening of {} B over the cap", resid.len()));
         }
         let ctx = m.chain.ok_or("no stage-2 context")?;
         crate::trace::verify_chain_opening(&m.tier_ctx(index), &ctx, pctx, rec, seed, request_hash, &body, &resid)
@@ -469,8 +704,10 @@ mod engine {
         Ok((body, resid))
     }
 
-    /// Every opening of a stage-2 response: the trace opening, the attention and recurrent ones
-    /// under the attention rule when the tier has such layers, then the residual one.
+    /// Every opening of a stage-2 response: the trace opening (whole or in parts), the attention
+    /// and recurrent ones under the attention rule when the tier has such layers, the selection,
+    /// compressed-row and n-gram ones of the tiers that have them, the decision one of a decision
+    /// tier, then the residual one. Upstream H18 `open_pieces`.
     #[allow(clippy::too_many_arguments)]
     fn open_pieces(
         gguf: &str,
@@ -482,26 +719,211 @@ mod engine {
         request_hash: &[u8; 32],
         response_txid: [u8; 32],
         index: &crate::pom::WeightIndex,
+        decision: Option<keryx_verifiable_inference::decision::DecisionCtx>,
     ) -> Result<Vec<Vec<u8>>, String> {
+        open_pieces_indexed(gguf, gpu, m, pctx, trace, seed, request_hash, response_txid, index, decision).map(|(bodies, _)| bodies)
+    }
+
+    /// [`open_pieces`], with the index of the attention piece among the bodies (diagnostics only).
+    #[allow(clippy::too_many_arguments)]
+    fn open_pieces_indexed(
+        gguf: &str,
+        gpu: usize,
+        m: &TierManifest,
+        pctx: &keryx_verifiable_inference::prefix::PrefixCtx,
+        trace: &ResponseTrace,
+        seed: &[u8; 32],
+        request_hash: &[u8; 32],
+        response_txid: [u8; 32],
+        index: &crate::pom::WeightIndex,
+        decision: Option<keryx_verifiable_inference::decision::DecisionCtx>,
+    ) -> Result<(Vec<Vec<u8>>, Option<usize>), String> {
         let (body, resid) = open_chain(gguf, gpu, m, pctx, trace, seed, request_hash, response_txid, index)?;
-        let mut bodies = vec![body];
+        let mut bodies = chain_parts(body)?;
+        let mut attn_at = None;
         if trace.seq.is_some() {
+            attn_at = Some(bodies.len());
             bodies.push(open_attention(gguf, gpu, m, trace, seed, response_txid, index, &[], None)?);
             if m.chain.is_some_and(|c| c.n_recur > 0) {
                 bodies.push(open_recurrent(gguf, gpu, m, trace, seed, response_txid, index)?);
             }
         }
+        if trace.seq.is_some() && m.chain.is_some_and(|c| c.n_sel > 0) {
+            bodies.extend(open_selection(gguf, gpu, m, trace, seed, response_txid, index)?);
+        }
+        if trace.seq.is_some() && m.chain.is_some_and(|c| c.n_comp > 0) {
+            bodies.push(open_comp(gguf, gpu, m, trace, seed, response_txid, index)?);
+        }
+        if trace.seq.is_some() && m.chain.is_some_and(|c| c.n_engram > 0) {
+            bodies.push(open_engram(gguf, gpu, m, trace, seed, response_txid, index)?);
+        }
+        if let Some(d) = decision {
+            bodies.push(open_decision(gguf, gpu, m, trace, &d, seed, response_txid)?);
+        }
         bodies.push(resid);
-        Ok(bodies)
+        Ok((bodies, attn_at))
+    }
+
+    /// The selection opening of the draw of `seed`, checked as the node checks it. Upstream H18.
+    fn open_selection(
+        gguf: &str,
+        gpu: usize,
+        m: &TierManifest,
+        trace: &ResponseTrace,
+        seed: &[u8; 32],
+        response_txid: [u8; 32],
+        index: &crate::pom::WeightIndex,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        use crate::trace_seq::{draw_sel, sel_opening, seq_response_ctx};
+        let rec = &trace.record;
+        let seq = trace.seq.as_ref().ok_or("no sequence leaves")?;
+        if m.chain.is_some_and(|c| c.n_comp > 0) {
+            return open_comp_sel(gguf, gpu, m, trace, seed, response_txid, index).map(|b| vec![b]);
+        }
+        let d = draw_sel(m, rec, seed).ok_or("no selection draw")?;
+        let mut caps = crate::trace::Captures::new();
+        if let Some(t) = d.t {
+            caps = replay_captures_all(gguf, gpu, m, trace, &d.head_captures())?;
+            let sel = caps.get(&(t as u32, d.sel_leaf)).ok_or("no selection capture")?.clone();
+            caps.extend(replay_captures_all(gguf, gpu, m, trace, &d.member_captures(seed, &sel).ok_or("selection out of shape")?)?);
+        }
+        let op = sel_opening(m, rec, seq, index, &d, seed, &caps, response_txid)?;
+        let ctx = m.chain.ok_or("no stage-2 context")?;
+        let (tier, resp) = (m.tier_ctx(index), seq_response_ctx(rec, seq));
+        keryx_verifiable_inference::dsa::verify_sel_point(&tier, &ctx, &resp, seed, &op)
+            .map_err(|e| format!("selection point {e:?} at layer {}, position {:?}", d.layer, d.t))?;
+        let parts = op
+            .split(keryx_verifiable_inference::opening::MAX_BODY_LEN - SEEDED_OVERHEAD)
+            .ok_or_else(|| format!("selection opening of {} B cannot be split under the cap", op.encode().len()))?;
+        for p in &parts {
+            keryx_verifiable_inference::dsa::verify_sel_point(&tier, &ctx, &resp, seed, p)
+                .map_err(|e| format!("selection half {e:?} at layer {}", d.layer))?;
+        }
+        Ok(parts.iter().map(|p| p.encode()).collect())
+    }
+
+    /// The n-gram residual opening of the draw of `seed`, checked as the node checks it. Upstream H18.
+    fn open_engram(
+        gguf: &str,
+        gpu: usize,
+        m: &TierManifest,
+        trace: &ResponseTrace,
+        seed: &[u8; 32],
+        response_txid: [u8; 32],
+        index: &crate::pom::WeightIndex,
+    ) -> Result<Vec<u8>, String> {
+        use crate::trace_dsv41::{draw_engram, engram_opening};
+        let rec = &trace.record;
+        let seq = trace.seq.as_ref().ok_or("no sequence leaves")?;
+        let d = draw_engram(m, rec, seed).ok_or("no n-gram draw")?;
+        let caps = replay_captures_all(gguf, gpu, m, trace, &d.captures(m.n_products as u64))?;
+        let op = engram_opening(m, rec, seq, index, &d, &caps, response_txid)?;
+        let ctx = m.chain.ok_or("no stage-2 context")?;
+        keryx_verifiable_inference::engram::verify_engram_point(&m.tier_ctx(index), &ctx, &crate::trace_seq::seq_response_ctx(rec, seq), seed, &op)
+            .map_err(|e| format!("n-gram point {e:?} at layer {}, position {}", d.layer, d.t))?;
+        let body = op.encode();
+        if body.len() + SEEDED_OVERHEAD > keryx_verifiable_inference::opening::MAX_BODY_LEN {
+            return Err(format!("n-gram opening of {} B over the cap", body.len()));
+        }
+        Ok(body)
+    }
+
+    /// The two-level selection opening of the draw of `seed`, checked as the node checks it. Upstream H18.
+    fn open_comp_sel(
+        gguf: &str,
+        gpu: usize,
+        m: &TierManifest,
+        trace: &ResponseTrace,
+        seed: &[u8; 32],
+        response_txid: [u8; 32],
+        index: &crate::pom::WeightIndex,
+    ) -> Result<Vec<u8>, String> {
+        use crate::trace_dsv41::{comp_sel_opening, draw_comp_sel};
+        let rec = &trace.record;
+        let seq = trace.seq.as_ref().ok_or("no sequence leaves")?;
+        let d = draw_comp_sel(m, rec, seed).ok_or("no selection draw")?;
+        let caps = replay_captures_all(gguf, gpu, m, trace, &d.captures())?;
+        let spans = match d.t {
+            Some(t) => {
+                let sel = caps.get(&(t as u32, d.sel_leaf)).ok_or("no selection capture")?;
+                let plans = d.spans(m, rec.n_pos as u64, seed, sel).ok_or("selection out of shape")?;
+                if plans.is_empty() {
+                    Vec::new()
+                } else {
+                    replay_spans(gguf, gpu, trace, &plans)?
+                }
+            }
+            None => Vec::new(),
+        };
+        let op = comp_sel_opening(m, rec, seq, &d, seed, &caps, &spans, response_txid)?;
+        let ctx = m.chain.ok_or("no stage-2 context")?;
+        keryx_verifiable_inference::dsv41::verify_comp_sel_point(&m.tier_ctx(index), &ctx, &crate::trace_seq::seq_response_ctx(rec, seq), seed, &op)
+            .map_err(|e| format!("selection point {e:?} at layer {}, position {:?}", d.layer, d.t))?;
+        let body = op.encode();
+        if body.len() + SEEDED_OVERHEAD > keryx_verifiable_inference::opening::MAX_BODY_LEN {
+            return Err(format!("selection opening of {} B over the cap", body.len()));
+        }
+        Ok(body)
+    }
+
+    /// The compressed row opening of the draw of `seed`, checked as the node checks it. Upstream H18.
+    fn open_comp(
+        gguf: &str,
+        gpu: usize,
+        m: &TierManifest,
+        trace: &ResponseTrace,
+        seed: &[u8; 32],
+        response_txid: [u8; 32],
+        index: &crate::pom::WeightIndex,
+    ) -> Result<Vec<u8>, String> {
+        use crate::trace_dsv41::{comp_opening, draw_comp};
+        let rec = &trace.record;
+        let seq = trace.seq.as_ref().ok_or("no sequence leaves")?;
+        let d = draw_comp(m, rec, seed).ok_or("no compressed row draw")?;
+        let caps = replay_captures_all(gguf, gpu, m, trace, &d.captures())?;
+        let plans = d.spans(m).ok_or("no compressed row span")?;
+        let spans = if plans.is_empty() { Vec::new() } else { replay_spans(gguf, gpu, trace, &plans)? };
+        let op = comp_opening(m, rec, seq, index, &d, &caps, &spans, response_txid)?;
+        let ctx = m.chain.ok_or("no stage-2 context")?;
+        keryx_verifiable_inference::dsv41::verify_comp_point(&m.tier_ctx(index), &ctx, &crate::trace_seq::seq_response_ctx(rec, seq), seed, &op)
+            .map_err(|e| format!("compressed row point {e:?} at layer {}, block {:?}", d.layer, d.k))?;
+        let body = op.encode();
+        if body.len() + SEEDED_OVERHEAD > keryx_verifiable_inference::opening::MAX_BODY_LEN {
+            return Err(format!("compressed row opening of {} B over the cap", body.len()));
+        }
+        Ok(body)
+    }
+
+    /// Replays the head outputs of a decision response and builds its decision opening. Upstream H18.
+    fn open_decision(
+        gguf: &str,
+        gpu: usize,
+        m: &TierManifest,
+        trace: &ResponseTrace,
+        dctx: &keryx_verifiable_inference::decision::DecisionCtx,
+        seed: &[u8; 32],
+        response_txid: [u8; 32],
+    ) -> Result<Vec<u8>, String> {
+        let rec = &trace.record;
+        let leaf = 2 * dctx.head_rank + 1;
+        let width = 4 * m.entry(dctx.head_rank as u64).m as usize;
+        let positions = crate::trace::decision_positions(&trace.tokens, rec.n_prompt, dctx);
+        let mut ys = Vec::with_capacity(positions.len());
+        for group in positions.chunks(crate::trace::REPLAY_MAX_CAPTURES) {
+            let caps: Vec<(u32, u32)> = group.iter().map(|&t| (t, leaf)).collect();
+            ys.extend(llama_engine::replay_multi(gguf, gpu, &trace.tokens, rec.n_prompt, &caps, width)?);
+        }
+        crate::trace::decision_opening(m, trace, dctx, seed, response_txid, &ys)
     }
 
     /// Traces a fixed prompt under the stage-2 manifest, then opens and verifies it under two
-    /// seeds as the node would. Upstream v0.5.8 `chain_self_check`.
+    /// seeds as the node would. Upstream H18 `chain_self_check`: every piece is checked as the node
+    /// checks it while it is built (`open_chain`, `chain_parts`, `open_attention`, …).
     fn chain_self_check(spec: &ModelSpec, gguf: &str, gpu: usize, tier: u8, attention: bool) -> Result<(), String> {
-        use crate::trace::{chain_ctx, prefix_tokens, verify_chain_opening, SeqTrace, TraceRecord};
+        use crate::trace::{chain_ctx, prefix_tokens, SeqTrace, TraceRecord};
         let m = if attention { TierManifest::for_attn(tier) } else { TierManifest::for_chain(tier) }.ok_or("no stage-2 manifest")?;
         let (_, pctx) = chain_ctx(tier).ok_or("no stage-2 context")?;
-        let ctx = m.chain.ok_or("no stage-2 context")?;
+        m.chain.ok_or("no stage-2 context")?;
         let (head, rest) = format_prompt_parts(spec.name, "Reply with one word.").ok_or("no prefix template")?;
         let request_hash: [u8; 32] = std::array::from_fn(|i| (i * 8 + 3) as u8);
         let tokens = prefix_tokens(&pctx, &request_hash);
@@ -519,20 +941,76 @@ mod engine {
         };
         let trace = ResponseTrace { record, tokens: g.tokens, seq };
         let index = weight_index(spec, gguf, gpu).ok_or("no possession index")?;
-        let tier_ctx = m.tier_ctx(index.get());
         for seed in [[0x11u8; 32], [0x77u8; 32]] {
-            let bodies = open_pieces(gguf, gpu, &m, &pctx, &trace, &seed, &request_hash, [0u8; 32], index.get())?;
-            verify_chain_opening(
-                &tier_ctx,
-                &ctx,
-                &pctx,
-                &trace.record,
-                &seed,
-                &request_hash,
-                &bodies[0],
-                bodies.last().ok_or("no residual piece")?,
-            )?;
+            open_pieces(gguf, gpu, &m, &pctx, &trace, &seed, &request_hash, [0u8; 32], index.get(), None)?;
         }
+        Ok(())
+    }
+
+    /// The fixed decision request of the decision self-check (upstream H18 `decision_self_check`).
+    fn self_check_decision_request() -> keryx_verifiable_inference::decision::DecisionRequest {
+        use keryx_verifiable_inference::decision::{DecisionOption, DecisionRequest, QuestionType};
+        DecisionRequest {
+            kind: QuestionType::Choice,
+            state: "The kettle is boiling and the tea bags are on the counter.".into(),
+            instructions: "What should happen next?".into(),
+            options: vec![
+                DecisionOption { key: "pour".into(), description: "pour the water over a tea bag".into() },
+                DecisionOption { key: "wait".into(), description: "wait an hour".into() },
+            ],
+        }
+    }
+
+    /// Answers a fixed decision request, then opens and verifies it under two seeds as the node
+    /// would. Upstream H18 `decision_self_check` (the once-per-engine bookkeeping is `arm_trace`'s).
+    fn decision_self_check(
+        spec: &ModelSpec,
+        gguf: &str,
+        gpu: usize,
+        tier: u8,
+        attention: bool,
+        dctx: keryx_verifiable_inference::decision::DecisionCtx,
+    ) -> Result<(), String> {
+        use crate::trace::chain_ctx;
+        use keryx_verifiable_inference::decision::verify_decision_opening;
+        use keryx_verifiable_inference::opening::DecisionOpening;
+        let plain = self_check_decision_request().encode();
+        let request_hash: [u8; 32] = std::array::from_fn(|i| (i * 8 + 3) as u8);
+        let t = Traced { tier, prompt_len: plain.len() as u32, request_hash, chain: true, attention };
+        let (answer, trace) = run_decision(gguf, gpu, &crate::slm::decision_prompt_text(&plain), &t).map_err(|e| format!("{e:?}"))?;
+        let m = if attention { TierManifest::for_attn(tier) } else { TierManifest::for_chain(tier) }.ok_or("no stage-2 manifest")?;
+        let (_, pctx) = chain_ctx(tier).ok_or("no stage-2 context")?;
+        let ctx = m.chain.ok_or("no stage-2 context")?;
+        let index = weight_index(spec, gguf, gpu).ok_or("no possession index")?;
+        let tier_ctx = m.tier_ctx(index.get());
+        let answer_root = trace.record.tokens_root.ok_or("no answer commitment")?;
+        if keryx_verifiable_inference::decision::DecisionAnswer::commitment(&answer) != answer_root {
+            return Err("the answer does not match its commitment".into());
+        }
+        for seed in [[0x11u8; 32], [0x77u8; 32]] {
+            let bodies = open_pieces(gguf, gpu, &m, &pctx, &trace, &seed, &request_hash, [0u8; 32], index.get(), Some(dctx))?;
+            let body = bodies.get(bodies.len().wrapping_sub(2)).and_then(|b| DecisionOpening::decode(b)).ok_or("no decision piece")?;
+            verify_decision_opening(&tier_ctx, &ctx, &dctx, &trace.record.response_ctx(), &seed, &answer_root, &body)
+                .map_err(|e| format!("decision point ({e:?})"))?;
+        }
+        Ok(())
+    }
+
+    /// Runs the last layer of the engine over every row, for the models traced that way
+    /// (upstream H18 `arm_trace`: `models::full_last_layer` → `llama_engine::set_full_last`).
+    #[cfg(not(feature = "pom-opencl"))]
+    fn arm_full_last(spec: &ModelSpec, gguf: &str, gpu: usize) -> Result<(), String> {
+        if crate::models::full_last_layer(&spec.model_id) {
+            llama_engine::set_full_last(gguf, gpu, true).map_err(|e| format!("full last layer unavailable ({e})"))?;
+        }
+        Ok(())
+    }
+
+    /// The Vulkan trace engine has no full-last-layer switch and needs none: it stays on its own
+    /// llama.cpp pin (d812350-h15), which runs the last layer over every row as before; only the
+    /// CUDA engine's new pin (b12835) trims it. The self-check below still gates every card.
+    #[cfg(feature = "pom-opencl")]
+    fn arm_full_last(_spec: &ModelSpec, _gguf: &str, _gpu: usize) -> Result<(), String> {
         Ok(())
     }
 
@@ -540,6 +1018,7 @@ mod engine {
     /// the engine hosting `spec` on `gpu`, and runs the self-check once per (engine, stage). A
     /// failed self-check is sticky: that card never answers a private request of this tier (an
     /// answer it cannot open would only earn strikes). Upstream exits the process; we keep mining.
+    /// `tier` is the trace slot (see the module doc).
     fn arm_trace(spec: &ModelSpec, gguf: &str, gpu: usize, tier: u8, chain: bool, attention: bool) -> Result<(), String> {
         if !chain {
             // Pre-chain (stage-1) tiers are not served by 0.15.3: mainnet and testnet activate the
@@ -548,10 +1027,15 @@ mod engine {
         }
         let manifest = if attention { TierManifest::raw_attn(tier) } else { TierManifest::raw_chain(tier) }
             .ok_or_else(|| format!("tier {tier} has no trace manifest"))?;
-        let key = (gguf.to_string(), gpu, if attention { crate::trace::STAGE_CHAIN | 0x80 } else { crate::trace::STAGE_CHAIN });
+        // Upstream H18: a decision slot is checked by the decision self-check, under its own key
+        // (stage | 0x40, with 0x80 for the attention rule as before).
+        let decision = crate::trace::decision_ctx(tier);
+        let stage_key = if attention { crate::trace::STAGE_CHAIN | 0x80 } else { crate::trace::STAGE_CHAIN };
+        let key = (gguf.to_string(), gpu, if decision.is_some() { stage_key | 0x40 } else { stage_key });
         if let Some(Err(e)) = checks().lock().ok().and_then(|c| c.get(&key).cloned()) {
             return Err(format!("self-check failed earlier: {e}"));
         }
+        arm_full_last(spec, gguf, gpu)?;
         if !llama_engine::traced_with(gguf, gpu, manifest) {
             llama_engine::trace_configure(gguf, gpu, manifest).map_err(|e| format!("trace unavailable ({e})"))?;
         }
@@ -567,19 +1051,25 @@ mod engine {
         let done = checks().lock().ok().and_then(|c| c.get(&key).cloned());
         if done.is_none() {
             let t0 = std::time::Instant::now();
-            let verdict = chain_self_check(spec, gguf, gpu, tier, attention);
+            let verdict = match decision {
+                Some(d) => decision_self_check(spec, gguf, gpu, tier, attention, d),
+                None => chain_self_check(spec, gguf, gpu, tier, attention),
+            };
+            let what = if decision.is_some() { "decision" } else { "stage-2" };
             match &verdict {
                 Ok(()) => log::info!(
-                    "Trace '{}': stage-2{} self-check passed on GPU {} ({:.1}s)",
+                    "Trace '{}': {}{} self-check passed on GPU {} ({:.1}s)",
                     spec.name,
+                    what,
                     if attention { " + attention" } else { "" },
                     gpu,
                     t0.elapsed().as_secs_f64()
                 ),
                 Err(e) => log::error!(
-                    "Trace '{}': GPU {} FAILS the stage-2 self-check ({}) — this card will not answer private requests of tier {}",
+                    "Trace '{}': GPU {} FAILS the {} self-check ({}) — this card will not answer private requests of trace slot {}",
                     spec.name,
                     gpu,
+                    what,
                     e,
                     tier
                 ),
@@ -609,6 +1099,16 @@ mod engine {
         let Traced { tier, prompt_len, request_hash, chain, attention } = t;
         let attention = chain && attention;
         arm_trace(spec, gguf, gpu, tier, chain, attention).map_err(TracedError::Unsupported)?;
+        // Upstream H18 `run_decision_request`: a decision model answers its request (`prompt` =
+        // `slm::decision_prompt_text`, `max_tokens` unused) with the answer plaintext and no text.
+        if crate::models::is_decision_model(&spec.model_id) {
+            let t = Traced { attention, ..t };
+            return match run_decision(gguf, gpu, prompt, &t) {
+                Ok((answer, trace)) => Ok(Generated { text: String::new(), decision: Some(answer), trace: Some(trace) }),
+                Err(GenError::PromptTooLong(d)) => Err(TracedError::PromptTooLong(d)),
+                Err(e) => Err(TracedError::Failed(format!("decision: {e:?}"))),
+            };
+        }
         let m = if attention { TierManifest::for_attn(tier) } else { TierManifest::for_chain(tier) }
             .ok_or_else(|| TracedError::Unsupported(format!("tier {tier} has no manifest")))?;
         let min_prompt = keryx_verifiable_inference::shape::min_prompt_positions(prompt_len);
@@ -636,10 +1136,13 @@ mod engine {
             } else {
                 None
             };
-            if g.text.trim().is_empty() {
+            // Upstream H18: the turn-closing marker a model emits before its end-of-generation
+            // token is not part of the answer (`strip_turn_end` before `truncate_answer`).
+            let text = crate::slm::strip_turn_end(spec.name, g.text);
+            if text.trim().is_empty() {
                 return Err(TracedError::Failed("empty answer".to_string()));
             }
-            Ok(Generated { text: truncate_answer(g.text, max_tokens), trace: Some(ResponseTrace { record, tokens: g.tokens, seq }) })
+            Ok(Generated { text: truncate_answer(text, max_tokens), decision: None, trace: Some(ResponseTrace { record, tokens: g.tokens, seq }) })
         };
         let outcome = attempt(prompt);
         if matches!(&outcome, Err(TracedError::PromptTooLong(_))) {
@@ -657,8 +1160,155 @@ mod engine {
         outcome
     }
 
+    /// The Vulkan trace engine has no decision entry points (`tokenize`, `trace_decision`,
+    /// `trace_labels`): a decision request is refused there, and the decision self-check fails.
+    #[cfg(feature = "pom-opencl")]
+    fn run_decision(_gguf: &str, _gpu: usize, _prompt: &str, _t: &Traced) -> Result<(Vec<u8>, ResponseTrace), GenError> {
+        Err(GenError::Failed("decision requests are not supported on this backend for this model".to_string()))
+    }
+
+    /// The traced decision of a request: its answer plaintext and the trace committing to it.
+    /// Upstream H18 `run_decision` (`t.tier` is the trace slot).
+    #[cfg(not(feature = "pom-opencl"))]
+    fn run_decision(gguf: &str, gpu: usize, prompt: &str, t: &Traced) -> Result<(Vec<u8>, ResponseTrace), GenError> {
+        use keryx_verifiable_inference::decision::{kev_segments, pplx_segments, score, DecisionAnswer, DecisionRequest};
+        use llama_engine::{trace_decision, trace_labels};
+        let fail = |s: &str| GenError::Failed(s.to_string());
+        let plain = hex::decode(prompt).map_err(|_| fail("decision prompt is not hex"))?;
+        let req = DecisionRequest::decode(&plain).ok_or_else(|| fail("malformed decision request"))?;
+        let dctx = crate::trace::decision_ctx(t.tier).ok_or_else(|| fail("no decision head"))?;
+        let m = if t.attention { TierManifest::for_attn(t.tier) } else { TierManifest::for_chain(t.tier) }
+            .ok_or_else(|| fail("no stage-2 manifest"))?;
+        let (_, pctx) = crate::trace::chain_ctx(t.tier).ok_or_else(|| fail("no stage-2 context"))?;
+        let prefix = crate::trace::prefix_tokens(&pctx, &t.request_hash);
+        let fits = |tokens: &[i32]| {
+            tokens.len() as u32 >= keryx_verifiable_inference::shape::min_prompt_positions(t.prompt_len)
+                && tokens.last() == Some(&(dctx.pointer_tok as i32))
+        };
+        if !dctx.labels.is_empty() {
+            let codes = label_codes(gguf, gpu, dctx.labels)?;
+            let n = req.options.len();
+            if n > codes.len() {
+                return Err(fail("more options than label codes"));
+            }
+            let tokens = render_segments(gguf, gpu, pplx_segments(&req, &codes[..n]), &prefix, pctx.offset)?;
+            if !fits(&tokens) {
+                return Err(fail("the rendered prompt does not fit the decision shape"));
+            }
+            let d = trace_labels(gguf, gpu, &tokens, &dctx.labels[..n])?;
+            if d.logits.len() != n || d.logits.iter().any(|s| !s.is_finite()) {
+                return Err(fail("non-finite decision score"));
+            }
+            let answer = DecisionAnswer { positions: dctx.labels[..n].to_vec(), scores: d.logits }.encode();
+            let trace = decision_trace(&m, t.attention, &answer, tokens, d.ubatch, d.leaves, d.seq)?;
+            return Ok((answer, trace));
+        }
+        let tokens = render_segments(gguf, gpu, kev_segments(&req), &prefix, pctx.offset)?;
+        if !fits(&tokens) {
+            return Err(fail("the rendered prompt does not fit the decision shape"));
+        }
+        let n_prompt = tokens.len() as u32;
+        let d = trace_decision(gguf, gpu, &tokens)?;
+        let (Some((&pointer, markers)), Some((q_row, o_rows))) = (d.positions.split_last(), d.rows.split_last()) else {
+            return Err(fail("no decision rows"));
+        };
+        if pointer + 1 != n_prompt
+            || markers.len() != req.options.len()
+            || markers.iter().any(|&p| tokens.get(p as usize) != Some(&(dctx.marker_tok as i32)))
+            || q_row.len() != 512
+        {
+            return Err(fail("decision rows do not match the prompt"));
+        }
+        let half = q_row.len() / 2;
+        let scores: Vec<f32> = o_rows.iter().map(|o| score(&q_row[..half], &o[half..]).0 as f32).collect();
+        if scores.iter().any(|s| !s.is_finite()) {
+            return Err(fail("non-finite decision score"));
+        }
+        let answer = DecisionAnswer { positions: markers.to_vec(), scores }.encode();
+        let trace = decision_trace(&m, t.attention, &answer, tokens, d.ubatch, d.leaves, d.seq)?;
+        Ok((answer, trace))
+    }
+
+    /// The tokens of a rendered decision prompt, the request prefix at `offset`. Upstream H18.
+    #[cfg(not(feature = "pom-opencl"))]
+    fn render_segments(
+        gguf: &str,
+        gpu: usize,
+        segments: Vec<keryx_verifiable_inference::decision::Segment>,
+        prefix: &[i32],
+        offset: u32,
+    ) -> Result<Vec<i32>, GenError> {
+        use keryx_verifiable_inference::decision::Segment;
+        use llama_engine::tokenize;
+        let fail = |s: &str| GenError::Failed(s.to_string());
+        let mut tokens: Vec<i32> = Vec::new();
+        for seg in segments {
+            match seg {
+                Segment::Special(s) => match tokenize(gguf, gpu, s, true).map_err(GenError::Failed)?[..] {
+                    [id] => tokens.push(id),
+                    _ => return Err(fail("a special token of the template is not one token")),
+                },
+                Segment::Text(x) => tokens.extend(tokenize(gguf, gpu, &x, false).map_err(GenError::Failed)?),
+                Segment::Prefix => {
+                    if tokens.len() != offset as usize {
+                        return Err(fail("the prefix is not at its offset"));
+                    }
+                    tokens.extend_from_slice(prefix);
+                }
+            }
+        }
+        Ok(tokens)
+    }
+
+    /// The single-token label codes of the model hosting `gguf`, checked against the tier's
+    /// `labels`. Upstream H18.
+    #[cfg(not(feature = "pom-opencl"))]
+    fn label_codes(gguf: &str, gpu: usize, labels: &[u32]) -> Result<Vec<String>, GenError> {
+        use llama_engine::tokenize;
+        let (mut codes, mut ids) = (Vec::new(), Vec::new());
+        for c in keryx_verifiable_inference::decision::label_codes() {
+            if ids.len() == labels.len() {
+                break;
+            }
+            if let [id] = tokenize(gguf, gpu, &c, false).map_err(GenError::Failed)?[..] {
+                codes.push(c);
+                ids.push(id as u32);
+            }
+        }
+        if ids != labels {
+            return Err(GenError::Failed("the model's label codes differ from the tier's".into()));
+        }
+        Ok(codes)
+    }
+
+    /// The response trace of a decision prompt, committing to `answer` in place of generated
+    /// tokens. Upstream H18.
+    #[cfg(not(feature = "pom-opencl"))]
+    #[allow(clippy::too_many_arguments)]
+    fn decision_trace(
+        m: &TierManifest,
+        attention: bool,
+        answer: &[u8],
+        tokens: Vec<i32>,
+        ubatch: Vec<u32>,
+        leaves: Vec<[u8; 32]>,
+        seq: Option<Vec<[u8; 32]>>,
+    ) -> Result<ResponseTrace, GenError> {
+        let fail = |s: &str| GenError::Failed(s.to_string());
+        let n_prompt = tokens.len() as u32;
+        let mut record =
+            crate::trace::TraceRecord::new_chain(m, n_prompt, ubatch, leaves, &tokens).ok_or_else(|| fail("incomplete decision trace"))?;
+        record.tokens_root = Some(keryx_verifiable_inference::decision::DecisionAnswer::commitment(answer));
+        let seq = match (attention, seq) {
+            (true, Some(leaves)) => Some(crate::trace::SeqTrace::new(leaves).ok_or_else(|| fail("empty sequence leaves"))?),
+            (true, None) => return Err(fail("no sequence leaves")),
+            (false, _) => None,
+        };
+        Ok(ResponseTrace { record, tokens, seq })
+    }
+
     /// The opening of an audited response (bundle of its pieces), built on the card `gpu` that
-    /// hosts `gguf`. Upstream v0.5.8 `open_trace` (stage-2 branch).
+    /// hosts `gguf`. Upstream H18 `open_trace` (stage-2 branch); `tier` is the trace slot.
     #[allow(clippy::too_many_arguments)]
     pub fn open_trace(
         spec: &ModelSpec,
@@ -678,7 +1328,8 @@ mod engine {
         let index = weight_index(spec, gguf, gpu).ok_or("no possession index")?;
         let m = if attention { TierManifest::for_attn(tier) } else { TierManifest::for_chain(tier) }.ok_or("no stage-2 manifest")?;
         let (_, pctx) = crate::trace::chain_ctx(tier).ok_or("no stage-2 context")?;
-        let bodies = open_pieces(gguf, gpu, &m, &pctx, trace, seed, request_hash, response_txid, index.get())?;
+        let bodies =
+            open_pieces(gguf, gpu, &m, &pctx, trace, seed, request_hash, response_txid, index.get(), crate::trace::decision_ctx(tier))?;
         Ok(crate::trace_seq::bundle(&bodies))
     }
 
@@ -717,18 +1368,29 @@ mod engine {
     /// fixed request on `gpu` and writes the trace to `path`; `replay` traces the same request here,
     /// compares roots/tokens with the file's, then builds and verifies the openings of the FILE's
     /// trace on this card for three seeds (what a different rig would have to do for an audit).
+    /// `tier` is the trace slot. A decision model is asked the fixed self-check decision request.
     pub fn xcard(spec: &ModelSpec, gguf: &str, gpu: usize, tier: u8, mode: &str, path: &str) -> Result<String, String> {
-        use crate::trace::{chain_ctx, verify_chain_opening};
+        use crate::trace::chain_ctx;
         use borsh::BorshDeserialize;
         let t0 = std::time::Instant::now();
         arm_trace(spec, gguf, gpu, tier, true, true)?;
         let mut report = format!("model {} tier {} gpu {} — armed + self-check {:.1}s\n", spec.name, tier, gpu, t0.elapsed().as_secs_f64());
-        let prompt = "Explain in two sentences why the sky is blue, then name one consequence for photography.";
+        let decision = crate::trace::decision_ctx(tier);
+        let (prompt, prompt_len) = if decision.is_some() {
+            let plain = self_check_decision_request().encode();
+            (crate::slm::decision_prompt_text(&plain), plain.len() as u32)
+        } else {
+            let p = "Explain in two sentences why the sky is blue, then name one consequence for photography.";
+            (p.to_string(), p.len() as u32)
+        };
+        let prompt = prompt.as_str();
         let request_hash: [u8; 32] = std::array::from_fn(|i| (i * 8 + 3) as u8);
-        let t = Traced { tier, prompt_len: prompt.len() as u32, request_hash, chain: true, attention: true };
+        let t = Traced { tier, prompt_len, request_hash, chain: true, attention: true };
         let t1 = std::time::Instant::now();
         let g = generate(spec, gguf, gpu, prompt, 96, t).map_err(|e| format!("traced generation: {e:?}"))?;
         let gen_secs = t1.elapsed().as_secs_f64();
+        // The file keeps the answer as a string: the text, or the hex of a decision answer.
+        let answer_text = g.decision.as_deref().map(hex::encode).unwrap_or(g.text);
         let mine = g.trace.ok_or("no trace")?;
         report += &format!(
             "generated: {} prompt + {} generated positions in {:.2}s, root {}, seq root {}\n",
@@ -740,7 +1402,7 @@ mod engine {
         );
         let target = match mode {
             "gen" => {
-                let bytes = borsh::to_vec(&(g.text.clone(), &mine)).map_err(|e| e.to_string())?;
+                let bytes = borsh::to_vec(&(answer_text.clone(), &mine)).map_err(|e| e.to_string())?;
                 std::fs::write(path, &bytes).map_err(|e| format!("write {path}: {e}"))?;
                 report += &format!("wrote {} ({} B compact record)\n", path, bytes.len());
                 mine
@@ -752,7 +1414,7 @@ mod engine {
                     "file trace: root {} | same tokens {} | same text {} | same position leaves {} | same seq leaves {} | same trace root {}\n",
                     hex::encode(theirs.record.trace_root),
                     theirs.tokens == mine.tokens,
-                    text == g.text,
+                    text == answer_text,
                     {
                         let n = theirs.record.n_pos.min(mine.record.n_pos) as u64;
                         match (0..n).find(|&t| theirs.record.leaves_at(t) != mine.record.leaves_at(t)) {
@@ -771,57 +1433,56 @@ mod engine {
         let index = weight_index(spec, gguf, gpu).ok_or("no possession index")?;
         let m = TierManifest::for_attn(tier).ok_or("no attention manifest")?;
         let (_, pctx) = chain_ctx(tier).ok_or("no stage-2 context")?;
-        let ctx = m.chain.ok_or("no stage-2 context")?;
-        let tier_ctx = m.tier_ctx(index.get());
+        m.chain.ok_or("no stage-2 context")?;
         let mut ok = 0;
         for k in 0..3u8 {
             let seed = *blake3::hash(&[k, 0x5e, 0xed]).as_bytes();
             let t2 = std::time::Instant::now();
-            match open_pieces(gguf, gpu, &m, &pctx, &target, &seed, &request_hash, [k; 32], index.get()) {
-                Ok(bodies) => {
-                    let v = verify_chain_opening(&tier_ctx, &ctx, &pctx, &target.record, &seed, &request_hash, &bodies[0], bodies.last().unwrap());
+            // H18: every piece is verified as the node verifies it while `open_pieces` builds it
+            // (the trace opening may come in parts, so there is no single body to re-verify here).
+            match open_pieces_indexed(gguf, gpu, &m, &pctx, &target, &seed, &request_hash, [k; 32], index.get(), decision) {
+                Ok((bodies, attn_at)) => {
                     let sizes: Vec<usize> = bodies.iter().map(Vec::len).collect();
                     report += &format!(
-                        "seed {k}: opening built in {:.2}s ({:.1}x generation), pieces {:?} B, node verify {}\n",
+                        "seed {k}: opening built in {:.2}s ({:.1}x generation), pieces {:?} B, node verify OK\n",
                         t2.elapsed().as_secs_f64(),
                         t2.elapsed().as_secs_f64() / gen_secs.max(0.001),
                         sizes,
-                        match &v {
-                            Ok(()) => "OK".to_string(),
-                            Err(e) => format!("FAIL {e}"),
-                        }
                     );
-                    if v.is_ok() {
-                        // A non-leaf attention opening only commits the next phase.
-                        // Exercise continuation as well before calling replay verified.
-                        if let Some(seq) = &target.seq {
-                            use keryx_verifiable_inference::chain::{verify_attn_phase, AttnStep};
-                            use keryx_verifiable_inference::opening::AttnOpening;
-                            let resp = crate::trace_seq::seq_response_ctx(&target.record, seq);
-                            let mut op = AttnOpening::decode(&bodies[1]).ok_or("malformed attention diagnostic")?;
-                            let mut parent = None;
-                            let mut phases = 0;
-                            loop {
-                                phases += 1;
-                                if phases > 32 { return Err("attention diagnostic exceeds phase bound".into()); }
-                                match verify_attn_phase(&tier_ctx, &ctx, &resp, &seed, &op.path, parent.as_ref(), &op)
-                                    .map_err(|e| format!("diagnostic attention phase {phases}: {e:?}"))? {
-                                    AttnStep::Done => break,
-                                    AttnStep::Next { root, weights, .. } => {
-                                        let child = weights.iter().enumerate().max_by_key(|(_, w)| **w)
-                                            .filter(|(_, w)| **w > 0).ok_or("attention diagnostic has no child")?.0 as u64;
-                                        let mut path = op.path.clone();
-                                        path.push(child);
-                                        let body = open_attention(gguf, gpu, &m, &target, &seed, [k; 32], index.get(), &path, Some(&op.partials))?;
-                                        op = AttnOpening::decode(&body).ok_or("malformed continued attention diagnostic")?;
-                                        parent = Some(root);
-                                    }
-                                }
+                    // A non-leaf attention opening only commits the next phase.
+                    // Exercise continuation as well before calling replay verified.
+                    if let Some(first) = attn_at.and_then(|i| bodies.get(i)) {
+                        use keryx_verifiable_inference::attn_blocks::{child_weights, decode_partials};
+                        use keryx_verifiable_inference::opening::{AttnOpening, CompAttnOpening};
+                        // Partials of a phase body and the values per partial, for either attention kind.
+                        let partials = |b: &[u8]| -> Result<(Vec<u8>, usize), String> {
+                            match crate::trace_dsv41::draw_comp_attn(&m, &target.record, &seed) {
+                                Some(d) => CompAttnOpening::decode(b).map(|op| (op.partials, d.a.head_dim as usize)),
+                                None => crate::trace_seq::draw_attn(&m, &target.record, &seed)
+                                    .and_then(|d| AttnOpening::decode(b).map(|op| (op.partials, d.dv))),
                             }
-                            report += &format!("seed {k}: attention complete after {phases} phase(s)\n");
+                            .ok_or_else(|| "malformed attention diagnostic".to_string())
+                        };
+                        let (mut prev, dv) = partials(first)?;
+                        let mut path: Vec<u64> = Vec::new();
+                        let mut phases = 1;
+                        // Each later phase is checked as the node checks it inside `open_attention`.
+                        while !prev.is_empty() {
+                            phases += 1;
+                            if phases > 32 {
+                                return Err("attention diagnostic exceeds phase bound".into());
+                            }
+                            let weights = decode_partials(&prev, dv).and_then(|p| child_weights(&p)).ok_or("attention diagnostic has no draw weights")?;
+                            let child = weights.iter().enumerate().max_by_key(|(_, w)| **w).filter(|(_, w)| **w > 0)
+                                .ok_or("attention diagnostic has no child")?.0 as u64;
+                            path.push(child);
+                            let body = open_attention(gguf, gpu, &m, &target, &seed, [k; 32], index.get(), &path, Some(&prev))
+                                .map_err(|e| format!("diagnostic attention phase {phases}: {e}"))?;
+                            prev = partials(&body)?.0;
                         }
-                        ok += 1;
+                        report += &format!("seed {k}: attention complete after {phases} phase(s)\n");
                     }
+                    ok += 1;
                 }
                 Err(e) => report += &format!("seed {k}: opening FAILED after {:.2}s: {e}\n", t2.elapsed().as_secs_f64()),
             }
@@ -848,7 +1509,7 @@ mod engine {
         /// Traces `prompt` through the network path ([`generate`]) on GPU 0, checks the node's shape
         /// bound and verifies openings under two seeds; returns the committed prompt tokens.
         fn traced_round_trip(spec: &'static ModelSpec, gguf: &str, tier: u8, prompt: &str) -> Vec<i32> {
-            use crate::trace::{chain_ctx, verify_chain_opening};
+            use crate::trace::chain_ctx;
             let rh: [u8; 32] = std::array::from_fn(|i| (i * 5 + 1) as u8);
             let t = Traced { tier, prompt_len: prompt.len() as u32, request_hash: rh, chain: true, attention: true };
             let g = generate(spec, gguf, 0, prompt, 16, t).unwrap_or_else(|e| panic!("traced answer to {prompt:?}: {e:?}"));
@@ -858,13 +1519,10 @@ mod engine {
             assert!(trace.record.n_prompt >= min, "shape: n_prompt {} < {}", trace.record.n_prompt, min);
             let m = TierManifest::for_attn(tier).expect("attention manifest");
             let (_, pctx) = chain_ctx(tier).expect("stage-2 context");
-            let ctx = m.chain.expect("stage-2 context");
             let index = weight_index(spec, gguf, 0).expect("possession index");
-            let tier_ctx = m.tier_ctx(index.get());
             for seed in [[0x11u8; 32], [0x77u8; 32]] {
-                let bodies = open_pieces(gguf, 0, &m, &pctx, &trace, &seed, &rh, [0u8; 32], index.get()).expect("opening");
-                verify_chain_opening(&tier_ctx, &ctx, &pctx, &trace.record, &seed, &rh, &bodies[0], bodies.last().unwrap())
-                    .expect("opening verifies");
+                // Every piece is verified as the node verifies it while it is built.
+                open_pieces(gguf, 0, &m, &pctx, &trace, &seed, &rh, [0u8; 32], index.get(), None).expect("opening verifies");
             }
             trace.tokens[..trace.record.n_prompt as usize].to_vec()
         }
@@ -877,9 +1535,39 @@ mod engine {
             crate::native_env::export_trace_env();
             let gguf = std::env::var("KERYX_TEST_MODEL_GPU0").expect("set KERYX_TEST_MODEL_GPU0");
             let spec = crate::models::spec_for_gguf(&gguf).expect("registry model");
+            // As upstream's GPU tests: the model's tier in the latest era, then its trace slot.
             let tier = crate::models::pom_tier_index(&spec.model_id, u64::MAX).expect("tiered model");
+            let tier = crate::trace::slot(&spec.model_id, tier).expect("trace slot");
             assert!(llama_engine::ensure_loaded_on(&gguf, 0), "model loads on GPU 0");
             (spec, gguf, tier)
+        }
+
+        /// The decision self-check of a decision model, without then with the attention rule
+        /// (upstream H18 `decision_self_check_on_gpu`; one rule per process: KERYX_TEST_ATTN=1 for
+        /// the attention rule).
+        #[test]
+        #[ignore = "requires one CUDA GPU, libkeryx-llama, and KERYX_TEST_MODEL_GPU0 (a decision-tier GGUF)"]
+        fn decision_self_check_on_gpu() {
+            let (spec, gguf, tier) = setup();
+            let dctx = crate::trace::decision_ctx(tier).expect("decision model");
+            let only = std::env::var("KERYX_TEST_ATTN").ok().map(|v| v == "1");
+            for attention in [false, true].into_iter().filter(|a| only.is_none_or(|o| o == *a)) {
+                let raw = if attention { TierManifest::raw_attn(tier) } else { TierManifest::raw_chain(tier) }.unwrap();
+                llama_engine::trace_configure(&gguf, 0, raw).unwrap();
+                match (attention, TierManifest::for_attn(tier)) {
+                    (true, Some(m)) => {
+                        let c = m.chain.unwrap();
+                        llama_engine::seq_configure(&gguf, 0, &m.seq_layers(), c.n_attn, c.n_recur, c.seq_heads, m.seq_interval()).unwrap();
+                    }
+                    _ => {
+                        llama_engine::seq_configure(&gguf, 0, &[], 0, 0, 0, 0).unwrap();
+                    }
+                }
+                let t0 = std::time::Instant::now();
+                decision_self_check(spec, &gguf, 0, tier, attention, dctx).unwrap_or_else(|e| panic!("attention {attention}: {e}"));
+                eprintln!("decision self-check passed (attention {attention}) in {:.2?}", t0.elapsed());
+            }
+            llama_engine::unload_for_gpu(0);
         }
 
         #[test]
@@ -926,7 +1614,8 @@ mod size_tests {
     #[ignore = "report, run with --ignored --nocapture"]
     fn trace_witness_sizes_per_tier() {
         let n_gen = 2048u64;
-        for tier in 0..5u8 {
+        // H18: the manifests are indexed by trace slot (the H14 tiers, then the traced H18 tiers).
+        for tier in 0..crate::trace::SLOTS as u8 {
             let Some(m) = TierManifest::for_attn(tier) else { continue };
             let c = m.chain.unwrap();
             let n_leaves = m.n_leaves() as u64;
@@ -946,6 +1635,10 @@ mod size_tests {
                 let mut n_seq = 0u64;
                 for [_, kind, _, heads, hd] in m.seq_layers() {
                     let (heads, hd) = (heads as u64, hd as u64);
+                    if kind == 5 {
+                        // H18 compressed rows (DeepSeek-V4.1): not part of this estimate.
+                        continue;
+                    }
                     if kind == 1 || kind == 2 {
                         let row = hd / 32 * 34;
                         let kv = if kind == 2 { 1 } else { 2 };
@@ -960,7 +1653,7 @@ mod size_tests {
                 let compact = n_pos * n_leaves * 32 + n_pos * 4 + n_pos * 4 + n_seq * 32;
                 let full = n_pos * per_pos + seq_bytes;
                 eprintln!(
-                    "tier {tier}: n_embd {n_embd} products {np} layers {} attn {} recur {} | n_prompt {n_prompt} + {n_gen} generated | leaves/pos {n_leaves} | \
+                    "slot {tier}: n_embd {n_embd} products {np} layers {} attn {} recur {} | n_prompt {n_prompt} + {n_gen} generated | leaves/pos {n_leaves} | \
                      leaf bytes/pos {:.2} MB | compact store {:.1} MB | full witness {:.1} GB (positions {:.1} GB + sequence {:.2} GB)",
                     c.n_layers,
                     c.n_attn,
@@ -1031,5 +1724,70 @@ mod record_tests {
         bad[20] ^= 1;
         assert!(decode_record(&bad).is_none(), "a flipped byte fails the blake3 check");
         assert_ne!(patch_set_hash(), [0u8; 32]);
+    }
+}
+
+/// Upstream H18 `llm.rs` tests of the stage-2 opening sent in parts.
+#[cfg(test)]
+mod chain_parts_tests {
+    use super::{chain_parts, verify_chain_parts, SEEDED_OVERHEAD};
+
+    fn stage2_opening(x: &[usize], streams: usize) -> keryx_verifiable_inference::opening::Opening {
+        use keryx_verifiable_inference::opening::{EntryOpening, HcSource, LeafBytes, LinkOpening, Opening, Point, PrefixPoint};
+        Opening {
+            response_txid: [5; 32],
+            points: x.iter().enumerate().map(|(i, &n)| Point { x: vec![i as u8; n], ..Default::default() }).collect(),
+            prefix: Some(PrefixPoint { x: vec![9; 4608], ..Default::default() }),
+            links: (0..x.len())
+                .map(|i| {
+                    (
+                        i as u32,
+                        LinkOpening::HcIn {
+                            layer: EntryOpening::default(),
+                            src: HcSource::Streams(LeafBytes { bytes: vec![1; streams], leaf_path: vec![] }),
+                        },
+                    )
+                })
+                .collect(),
+            experts: vec![None; x.len()],
+            resid: None,
+            roots: Some(([6; 32], [7; 32])),
+        }
+    }
+
+    #[test]
+    fn a_point_over_the_cap_alone_is_sent_in_two_halves() {
+        use keryx_verifiable_inference::opening::{ChainPart, ChunkRange, HALF_LINK, HALF_PRODUCT, MAX_BODY_LEN};
+        let mut o = stage2_opening(&[23_040, 4_608], 81_920);
+        o.points[0].rows = vec![ChunkRange { first_chunk: 0, chunks: vec![7; 21_760], proof: vec![[1; 32]; 33] }];
+        let big = o.encode();
+        let parts = chain_parts(big.clone()).unwrap();
+        assert!(parts.iter().all(|b| b.len() + SEEDED_OVERHEAD <= MAX_BODY_LEN));
+        let halves: Vec<u8> =
+            parts.iter().flat_map(|b| ChainPart::decode(b).unwrap().points).filter(|q| q.index == 0).map(|q| q.half).collect();
+        assert!(halves.contains(&HALF_PRODUCT) && halves.contains(&HALF_LINK));
+        verify_chain_parts(&big, &parts).unwrap();
+        let without_link: Vec<Vec<u8>> =
+            parts.iter().filter(|b| !ChainPart::decode(b).unwrap().points.iter().any(|q| q.half == HALF_LINK)).cloned().collect();
+        assert!(verify_chain_parts(&big, &without_link).is_err());
+    }
+
+    #[test]
+    fn a_stage2_opening_over_the_cap_is_sent_in_parts() {
+        use keryx_verifiable_inference::opening::MAX_BODY_LEN;
+        let small = stage2_opening(&[2_000, 2_000], 16_384).encode();
+        assert_eq!(chain_parts(small.clone()).unwrap(), vec![small]);
+
+        let big = stage2_opening(&[18_432, 4_608], 65_536).encode();
+        assert!(big.len() + SEEDED_OVERHEAD > MAX_BODY_LEN);
+        let parts = chain_parts(big.clone()).unwrap();
+        assert!(parts.len() >= 2);
+        assert!(parts.iter().all(|b| b.len() + SEEDED_OVERHEAD <= MAX_BODY_LEN));
+        verify_chain_parts(&big, &parts).unwrap();
+        assert!(verify_chain_parts(&big, &parts[..1]).is_err());
+        let mut forged = parts.clone();
+        let last = forged[1].len() - 1;
+        forged[1][last] ^= 1;
+        assert!(verify_chain_parts(&big, &forged).is_err());
     }
 }

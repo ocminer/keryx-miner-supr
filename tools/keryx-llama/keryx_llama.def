@@ -34,3 +34,8 @@ EXPORTS
     keryx_llama_seq_configure
     keryx_llama_seq_roots
     keryx_llama_seq_replay
+    keryx_llama_set_full_last
+    keryx_llama_tokenize
+    keryx_llama_decision_rows
+    keryx_llama_last_logits
+    keryx_llama_last_trace

@@ -9,13 +9,13 @@
 #   HOST_CUDA_DIR: host CUDA toolkit mounted at /opt/cuda. Optional for modern (but if
 #   supplied it must be 12.9); required and exactly 12.4 for legacy/Pascal.
 # Offline inference-build prerequisites (override these defaults with environment variables):
-#   KERYX_LLAMA_SRC=/tmp/llama-src-b10015
-#     Clean, exact checkout of https://github.com/ggml-org/llama.cpp tag b10015.
+#   KERYX_LLAMA_SRC=/tmp/llama-src-b12835
+#     Clean, exact checkout of https://github.com/ggml-org/llama.cpp tag b12835.
 #   KERYX_CMAKE_ROOT=/tmp/cmake-3.28.6-linux-x86_64
 #     Extracted portable Kitware CMake tree; bin/cmake must be version >= 3.18.
 #   KERYX_LLAMA_JOBS=16
 # One-time online preparation example:
-#   git clone --depth 1 --branch b10015 https://github.com/ggml-org/llama.cpp /tmp/llama-src-b10015
+#   git clone --depth 1 --branch b12835 https://github.com/ggml-org/llama.cpp /tmp/llama-src-b12835
 #   curl -fsSLO https://github.com/Kitware/CMake/releases/download/v3.28.6/cmake-3.28.6-linux-x86_64.tar.gz
 #   tar -xzf cmake-3.28.6-linux-x86_64.tar.gz -C /tmp
 # Per-line arch overrides (env): BOFF_POM_CUDA_ARCH (walk image) and
@@ -41,13 +41,13 @@ OUT="$REPO/hiveos/$OUTDIR"
 # Resolve a symlinked scratch dir: docker refuses a symlink as a bind-mount source.
 SCRATCH=$(readlink -f "${KERYX_CARGO_CACHE:-${HOME}/.cargo}")
 TGT="target-offline-$SUF"
-LLAMA_TAG=b10015
+LLAMA_TAG=b12835
 LLAMA_SRC="${KERYX_LLAMA_SRC:-/tmp/llama-src-$LLAMA_TAG}"
 CMAKE_ROOT="${KERYX_CMAKE_ROOT:-/tmp/cmake-3.28.6-linux-x86_64}"
 LLAMA_JOBS="${KERYX_LLAMA_JOBS:-16}"
 
 # H15 canonical trace: the engine (tools/keryx-llama/keryx_llama.cpp) links against q8canon leaves that
-# only exist once tools/keryx-llama/patches/*.patch is applied to the pristine b10015 tree. /llama is
+# only exist once tools/keryx-llama/patches/*.patch is applied to the pristine b12835 tree. /llama is
 # mounted read-only in the container, so apply on the host first (same stamp logic as
 # build-keryx-llama.sh; re-applied from a clean checkout whenever the patch set changes).
 PATCH_DIR="$REPO/tools/keryx-llama/patches"

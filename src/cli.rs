@@ -7,49 +7,73 @@ use crate::Error;
 #[clap(
     name = "keryx-miner",
     version,
-    about = "A Keryx high performance GPU miner with OPoI inference\n\nModel tiers (default: AUTO — largest PoM tier that fits this GPU's VRAM = highest tier reward):\n  (default)    auto — largest tier that fits VRAM & is downloaded (8GB->Gemma, 24GB->Qwen3-32B, 32GB->Llama-70B)\n  --light      Gemma-3-4B — any GPU (6GB+)\n  --high       Qwen3-32B — RTX 3090 / 4090 (24GB+)\n  --very-high  Llama-3.3-70B — RTX 5090 / 48GB+\n  --tier <t>   auto | light | default | high | very-high (pins the tier)",
+    about = "A Keryx high performance GPU miner with OPoI inference\n\nModel tiers (default: AUTO — largest PoM tier that fits this GPU's VRAM and is downloaded = highest tier reward).\nFrom H18 — one model per tier:\n  --very-light (t0)  Kev-4B (Q8_0) — 8GB+ VRAM, decision model\n  --light      (t1)  GLiDE-9B (Q8_0) — 12GB+ VRAM, decision model\n  --tier t2          Gemma-4-26B-A4B (IQ4_XS) — 16GB+ VRAM\n  --high       (t3)  Inkling-2-Mini (Q5_K) — 24GB+ VRAM\n  --very-high  (t4)  Qwen3.8-27B-TURBO (Q8_0) — 32GB+ VRAM\n  --ultra      (t5)  Ling-3.2-air (IQ4_XS) — 80GB+ VRAM\n  --very-ultra (t6)  GLM-5.3-Flash (IQ2_XXS) — 96GB+ VRAM\n  --max        (t7)  DeepSeek-V4.1-Flash (IQ2_XXS) — 141GB+ VRAM\n  --tier <t>         auto | t0..t7 (pins the tier)\n\nBefore H18 the current lineup applies (t0 Qwen3.5-9B, t1 GLM-4-9B, t2 Gemma-4-12B, t3 Qwen3.8-27B, t4 Kimi-Linear-48B).",
     term_width = 0
 )]
 pub struct Opt {
     // ── OPoI / Inference ─────────────────────────────────────────────────────
     #[clap(
         long = "very-light",
-        help = "Tier 0 (t0): Qwen3.5-9B-abliterated — smallest tier",
+        help = "Tier 0 (t0): Kev-4B (Q8_0) — 8GB+ VRAM, decision model (before H18: Qwen3.5-9B-abliterated)",
         help_heading = "OPoI / Inference",
-        conflicts_with_all = &["light", "high", "very-high", "tier"]
+        conflicts_with_all = &["light", "high", "very-high", "ultra", "very-ultra", "max", "tier"]
     )]
     pub very_light: bool,
 
     #[clap(
         long = "light",
-        help = "Tier 1 (t1): GLM-4-9B-0414",
+        help = "Tier 1 (t1): GLiDE-9B (Q8_0) — 12GB+ VRAM, decision model (before H18: GLM-4-9B-0414)",
         help_heading = "OPoI / Inference",
-        conflicts_with_all = &["very-light", "high", "very-high"]
+        conflicts_with_all = &["very-light", "high", "very-high", "ultra", "very-ultra", "max", "tier"]
     )]
     pub light: bool,
 
     #[clap(
         long = "high",
-        help = "Tier 3 (t3): Qwen3.8-27B — 24 GB+ VRAM",
+        help = "Tier 3 (t3): Inkling-2-Mini (Q5_K) — 24GB+ VRAM (before H18: Qwen3.8-27B)",
         help_heading = "OPoI / Inference",
-        conflicts_with_all = &["very-light", "light", "very-high"]
+        conflicts_with_all = &["very-light", "light", "very-high", "ultra", "very-ultra", "max", "tier"]
     )]
     pub high: bool,
 
     #[clap(
         long = "very-high",
-        help = "Tier 4 (t4): Kimi-Linear-48B — 32 GB+ VRAM",
+        help = "Tier 4 (t4): Qwen3.8-27B-TURBO (Q8_0) — 32GB+ VRAM (before H18: Kimi-Linear-48B)",
         help_heading = "OPoI / Inference",
-        conflicts_with_all = &["very-light", "light", "high", "tier"]
+        conflicts_with_all = &["very-light", "light", "high", "ultra", "very-ultra", "max", "tier"]
     )]
     pub very_high: bool,
 
     #[clap(
+        long = "ultra",
+        help = "Tier 5 (t5): Ling-3.2-air (IQ4_XS) — 80GB+ VRAM (from H18)",
+        help_heading = "OPoI / Inference",
+        conflicts_with_all = &["very-light", "light", "high", "very-high", "very-ultra", "max", "tier"]
+    )]
+    pub ultra: bool,
+
+    #[clap(
+        long = "very-ultra",
+        help = "Tier 6 (t6): GLM-5.3-Flash (IQ2_XXS) — 96GB+ VRAM (from H18)",
+        help_heading = "OPoI / Inference",
+        conflicts_with_all = &["very-light", "light", "high", "very-high", "ultra", "max", "tier"]
+    )]
+    pub very_ultra: bool,
+
+    #[clap(
+        long = "max",
+        help = "Tier 7 (t7): DeepSeek-V4.1-Flash (IQ2_XXS) — 141GB+ VRAM (from H18)",
+        help_heading = "OPoI / Inference",
+        conflicts_with_all = &["very-light", "light", "high", "very-high", "ultra", "very-ultra", "tier"]
+    )]
+    pub max: bool,
+
+    #[clap(
         long = "tier",
         value_name = "TIER",
-        help = "Model tier: auto | t0 (very-light, Qwen3.5-9B) | t1 (light, GLM-4-9B) | t2 (default, Gemma-4-12B) | t3 (high, Qwen3.8-27B) | t4 (very-high, Kimi-Linear-48B). DEFAULT (no flag) is 'auto' — picks the LARGEST tier that fits the GPU's VRAM (per-process) AND is downloaded = highest tier reward. Pass a name to pin a tier; overrides --very-light/--light/--high/--very-high.",
+        help = "Model tier: auto | t0 (very-light) | t1 (light) | t2 (default) | t3 (high) | t4 (very-high) | t5 (ultra) | t6 (very-ultra) | t7 (max). From H18: t0 Kev-4B, t1 GLiDE-9B, t2 Gemma-4-26B-A4B, t3 Inkling-2-Mini, t4 Qwen3.8-27B-TURBO, t5 Ling-3.2-air, t6 GLM-5.3-Flash, t7 DeepSeek-V4.1-Flash; before H18: t0 Qwen3.5-9B, t1 GLM-4-9B, t2 Gemma-4-12B, t3 Qwen3.8-27B, t4 Kimi-Linear-48B (t5..t7 exist from H18 only). DEFAULT (no flag) is 'auto' — picks the LARGEST tier that fits the GPU's VRAM (per-process) AND is downloaded = highest tier reward. Pass a name to pin a tier; overrides --very-light/--light/--high/--very-high/--ultra/--very-ultra/--max.",
         help_heading = "OPoI / Inference",
-        conflicts_with_all = &["very-light", "light", "high", "very-high"]
+        conflicts_with_all = &["very-light", "light", "high", "very-high", "ultra", "very-ultra", "max"]
     )]
     pub tier: Option<String>,
 
@@ -62,8 +86,11 @@ pub struct Opt {
                 --force-model t3 → tier 3 on GPU3). FORCES the model regardless of VRAM fit (a card \
                 too small OOMs — power-user knob) and bypasses the download-availability check. Fewer \
                 entries than cards → the remaining cards use per-card AUTO best-fit. Overrides --tier / \
-                --light / etc. Names: t0 | very-light = Qwen3.5-9B, t1 | light = GLM-4-9B, \
-                t2 | default = Gemma-4-12B, t3 | high = Qwen3.8-27B, t4 | very-high = Kimi-Linear-48B. \
+                --light / etc. Names: t0 | very-light, t1 | light, t2 | default, t3 | high, \
+                t4 | very-high, t5 | ultra, t6 | very-ultra, t7 | max. From H18: t0 = Kev-4B, \
+                t1 = GLiDE-9B, t2 = Gemma-4-26B-A4B, t3 = Inkling-2-Mini, t4 = Qwen3.8-27B-TURBO, \
+                t5 = Ling-3.2-air, t6 = GLM-5.3-Flash, t7 = DeepSeek-V4.1-Flash; before H18: \
+                t0 = Qwen3.5-9B, t1 = GLM-4-9B, t2 = Gemma-4-12B, t3 = Qwen3.8-27B, t4 = Kimi-Linear-48B. \
                 AMD/OpenCL: PROCESS-WIDE (one resident model per process) — the FIRST entry applies to \
                 ALL cards.",
         help_heading = "OPoI / Inference"
@@ -584,10 +611,30 @@ mod escrow_dir_tests {
             ("--light", "--high"),
             ("--high", "--very-high"),
             ("--very-high", "--tier=auto"),
+            ("--very-high", "--ultra"),
+            ("--ultra", "--very-ultra"),
+            ("--very-ultra", "--max"),
+            ("--very-light", "--max"),
+            ("--light", "--tier=t1"),
+            ("--high", "--tier=t3"),
+            ("--ultra", "--tier=t5"),
+            ("--very-ultra", "--tier=t6"),
+            ("--max", "--tier=auto"),
         ] {
             let r = Opt::command().try_get_matches_from(vec!["keryx-miner", a, b]);
             assert!(r.is_err(), "{a} and {b} must conflict, but clap accepted them together");
         }
+    }
+
+    #[test]
+    fn datacenter_tier_flags() {
+        use clap::Parser;
+        assert!(Opt::try_parse_from(["keryx-miner", "--ultra"]).unwrap().ultra);
+        assert!(Opt::try_parse_from(["keryx-miner", "--very-ultra"]).unwrap().very_ultra);
+        assert!(Opt::try_parse_from(["keryx-miner", "--max"]).unwrap().max);
+        assert!(Opt::try_parse_from(["keryx-miner", "--ultra", "--very-ultra"]).is_err());
+        assert!(Opt::try_parse_from(["keryx-miner", "--very-ultra", "--max"]).is_err());
+        assert_eq!(Opt::try_parse_from(["keryx-miner", "--tier", "t7"]).unwrap().tier.as_deref(), Some("t7"));
     }
 
     #[test]

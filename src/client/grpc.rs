@@ -94,16 +94,22 @@ const MAX_DECOMPRESSED_PROMPT_LEN: u64 = 1 << 20;
 /// the 1 MiB cap. A stream that fails to inflate yields its partial output, else the raw bytes
 /// (upstream v0.6.x). Shared by the solo (gRPC) and pool (stratum) paths.
 pub(crate) fn decode_private_prompt(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(&private_prompt_bytes(bytes)).into_owned()
+}
+
+/// Bytes of an opened private prompt, inflated like [`decode_private_prompt`] (upstream H18:
+/// a decision model's request is binary and must not pass through a lossy UTF-8 decode).
+pub(crate) fn private_prompt_bytes(bytes: &[u8]) -> Vec<u8> {
     use std::io::Read;
     let Some(deflated) = bytes.strip_prefix(&COMPRESSED_PROMPT_MAGIC[..]) else {
-        return String::from_utf8_lossy(bytes).into_owned();
+        return bytes.to_vec();
     };
     let mut inflated = Vec::new();
     let read = flate2::read::DeflateDecoder::new(deflated).take(MAX_DECOMPRESSED_PROMPT_LEN).read_to_end(&mut inflated);
     if read.is_err() && inflated.is_empty() {
-        return String::from_utf8_lossy(deflated).into_owned();
+        return deflated.to_vec();
     }
-    String::from_utf8_lossy(&inflated).into_owned()
+    inflated
 }
 
 /// Internal, full-width identity for an AiRequest. The consensus-facing `request_hash` remains a
@@ -144,6 +150,8 @@ struct QueuedAiRequest {
 /// A finished inference: the text, the trace an H15 private answer commits, the card and time.
 struct Answered {
     text: String,
+    /// Plaintext answer of an H18 decision request, in place of `text` (upstream `Generated::decision`).
+    decision: Option<Vec<u8>>,
     trace: Option<keryx_miner::trace::ResponseTrace>,
     gpu: Option<usize>,
     gen_secs: f64,
@@ -913,7 +921,13 @@ impl KeryxdHandler {
                                 log::debug!("OPoI: ignoring a plaintext AiRequest past the H14 gate (invalid on-chain)");
                                 return None;
                             }
-                            (String::from_utf8_lossy(&req.prompt).into_owned(), req.prompt.len() as u32, None)
+                            // H18: a decision model's request travels as the hex of its plaintext.
+                            let prompt = if keryx_miner::models::is_decision_model(&req.model_id) {
+                                keryx_miner::slm::decision_prompt_text(&req.prompt)
+                            } else {
+                                String::from_utf8_lossy(&req.prompt).into_owned()
+                            };
+                            (prompt, req.prompt.len() as u32, None)
                         };
                         Some((raw, req.model_id, prompt, prompt_len, req.max_tokens as usize, req.inference_reward, private))
                     })
@@ -935,9 +949,13 @@ impl KeryxdHandler {
                 // An unreadable private request runs no inference (its answer is the fixed error
                 // body), so the prompt limits do not apply to it.
                 if private != Some(PrivateRequest::Unreadable) {
+                    // H18: a decision model is asked with max_tokens == 0 (upstream sets no token
+                    // floor here); the fork's admission check keeps its other limits.
+                    let budget =
+                        if keryx_miner::models::is_decision_model(&model_id) { max_tokens.max(1) } else { max_tokens };
                     if let Err(reason) = keryx_miner::slm::validate_inference_request(
                         &prompt,
-                        max_tokens,
+                        budget,
                         keryx_miner::slm::DEFAULT_INFERENCE_DEADLINE_MS,
                     ) {
                         log::warn!("OPoI: rejecting invalid AiRequest: {}", reason);
@@ -1031,7 +1049,11 @@ impl KeryxdHandler {
         };
         match keryx_inference::open_request(req, secret) {
             Ok(opened) => Some((
-                decode_private_prompt(&opened.prompt),
+                if keryx_miner::models::is_decision_model(&req.model_id) {
+                    keryx_miner::slm::decision_prompt_text(&private_prompt_bytes(&opened.prompt))
+                } else {
+                    decode_private_prompt(&opened.prompt)
+                },
                 opened.prompt.len().min(u32::MAX as usize) as u32,
                 Some(PrivateRequest::Opened(opened.response_key.clone())),
             )),
@@ -1153,7 +1175,7 @@ impl KeryxdHandler {
                     keryx_miner::runtime_stats::InferenceKind::SoloRequest,
                     Some(&model_id),
                 );
-                let answered = Answered { text: UNREADABLE_PRIVATE_REQUEST_ANSWER.to_string(), trace: None, gpu: None, gen_secs: 0.0 };
+                let answered = Answered { text: UNREADABLE_PRIVATE_REQUEST_ANSWER.to_string(), decision: None, trace: None, gpu: None, gen_secs: 0.0 };
                 let _ = tx_done.send((Some(answered), attempt));
                 self.inference_rx =
                     Some(InferenceJob { key, request_hash, private, model_id, tier: None, max_tokens: max_tokens as u32, rx: rx_done });
@@ -1214,6 +1236,7 @@ impl KeryxdHandler {
                                 match keryx_miner::slm::try_load_and_run_traced_inference_on(gpu, &model_id, &prompt, max_tokens, t) {
                                     Ok(g) => Some(Answered {
                                         text: g.text,
+                                        decision: g.decision,
                                         trace: g.trace,
                                         gpu: Some(gpu),
                                         gen_secs: started.elapsed().as_secs_f64(),
@@ -1228,7 +1251,7 @@ impl KeryxdHandler {
                                 keryx_miner::slm::try_load_and_run_inference_on(gpu, &model_id, &prompt, max_tokens),
                                 &mut runtime_attempt,
                             )
-                            .map(|text| Answered { text, trace: None, gpu: Some(gpu), gen_secs: started.elapsed().as_secs_f64() }),
+                            .map(|text| Answered { text, decision: None, trace: None, gpu: Some(gpu), gen_secs: started.elapsed().as_secs_f64() }),
                         }
                     }
                     None => {
@@ -1277,7 +1300,9 @@ impl KeryxdHandler {
             self.finish_ai_request(key, false);
             return true;
         };
-        let Answered { text: result, trace, gpu, gen_secs } = answered;
+        let Answered { text: result, decision, trace, gpu, gen_secs } = answered;
+        // H18: a decision model answers with bytes of its own; every other answer is the text.
+        let answer: Vec<u8> = decision.unwrap_or_else(|| result.clone().into_bytes());
         let trace = match (trace, tier) {
             (Some(trace), Some(tier)) => {
                 speeds::note_generation(&model_id, trace.record.n_prompt, trace.record.n_pos.saturating_sub(trace.record.n_prompt), gen_secs);
@@ -1308,7 +1333,14 @@ impl KeryxdHandler {
                         self.finish_ai_request(key, true);
                         return true;
                     }
-                    let plain = keryx_miner::traced::answer_body(&result, trace.as_ref().map(|t| &t.trace));
+                    let plain = match trace.as_ref().filter(|t| t.trace.record.stage == keryx_miner::trace::STAGE_CHAIN) {
+                        Some(t) => {
+                            let ids: Vec<u32> =
+                                t.trace.tokens[t.trace.record.n_prompt as usize..].iter().map(|&v| v as u32).collect();
+                            keryx_verifiable_inference::answer::encode(&answer, &ids)
+                        }
+                        None => answer.clone(),
+                    };
                     keryx_inference::seal_response(response_key, &request_hash, &plain)
                 }
                 PrivateRequest::Unreadable => result.clone().into_bytes(),
@@ -2313,7 +2345,7 @@ impl KeryxdHandler {
         let Some(q) = self.own_request().and_then(|i| self.ai_request_queue.get(i)) else { return 0 };
         let tier = keryx_miner::models::pom_tier_index(&q.model_id, self.last_known_daa).unwrap_or(u8::MAX);
         let (n_prompt, max_tokens) = (q.prompt_len, q.max_tokens as u32);
-        let work = keryx_miner::trace::OPEN_AUDIT_WORK_PASSES * keryx_miner::trace::service_work_daa(tier, n_prompt, max_tokens);
+        let work = keryx_miner::trace::OPEN_AUDIT_WORK_PASSES * keryx_miner::trace::service_work_daa(tier, n_prompt, max_tokens, self.last_known_daa);
         let backlog = keryx_miner::trace::OPENING_BACKLOG_CAP_DAA;
         let phase = keryx_miner::trace::TRACE_SEED_DELAY_DAA
             + keryx_miner::trace::attn_phase_window_daa(tier, max_tokens, n_prompt, n_prompt.saturating_add(max_tokens))
@@ -3078,7 +3110,8 @@ impl KeryxdHandler {
             let seed = keryx_miner::trace::trace_seed(&seed_block, &txid_bytes);
             let audited = keryx_miner::trace::audit_all_active(accepted_daa) || keryx_miner::trace::audited(&seed);
             let attention =
-                keryx_miner::trace::attention_active(accepted_daa) && keryx_miner::trace::TierManifest::for_attn(p.tier).is_some();
+                keryx_miner::trace::attention_active(accepted_daa)
+                    && keryx_miner::trace::slot(&p.model_id, p.tier).and_then(keryx_miner::trace::TierManifest::for_attn).is_some();
             let prompt = if attention { keryx_miner::trace::attn_first_prompt_daa(p.trace.record.n_prompt) } else { 0 };
             let deadline_daa = daa + keryx_miner::trace::opening_window_daa(p.tier, p.max_tokens) + prompt;
             drawn.push((
@@ -3112,7 +3145,7 @@ impl KeryxdHandler {
         for (txid, d) in drawn.iter_mut().filter(|(_, d)| d.audited) {
             let Some(p) = self.pending_traces.get(txid) else { continue };
             let r = &p.trace.record;
-            let work = keryx_miner::trace::service_work_daa(p.tier, r.n_prompt, r.n_pos.saturating_sub(r.n_prompt));
+            let work = keryx_miner::trace::service_work_daa(p.tier, r.n_prompt, r.n_pos.saturating_sub(r.n_prompt), d.accepted_daa);
             d.deadline_daa = keryx_miner::trace::chained_deadline(d.deadline_daa, &open, d.seed_daa, work);
             open.push(d.deadline_daa);
         }
@@ -3132,11 +3165,16 @@ impl KeryxdHandler {
             let Some((block, _, accepted_daa)) = seed_block_after(&self.chain_log, accepted) else { continue };
             let (Some(txid_bytes), Some(block_bytes)) = (hash32(txid), hash32(block)) else { continue };
             let phase = a.path.len();
-            let Some(n) = keryx_miner::trace_seq::attn_children(p.tier, &p.trace.record, &d.seed, &a.path) else { continue };
+            let Some(slot) = keryx_miner::trace::slot(&p.model_id, p.tier) else { continue };
+            let Some(n) =
+                keryx_miner::trace_seq::attn_children(slot, &p.trace.record, &d.seed, &a.path, a.bodies.last().map(Vec::as_slice))
+            else {
+                continue;
+            };
             let Some(weights) = a
                 .bodies
                 .last()
-                .and_then(|b| keryx_miner::trace_seq::attn_child_weights(p.tier, &p.trace.record, &d.seed, b))
+                .and_then(|b| keryx_miner::trace_seq::attn_child_weights(slot, &p.trace.record, &d.seed, b))
                 .filter(|w| w.len() as u64 == n)
             else {
                 warn!("Trace: response {} — no draw weights for attention phase {}", txid, phase + 1);

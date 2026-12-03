@@ -7,7 +7,7 @@
 # is allowed to publish anything.
 #
 # Offline prerequisites (documented in build-offline.sh):
-#   KERYX_LLAMA_SRC   clean llama.cpp b10015 checkout
+#   KERYX_LLAMA_SRC   clean llama.cpp b12835 checkout
 #   KERYX_CMAKE_ROOT  portable CMake >= 3.18 tree
 # Optional overrides:
 #   KERYX_BUILD_IMAGE      build image (default: keryx-build:offline)

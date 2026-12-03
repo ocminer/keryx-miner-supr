@@ -69,7 +69,12 @@ impl AiRequest {
     /// [`parse`] with the optional 0.15.3 extension object.
     pub fn parse_ext(fields: (String, String, String, String, String, u32, String), ext: Option<&serde_json::Value>) -> Result<Self, Error> {
         let (task_id, txid, request_hash, model_hex, prompt_b64, max_tokens, reward) = fields;
-        if !task_id.eq_ignore_ascii_case(&request_hash) || max_tokens == 0 || max_tokens > i32::MAX as u32 {
+        let mut model_id = [0; 32];
+        hex::decode_to_slice(&model_hex, &mut model_id).map_err(|_| "Invalid AI task identifier")?;
+        // H18 (upstream): a decision model (tiers 0/1) is asked with max_tokens == 0 and ONLY so;
+        // every other model needs a positive budget.
+        let decision = keryx_miner::models::is_decision_model(&model_id);
+        if !task_id.eq_ignore_ascii_case(&request_hash) || (max_tokens == 0) != decision || max_tokens > i32::MAX as u32 {
             return Err("Invalid AI task metadata".into());
         }
         for value in [&task_id, &txid, &request_hash, &model_hex] {
@@ -94,7 +99,13 @@ impl AiRequest {
         // path and upstream do (cut at 1 MiB; a broken stream yields its partial output, else the
         // raw bytes; lossy UTF-8). The trace keeps the pool's `prompt_len`, original opened length the
         // node sees, while the engine tokenizes the inflated text.
-        let prompt = crate::client::grpc::decode_private_prompt(&raw);
+        // H18 (upstream): a decision request is not text. Its inflated plaintext bytes travel through
+        // the request queue as hex ([`keryx_miner::slm::decision_prompt_text`]), never lossy UTF-8.
+        let prompt = if decision {
+            keryx_miner::slm::decision_prompt_text(&crate::client::grpc::private_prompt_bytes(&raw))
+        } else {
+            crate::client::grpc::decode_private_prompt(&raw)
+        };
         // The node accepts NUL bytes in a prompt. A traced (H15 network) answer tokenizes the full
         // prompt bytes through the length-aware engine entry point, so it is served. An untraced
         // request (pool chat/probe, pre-H15) goes through llama.cpp's C-string chat template,
@@ -102,8 +113,6 @@ impl AiRequest {
         if trace.is_none() && prompt.contains('\0') {
             return Err("AI prompt contains a NUL byte and the request is untraced (only traced H15 requests can carry one)".into());
         }
-        let mut model_id = [0; 32];
-        hex::decode_to_slice(&model_hex, &mut model_id)?;
         Ok(Self { task_id, request_hash, model_hex, model_id, prompt, max_tokens: max_tokens as usize, trace })
     }
 
@@ -128,7 +137,10 @@ impl AiRequest {
 
     /// The response of a traced answer: the 5 positional params plus `{"trace", "body"}` (hex).
     pub fn response_traced(&self, id: u32, worker: String, result: &str, traced: Option<(&[u8], &[u8])>) -> Result<StratumLine, Error> {
-        if result.is_empty() || result.len() > MAX_PAYLOAD_BYTES {
+        // H18 (upstream): a decision answer has no text; its plaintext travels in the traced body.
+        // Only that case may carry an empty text (upstream allows it for every traced answer).
+        let empty_ok = traced.is_some() && keryx_miner::models::is_decision_model(&self.model_id);
+        if (result.is_empty() && !empty_ok) || result.len() > MAX_PAYLOAD_BYTES {
             return Err("Invalid AI result size".into());
         }
         let mut params: Vec<serde_json::Value> = vec![

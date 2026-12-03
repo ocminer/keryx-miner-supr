@@ -178,6 +178,7 @@ sha2 = "0.10"
 
 [dev-dependencies]
 sha3 = { git = "https://github.com/elichai/hashes", branch = "cSHAKE" }
+keryx-verifiable-inference = { path = "verifiable-inference", features = ["testkit"] }
 
 [workspace]
 members = ["inference", "plugin-api", "plugins/*", "verifiable-inference"]

@@ -587,6 +587,33 @@ fn ensure_safetensors(spec: &ModelSpec) -> Result<(std::path::PathBuf, std::path
 // header AND checks tensor coverage; upstream 8c1d64b.)
 
 fn ensure_gguf(spec: &ModelSpec) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let (tok, gguf) = ensure_body_gguf(spec)?;
+    ensure_companion(spec, &gguf)?;
+    Ok((tok, gguf))
+}
+
+/// Fetches the second weight file of `spec` next to `gguf` when missing, and makes it openable:
+/// a table whose weight root is not the pinned one is refused.
+fn ensure_companion(spec: &ModelSpec, gguf: &std::path::Path) -> Result<()> {
+    let Some(c) = crate::models::companion(spec) else { return Ok(()) };
+    let path = gguf.with_file_name(c.file);
+    if !crate::gguf::is_complete_file(&path) {
+        classic_eprintln!("\n[keryx-miner] Downloading the n-gram tables of '{}' via IPFS. This happens once.\n", spec.name);
+        download_file(&ipfs_url(c.cid), &path)?;
+        if !crate::gguf::is_complete_file(&path) {
+            return Err(anyhow!("n-gram tables of '{}' incomplete at {}", spec.name, path.display()));
+        }
+    }
+    let (body, table) = (gguf.to_str().ok_or_else(|| anyhow!("non-UTF-8 model path"))?, path.to_str().ok_or_else(|| anyhow!("non-UTF-8 table path"))?);
+    let root = crate::trace_dsv41::register_engram(body, table, spec.model_id).map_err(|e| anyhow!("n-gram tables of '{}': {e}", spec.name))?;
+    if root != c.root {
+        return Err(anyhow!("n-gram tables of '{}' at {} do not match their pinned root", spec.name, path.display()));
+    }
+    log::info!("SlmEngine '{}': n-gram tables ready at {}", spec.name, path.display());
+    Ok(())
+}
+
+fn ensure_body_gguf(spec: &ModelSpec) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
     let dir = model_dir(spec);
     let tok = dir.join("tokenizer.json");
     let gguf = dir.join("model.gguf");
@@ -865,7 +892,12 @@ fn load_engine(spec: &'static ModelSpec, device: Device) -> Result<SlmEngine> {
         | ModelFormat::GgufGlm4
         | ModelFormat::GgufQwen35
         | ModelFormat::GgufKimiLinear
-        | ModelFormat::GgufGemma4 => {
+        | ModelFormat::GgufGemma4
+        | ModelFormat::GgufQwen35Moe
+        | ModelFormat::GgufGlm5Next
+        | ModelFormat::GgufDeepseek41
+        | ModelFormat::GgufInkling2Loop
+        | ModelFormat::GgufBailingMoe3 => {
             anyhow::bail!(
                 "model '{}' ({}) is an H4 arch served only by the in-process llama.cpp engine \
                  (libkeryx-llama.so) — candle has no loader for it. Ensure the .so is present/loads.",
@@ -988,6 +1020,34 @@ fn hit_stop_string(tokenizer: &Tokenizer, generated: &[u32], stops: &[&str]) -> 
         Ok(tail) => stops.iter().any(|s| tail.contains(s)),
         Err(_) => false,
     }
+}
+
+/// The answer without the turn-closing marker a model emits before its end-of-generation token
+/// (upstream H18 63a4753, verbatim). Applied to every llama.cpp answer, traced or not.
+pub(crate) fn strip_turn_end(name: &str, mut text: String) -> String {
+    let marker = match name {
+        "inkling-2-mini" => "<|end_message|>",
+        _ => return text,
+    };
+    let kept = text.trim_end().strip_suffix(marker).map(str::len);
+    if let Some(len) = kept {
+        text.truncate(len);
+    }
+    text
+}
+
+/// Text a decision request travels as through the request queue: the hex of its plaintext
+/// (upstream H18 `llm::decision_prompt_text`). Decoded again by the traced decision engine.
+pub fn decision_prompt_text(plain: &[u8]) -> String {
+    hex::encode(plain)
+}
+
+/// Tier of `model_id` in the lineup it belongs to, whatever the era: its H18 tier when it is an
+/// H18 model, else its tier just below the H18 gate. `pom_tier_index(.., u64::MAX)` alone only
+/// knows the H18 lineup since the H18 merge, which would leave every pre-gate model without a tier.
+fn lineup_tier(model_id: &[u8; 32]) -> Option<u8> {
+    crate::models::pom_tier_index(model_id, u64::MAX)
+        .or_else(|| crate::models::pom_tier_index(model_id, crate::pom::h18_activation_daa().saturating_sub(1)))
 }
 
 /// Strip a self-emitted reasoning block that H6 "thinking" models (Qwen3.5, GLM-4, Gemma-4) leak
@@ -2069,7 +2129,12 @@ pub fn prefetch_models(specs: &'static [&'static ModelSpec]) -> Result<()> {
             | ModelFormat::GgufGlm4
             | ModelFormat::GgufQwen35
             | ModelFormat::GgufKimiLinear
-            | ModelFormat::GgufGemma4 => ensure_gguf(spec).map(|_| ()),
+            | ModelFormat::GgufGemma4
+            | ModelFormat::GgufQwen35Moe
+            | ModelFormat::GgufGlm5Next
+            | ModelFormat::GgufDeepseek41
+            | ModelFormat::GgufInkling2Loop
+            | ModelFormat::GgufBailingMoe3 => ensure_gguf(spec).map(|_| ()),
         };
         match result {
             Ok(()) => log::debug!("SlmEngine: '{}' files ready.", spec.name),
@@ -2123,6 +2188,13 @@ fn probe_exact_inference_route(model_id: &[u8; 32], gpu: usize) -> SelfTestOutco
         return SelfTestOutcome::Deferred(DeferredReason::ModelNotRegistered);
     }
     probe_exact_inference_route_with(model_id, gpu, || {
+        // H18: a decision model (tiers 0/1) has no chat turn and is answered traced only (upstream
+        // drops an untraced decision), so there is no plain generation to probe. Its proof is the
+        // traced self-check alone, which answers a fixed decision request and verifies its openings.
+        if crate::models::is_decision_model(model_id) {
+            traced_self_check_on(gpu, model_id)?;
+            return Ok("decision self-check passed".to_string());
+        }
         let text = match try_load_and_run_inference_on(gpu, model_id, "Reply with exactly: OK", SELF_TEST_MAX_TOKENS) {
             Ok(text) => text,
             Err(InferenceError::Failed) => {
@@ -2253,15 +2325,22 @@ pub fn warn_not_ready(what: &str) {
 }
 
 fn traced_self_check_on(gpu: usize, model_id: &[u8; 32]) -> std::result::Result<(), InferenceError> {
-    let Some(tier) = crate::models::pom_tier_index(model_id, u64::MAX) else {
+    let Some(tier) = lineup_tier(model_id) else {
         log::error!("H15 self-test: model {:.8} has no audited tier — not serveable", hex::encode(model_id));
         note_self_test_failure(model_id, gpu, "model has no audited H15 tier".to_string());
+        return Err(InferenceError::Failed);
+    };
+    // H18: the trace manifests are indexed by trace SLOT, not by tier (upstream `trace::slot`).
+    // `crate::traced` takes the slot; `tier` stays the model's tier for the messages below.
+    let Some(slot) = crate::trace::slot(model_id, tier) else {
+        log::error!("H15 self-test: model {:.8} (tier {}) has no trace slot — not serveable", hex::encode(model_id), tier);
+        note_self_test_failure(model_id, gpu, format!("tier {tier} has no trace slot"));
         return Err(InferenceError::Failed);
     };
     #[cfg(any(feature = "pom-cuda", feature = "pom-opencl"))]
     {
         let t0 = std::time::Instant::now();
-        let out = match with_traced_engine(gpu, model_id, |spec, gguf| crate::traced::self_check(spec, gguf, gpu, tier)) {
+        let out = match with_traced_engine(gpu, model_id, |spec, gguf| crate::traced::self_check(spec, gguf, gpu, slot)) {
             Ok(out) => out,
             Err(InferenceError::Failed) => {
                 log::error!(
@@ -2303,7 +2382,7 @@ fn traced_self_check_on(gpu: usize, model_id: &[u8; 32]) -> std::result::Result<
     }
     #[cfg(not(any(feature = "pom-cuda", feature = "pom-opencl")))]
     {
-        let _ = gpu;
+        let _ = (gpu, slot);
         log::error!(
             "H15 self-test: this build's inference engine cannot produce the verifiable trace keryxd 1.6.6 requires for private \
              requests (tier {}) — NOT mining (a tier that cannot be served would only collect strikes). Use the NVIDIA build.",
@@ -2382,6 +2461,11 @@ fn llama_only_format(spec: &ModelSpec) -> bool {
             | ModelFormat::GgufQwen35
             | ModelFormat::GgufKimiLinear
             | ModelFormat::GgufGemma4
+            | ModelFormat::GgufQwen35Moe
+            | ModelFormat::GgufGlm5Next
+            | ModelFormat::GgufDeepseek41
+            | ModelFormat::GgufInkling2Loop
+            | ModelFormat::GgufBailingMoe3
     )
 }
 
@@ -3385,10 +3469,25 @@ pub fn try_load_and_run_traced_inference_on(
     max_tokens: usize,
     traced: crate::traced::Traced,
 ) -> std::result::Result<crate::traced::Generated, InferenceError> {
-    if let Err(reason) = validate_private_inference_request(prompt, max_tokens, DEFAULT_INFERENCE_DEADLINE_MS) {
+    // H18: a decision model (tiers 0/1) is asked with max_tokens == 0 (upstream requires exactly
+    // that at its request parsers); `prompt` is then the hex of the request plaintext
+    // ([`decision_prompt_text`]). Every other admission limit of the fork still applies.
+    let decision = crate::models::is_decision_model(model_id);
+    let budget = if decision { max_tokens.max(1) } else { max_tokens };
+    if let Err(reason) = validate_private_inference_request(prompt, budget, DEFAULT_INFERENCE_DEADLINE_MS) {
         log::warn!("Trace: rejected private request for GPU {}: {}", gpu, reason);
         return Err(InferenceError::Failed);
     }
+    // H18 (upstream `load_and_run_traced_inference`): the trace engine works on the trace SLOT of
+    // the (model, tier) pair, not on the tier. Callers pass the request's TIER; it is mapped here,
+    // once, so `crate::traced` must use `Traced::tier` as the slot and never map it again.
+    // Upstream answers a tier without a slot untraced; this fork never answers a private request
+    // untraced (an untraced private body is invalid past the transition window), so it is refused.
+    let Some(slot) = crate::trace::slot(model_id, traced.tier) else {
+        log::warn!("Trace: tier {} of model {:.8} has no trace slot — private request refused", traced.tier, hex::encode(model_id));
+        return Err(InferenceError::Failed);
+    };
+    let traced = crate::traced::Traced { tier: slot, ..traced };
     #[cfg(any(feature = "pom-cuda", feature = "pom-opencl"))]
     {
         let t0 = std::time::Instant::now();
@@ -3396,7 +3495,8 @@ pub fn try_load_and_run_traced_inference_on(
         match out {
             Ok(g) => {
                 let secs = t0.elapsed().as_secs_f64();
-                if secs > 0.0 {
+                // A decision answer has no text: it must not enter the card's tokens/s ranking as 0.
+                if secs > 0.0 && !decision {
                     record_card_toks(gpu, g.text.split_whitespace().count() as f64 / secs);
                 }
                 record_serveable_on(model_id, gpu);
@@ -3445,7 +3545,8 @@ pub fn trace_xcard_diagnostic(model_name: &str, mode: &str, path: &str) -> i32 {
             log::error!("trace xcard: cannot load '{}' from {} on GPU 0", spec.name, gguf);
             return 2;
         }
-        let Some(tier) = crate::models::pom_tier_index(&spec.model_id, u64::MAX) else { return 2 };
+        // H18: `crate::traced` takes the trace slot of the model's tier.
+        let Some(tier) = lineup_tier(&spec.model_id).and_then(|t| crate::trace::slot(&spec.model_id, t)) else { return 2 };
         match crate::traced::xcard(spec, &gguf, 0, tier, mode, path) {
             Ok(r) => {
                 for line in r.lines() {
@@ -3470,10 +3571,16 @@ pub fn trace_xcard_diagnostic(model_name: &str, mode: &str, path: &str) -> i32 {
 pub fn try_open_trace_on(gpu: usize, model_id: &[u8; 32], job: OpenJob<'_>) -> std::result::Result<Vec<u8>, InferenceError> {
     #[cfg(any(feature = "pom-cuda", feature = "pom-opencl"))]
     {
+        // H18 (upstream `open_trace` / `open_attention_phase`): `job.tier` is the response's TIER;
+        // the trace engine takes its SLOT. Mapped here, once (see the traced answer entry point).
+        let Some(slot) = crate::trace::slot(model_id, job.tier) else {
+            log::warn!("Trace: tier {} of model {:.8} has no trace slot — nothing to open", job.tier, hex::encode(model_id));
+            return Err(InferenceError::Failed);
+        };
         let out = with_traced_engine(gpu, model_id, |spec, gguf| match &job.phase {
-            None => crate::traced::open_trace(spec, gguf, gpu, job.tier, job.trace, &job.seed, job.response_txid, &job.request_hash),
+            None => crate::traced::open_trace(spec, gguf, gpu, slot, job.trace, &job.seed, job.response_txid, &job.request_hash),
             Some((path, prev)) => {
-                crate::traced::open_attention_phase(spec, gguf, gpu, job.tier, job.trace, &job.seed, job.response_txid, path, prev)
+                crate::traced::open_attention_phase(spec, gguf, gpu, slot, job.trace, &job.seed, job.response_txid, path, prev)
             }
         })?;
         out.map_err(|e| {
@@ -3502,6 +3609,12 @@ pub fn try_load_and_run_inference_on(
     }
     if !inference_card_allowed(gpu) {
         log::warn!("OPoI: refusing inference on excluded GPU {}", gpu);
+        return Err(InferenceError::Failed);
+    }
+    // H18 (upstream `run_decision_request`): a decision model has no chat turn and is answered
+    // traced only. Refused before any engine runs, so it never counts as an engine failure.
+    if crate::models::is_decision_model(model_id) {
+        log::warn!("OPoI: model {:.8} is a decision model, answered traced only — untraced request dropped", hex::encode(model_id));
         return Err(InferenceError::Failed);
     }
     if let Err(reason) = validate_inference_request(prompt, max_tokens, DEFAULT_INFERENCE_DEADLINE_MS) {
@@ -3607,7 +3720,7 @@ pub fn try_load_and_run_inference_on(
                     log::warn!(
                         "SlmEngine: in-process llama load failed on GPU {} — trying configured llama-server fallback. \
                          Most often this is too little free VRAM for '{}' (another process on the card, or a tier \
-                         too large for it): pin a smaller tier with --tier <very-light|light|default|high>.",
+                         too large for it): pin a smaller tier with --tier <t0..t7>.",
                         gpu, spec.name
                     );
                 }
@@ -3633,7 +3746,7 @@ pub fn try_load_and_run_inference_on(
                     if secs > 0.0 {
                         record_card_toks(gpu, text.split_whitespace().count() as f64 / secs);
                     }
-                    let clean = strip_think_tags(&text);
+                    let clean = strip_turn_end(spec.name, strip_think_tags(&text));
                     if !clean.trim().is_empty() {
                         // Record proof only after post-processing. A response consisting solely of a
                         // truncated <think> block is not an answer and must never enable ai:cap.
@@ -3730,7 +3843,7 @@ pub fn try_load_and_run_inference_on(
                     return Err(InferenceError::Failed);
                 }
                 if let Ok(text) = generated {
-                    let clean = strip_think_tags(&text);
+                    let clean = strip_turn_end(spec.name, strip_think_tags(&text));
                     if !clean.trim().is_empty() {
                         record_serveable_on(model_id, gpu);
                         mark_model_available(model_id, "llama_vk_generation_success");
@@ -3776,7 +3889,7 @@ pub fn try_load_and_run_inference_on(
             }
             if crate::llama_vulkan::available_for(&gguf, gpu) {
                 if let Some(text) = crate::llama_vulkan::generate_for(&gguf, gpu, prompt, max_tokens) {
-                    let clean = strip_think_tags(&text);
+                    let clean = strip_turn_end(spec.name, strip_think_tags(&text));
                     if !clean.trim().is_empty() {
                         #[cfg(all(feature = "pom-opencl", any(unix, windows)))]
                         if !crate::llama_vulkan::vulkan_server_ggml_device()
@@ -4279,5 +4392,34 @@ mod not_ready_warning_tests {
         // With nothing staged the reason names the staging state, never "valid model files".
         let r = super::not_ready_reason();
         assert!(!r.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod h18_tests {
+    use super::*;
+
+    /// Upstream H18 test (63a4753), verbatim.
+    #[test]
+    fn inkling_turn_end_is_stripped() {
+        assert_eq!(strip_turn_end("inkling-2-mini", "Salut !<|end_message|>".into()), "Salut !");
+        assert_eq!(strip_turn_end("inkling-2-mini", "a <|end_message|> b".into()), "a <|end_message|> b");
+        assert_eq!(strip_turn_end("gemma-4-26b-a4b", "x<|end_message|>".into()), "x<|end_message|>");
+    }
+
+    #[test]
+    fn a_decision_prompt_travels_as_hex() {
+        assert_eq!(decision_prompt_text(&[0x00, 0xff, b'K']), "00ff4b");
+        // Admission never sees a NUL or invalid UTF-8 from a decision plaintext.
+        assert!(validate_private_inference_request(&decision_prompt_text(&[0, 0xff]), 1, 0).is_ok());
+    }
+
+    /// Every lineup model has a tier whatever the era, and every H18 tier a trace slot.
+    #[test]
+    fn lineup_models_keep_a_tier_and_h18_tiers_a_slot() {
+        for (tier, m) in crate::models::H18_LINEUP.iter().enumerate() {
+            assert_eq!(lineup_tier(&m.model_id), Some(tier as u8), "{}", m.name);
+            assert!(crate::trace::slot(&m.model_id, tier as u8).is_some(), "{}", m.name);
+        }
     }
 }

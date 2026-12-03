@@ -442,7 +442,7 @@ pub const TESTNET_POM_V3_ACTIVATION_DAA: u64 = 1;
 pub const TESTNET_H10_ACTIVATION_DAA: u64 = 1;
 pub const TESTNET_H14_ACTIVATION_DAA: u64 = 1;
 pub const TESTNET_REWARD_ROUTING_ACTIVATION_DAA: u64 = 0;
-pub const TESTNET_H15_ACTIVATION_DAA: u64 = 3_500;
+pub const TESTNET_H15_ACTIVATION_DAA: u64 = 1;
 
 /// True when `KERYX_TESTNET` is set to 1/true/yes: gate fns fall back to the testnet table.
 pub fn testnet_gates() -> bool {
@@ -529,8 +529,12 @@ pub fn pom_v5_activation_daa() -> u64 {
 /// H16 mainnet gate. MUST match the node's `pad_margin_activation`.
 /// keryx-node v1.6.7 / upstream miner d80f3e0.
 pub const POM_H16_ACTIVATION_DAA: u64 = 147_000_000;
-/// H16 testnet gate. MUST match node v1.6.7's TESTNET_H16_ACTIVATION_DAA.
-pub const TESTNET_H16_ACTIVATION_DAA: u64 = 180_000;
+/// H16 testnet gate. MUST equal the node's `TESTNET_H16_ACTIVATION_DAA` (from genesis since H18).
+pub const TESTNET_H16_ACTIVATION_DAA: u64 = 1;
+/// Mainnet H18 gate. MUST equal the node's `H18_ACTIVATION_DAA`.
+pub const H18_ACTIVATION_DAA: u64 = 171_205_000;
+/// Testnet H18 gate. MUST equal the node's `TESTNET_H18_ACTIVATION_DAA`.
+pub const TESTNET_H18_ACTIVATION_DAA: u64 = 3_000;
 
 /// Node `pad_margin_activation`: switch to the H16 context-pad sizes using each
 /// job's DAA, not wall time or a one-way process-wide activation flag. An explicit
@@ -539,6 +543,14 @@ pub const TESTNET_H16_ACTIVATION_DAA: u64 = 180_000;
 pub fn pad_margin_activation_daa() -> u64 {
     static G: OnceLock<u64> = OnceLock::new();
     *G.get_or_init(|| gate("KERYX_PAD_MARGIN_ACTIVATION_DAA", POM_H16_ACTIVATION_DAA, TESTNET_H16_ACTIVATION_DAA))
+}
+
+/// H18 lineup gate: the tier models of `models::pom_model_for_tier` and their per-tier rules.
+/// MUST equal the node's `h18_activation`; `u64::MAX` until it is scheduled. Like every gate of
+/// this table it follows `KERYX_TESTNET` and an explicit `KERYX_H18_ACTIVATION_DAA` (staging only).
+pub fn h18_activation_daa() -> u64 {
+    static G: OnceLock<u64> = OnceLock::new();
+    *G.get_or_init(|| gate("KERYX_H18_ACTIVATION_DAA", H18_ACTIVATION_DAA, TESTNET_H18_ACTIVATION_DAA))
 }
 
 /// Block-task gate: headers carry `task_root`. MUST equal the node's `block_task_activation`.
@@ -966,18 +978,20 @@ fn available_disk_bytes(_dir: &std::path::Path) -> Option<u64> {
     None // Windows/other: no `df`; skip the pre-check (a real ENOSPC still surfaces at write time).
 }
 
-/// Remove `pom-tree-<pid>.bin` files in `dir` left by miner processes that are no longer running.
+/// Remove `<stem>-<pid>.bin` files (`pom-tree-<pid>.bin` for the model tree) in `dir` left by miner
+/// processes that are no longer running.
 /// A clean exit deletes the tree via `Drop`, but a `kill -9` / crash / ENOSPC skips that, leaving
 /// ~5 GB orphans that accumulate across restarts. This sweeps only DEAD-pid files (own pid + any
 /// live pid are kept), so it is safe to run while other miners share the dir.
-fn sweep_dead_pom_trees(dir: &std::path::Path) {
+fn sweep_dead_pom_trees(dir: &std::path::Path, stem: &str) {
+    let prefix = format!("{stem}-");
     let me = std::process::id();
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for ent in rd.flatten() {
         let name = ent.file_name();
         let Some(name) = name.to_str() else { continue };
         let Some(pid) =
-            name.strip_prefix("pom-tree-").and_then(|s| s.strip_suffix(".bin")).and_then(|s| s.parse::<u32>().ok())
+            name.strip_prefix(prefix.as_str()).and_then(|s| s.strip_suffix(".bin")).and_then(|s| s.parse::<u32>().ok())
         else {
             continue;
         };
@@ -990,22 +1004,51 @@ fn sweep_dead_pom_trees(dir: &std::path::Path) {
     }
 }
 
+/// Indexes of the second weight files a manifest commits by root (n-gram tables).
+static TABLE_INDEXES: Mutex<Vec<Arc<WeightIndex>>> = Mutex::new(Vec::new());
+
+/// Makes `index` available to the openings that name its root.
+pub fn register_table_index(index: Arc<WeightIndex>) {
+    let mut t = TABLE_INDEXES.lock().unwrap_or_else(|e| e.into_inner());
+    if !t.iter().any(|i| i.r_t == index.r_t) {
+        t.push(index);
+    }
+}
+
+/// The registered index of root `r_t`.
+pub fn table_index(r_t: &[u8; 32]) -> Option<Arc<WeightIndex>> {
+    TABLE_INDEXES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|i| &i.r_t == r_t).cloned()
+}
+
 impl WeightIndex {
     /// Build from a GGUF on disk (CPU dtoh of each tensor). The bytes are candle's exact quantized
     /// bytes — the same the miner serves in VRAM and the builder pinned in `R_T`. The Merkle tree
     /// is streamed to a temp file next to the GGUF (disk, never tmpfs) so big tiers don't OOM.
     pub fn build_from_gguf(path: &str, model_id: [u8; 32]) -> candle_core::Result<Self> {
+        Self::build_from_gguf_named(path, model_id, "pom-tree.bin")
+    }
+
+    /// `build_from_gguf` with the shared tree kept as `tree_name` next to the GGUF, for a second
+    /// weight file in the model's directory. Its sidecar, build lock and private fallback take the
+    /// same stem (`engram-tree.bin` -> `engram-tree.meta`, `engram-tree.lock`,
+    /// `engram-tree-<pid>.bin`), so the model's own `pom-tree.*` files are never touched.
+    pub fn build_from_gguf_named(path: &str, model_id: [u8; 32], tree_name: &str) -> candle_core::Result<Self> {
+        let primary = tree_name == "pom-tree.bin";
+        if !primary && (tree_name.starts_with("pom-tree") || !tree_name.ends_with(".bin")) {
+            return Err(candle_core::Error::Msg(format!("PoM: tree name {tree_name} would clash with the primary tree")));
+        }
+        let stem = tree_name.strip_suffix(".bin").unwrap_or(tree_name);
         // NOTE: building an index must NOT record a process-wide mining model identity. On a mixed
         // rig several indices are built (per-card tiers, era prebuilds, trace openings); the last
         // build used to overwrite the PoM v5 pad model of every card on the SHARED index, so all
         // of their shares were rejected (BadTilePath). The identity is recorded together with the
         // index it belongs to: `set_index` (shared) / `set_index_for` (per device).
         let dir = std::path::Path::new(path).parent().unwrap_or_else(|| std::path::Path::new("."));
-        let cache_path = dir.join("pom-tree.bin");
-        let meta_path = dir.join("pom-tree.meta");
-        let lock_path = dir.join("pom-tree.lock");
+        let cache_path = dir.join(tree_name);
+        let meta_path = dir.join(format!("{stem}.meta"));
+        let lock_path = dir.join(format!("{stem}.lock"));
         // Sweep pre-0.6.5.3 per-PID orphans (~5 GB each); the shared cache below has no PID in its name.
-        sweep_dead_pom_trees(dir);
+        sweep_dead_pom_trees(dir, stem);
 
         // FAST PATH: a valid shared cache already exists (built by another per-GPU process, or a
         // previous run). Reuse it read-only — ONE physical copy shared via the OS page cache across
@@ -1036,7 +1079,7 @@ impl WeightIndex {
                     log::info!(
                         "PoM: building shared possession tree (first GPU to reach PoM) — this can take a while…"
                     );
-                    let tmp = dir.join("pom-tree.bin.building");
+                    let tmp = dir.join(format!("{tree_name}.building"));
                     let out = match Self::build_tree_to(path, tmp.clone(), true) {
                         Ok((mut idx, table)) => {
                             match std::fs::rename(&tmp, &cache_path) {
@@ -1070,14 +1113,14 @@ impl WeightIndex {
                     }
                     if Instant::now() >= deadline {
                         log::warn!("PoM: shared tree not ready in time — building a private per-process tree.");
-                        let tp = dir.join(format!("pom-tree-{}.bin", std::process::id()));
+                        let tp = dir.join(format!("{stem}-{}.bin", std::process::id()));
                         return Self::build_tree_to(path, tp, false).map(|(idx, _)| idx);
                     }
                     std::thread::sleep(Duration::from_millis(750));
                 }
                 Err(e) => {
                     log::warn!("PoM: cannot create tree lock ({e}) — building a private per-process tree.");
-                    let tp = dir.join(format!("pom-tree-{}.bin", std::process::id()));
+                    let tp = dir.join(format!("{stem}-{}.bin", std::process::id()));
                     return Self::build_tree_to(path, tp, false).map(|(idx, _)| idx);
                 }
             }
@@ -1940,7 +1983,61 @@ mod tests {
         // Node TESTNET_PARAMS mirror (consensus/core/src/config/params.rs).
         assert_eq!((TESTNET_H10_ACTIVATION_DAA, TESTNET_H14_ACTIVATION_DAA), (1, 1));
         assert_eq!((TESTNET_POM_ACTIVATION_DAA, TESTNET_POM_LEVEL_ACTIVATION_DAA, TESTNET_POM_V3_ACTIVATION_DAA), (1, 1, 1));
-        assert_eq!((TESTNET_REWARD_ROUTING_ACTIVATION_DAA, TESTNET_H15_ACTIVATION_DAA), (0, 3_500));
+        assert_eq!((TESTNET_REWARD_ROUTING_ACTIVATION_DAA, TESTNET_H15_ACTIVATION_DAA), (0, 1));
+        assert_eq!(TESTNET_H16_ACTIVATION_DAA, 1);
+        assert!(TESTNET_H16_ACTIVATION_DAA >= TESTNET_H15_ACTIVATION_DAA);
+        assert_eq!(TESTNET_H18_ACTIVATION_DAA, 3_000);
+    }
+
+    /// H18 gate — mirror of the node's `H18_ACTIVATION_DAA`; no env override in the test process.
+    #[test]
+    fn h18_gate_matches_the_node() {
+        assert_eq!(H18_ACTIVATION_DAA, 171_205_000);
+        assert_eq!(h18_activation_daa(), H18_ACTIVATION_DAA);
+        assert!(H18_ACTIVATION_DAA > POM_H16_ACTIVATION_DAA);
+    }
+
+    /// A GGUF v3 file holding one F32 tensor `name` of `values`.
+    fn tiny_gguf(path: &std::path::Path, name: &str, values: &[f32]) {
+        let mut b = Vec::new();
+        b.extend(0x4655_4747u32.to_le_bytes());
+        b.extend(3u32.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend((name.len() as u64).to_le_bytes());
+        b.extend(name.as_bytes());
+        b.extend(1u32.to_le_bytes());
+        b.extend((values.len() as u64).to_le_bytes());
+        b.extend(0u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        while b.len() % 32 != 0 {
+            b.push(0);
+        }
+        b.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+        std::fs::write(path, b).unwrap();
+    }
+
+    /// Upstream 6c1f421, on this tree's cache layout (`<stem>.meta` sidecar instead of `.json`).
+    #[test]
+    fn a_named_tree_leaves_the_primary_tree_of_its_directory_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (body, table) = (dir.path().join("model.gguf"), dir.path().join("table.gguf"));
+        let vals = |seed: f32| (0..1024).map(|i| seed + i as f32).collect::<Vec<f32>>();
+        tiny_gguf(&body, "blk.0.w", &vals(1.0));
+        tiny_gguf(&table, "per_layer_token_embd.weight", &vals(7.0));
+        let root_of = |v: &[f32]| merkle_root(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>().chunks(32).map(blake).collect::<Vec<_>>());
+        let a = WeightIndex::build_from_gguf(body.to_str().unwrap(), [1; 32]).unwrap();
+        assert_eq!(a.r_t, root_of(&vals(1.0)));
+        let primary = std::fs::read(dir.path().join("pom-tree.bin")).unwrap();
+        let primary_meta = std::fs::read(dir.path().join("pom-tree.meta")).unwrap();
+        let b = WeightIndex::build_from_gguf_named(table.to_str().unwrap(), [2; 32], "engram-tree.bin").unwrap();
+        assert_eq!(b.r_t, root_of(&vals(7.0)));
+        assert!(dir.path().join("engram-tree.bin").exists() && dir.path().join("engram-tree.meta").exists());
+        assert_eq!(std::fs::read(dir.path().join("pom-tree.bin")).unwrap(), primary);
+        assert_eq!(std::fs::read(dir.path().join("pom-tree.meta")).unwrap(), primary_meta);
+        assert_eq!(WeightIndex::build_from_gguf(body.to_str().unwrap(), [1; 32]).unwrap().r_t, a.r_t);
+        assert_eq!(WeightIndex::build_from_gguf_named(table.to_str().unwrap(), [2; 32], "engram-tree.bin").unwrap().r_t, b.r_t);
+        assert!(WeightIndex::build_from_gguf_named(table.to_str().unwrap(), [2; 32], "pom-tree-x.bin").is_err());
     }
 
     #[test]
