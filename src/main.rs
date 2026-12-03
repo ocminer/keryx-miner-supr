@@ -1474,13 +1474,30 @@ async fn run() -> Result<(), Error> {
     // tier 3 = Qwen3.8-27B) — matching `Tier::pom_spec()`. The per-block truth is the job DAA: a
     // CUDA card hot-swaps its tier model at the crossing (pom_gpu::advance_era_model_if_due).
     let lineup_daa = keryx_miner::models::staging_daa();
-    if keryx_miner::models::stage_post_h14() {
-        info!("H14: staging the post-gate lineup (tier 3 = Qwen3.8-27B).");
+    if keryx_miner::models::stage_post_h18() {
+        info!("H18: staging the H18 lineup (eight tiers, t0 Kev-4B .. t7 DeepSeek-V4.1-Flash); every job is still mined by its own DAA.");
+    } else if keryx_miner::models::stage_post_h14() {
+        let h18 = keryx_miner::pom::h18_activation_daa();
+        if h18 != u64::MAX {
+            info!(
+                "H18: staging the current lineup; every card switches to its H18 model in place at DAA {} \
+                 (prefetched in the background, no restart needed on NVIDIA).",
+                h18
+            );
+        } else {
+            info!("H14: staging the post-gate lineup (tier 3 = Qwen3.8-27B).");
+        }
     } else {
         info!(
             "H14: staging the pre-gate lineup; tier-3 cards switch to Qwen3.8-27B in place at DAA {} \
              (prefetched in the background, no restart needed on NVIDIA).",
             keryx_miner::pom::private_inference_activation_daa()
+        );
+    }
+    if keryx_miner::pom::h18_activation_daa() != keryx_miner::pom::H18_ACTIVATION_DAA && std::env::var_os("KERYX_H18_ACTIVATION_DAA").is_some() {
+        warn!(
+            "PoM: H18 GATE OVERRIDDEN to DAA {} via KERYX_H18_ACTIVATION_DAA — staging/testing ONLY, never on mainnet!",
+            keryx_miner::pom::h18_activation_daa()
         );
     }
     if keryx_miner::pom::is_h14_activation_overridden() {

@@ -907,7 +907,32 @@ fn pom_tree_mtime_secs(md: &std::fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+/// Name of this machine as written into a build lock (the model directory is often a network share,
+/// so a pid alone does not identify the builder).
+fn pom_tree_lock_host() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty() && !h.contains(char::is_whitespace))
+        .unwrap_or_else(|| "-".to_string())
+}
+
+/// Whether the lock text `"<pid> <host>"` names a builder on THIS machine that no longer runs.
+/// Locks without a host (older versions), from other machines or on systems without `/proc` are
+/// never judged here; they fall back to the age rule.
+fn pom_tree_lock_owner_is_dead(text: &str, this_host: &str, proc_root: &std::path::Path) -> bool {
+    let mut it = text.split_whitespace();
+    let (Some(pid), Some(host), None) = (it.next(), it.next(), it.next()) else { return false };
+    let Ok(pid) = pid.parse::<u32>() else { return false };
+    this_host != "-" && host == this_host && proc_root.join("self").exists() && !proc_root.join(pid.to_string()).exists()
+}
+
 fn pom_tree_lock_is_stale(lock_path: &std::path::Path) -> bool {
+    if let Ok(text) = std::fs::read_to_string(lock_path) {
+        if pom_tree_lock_owner_is_dead(&text, &pom_tree_lock_host(), std::path::Path::new("/proc")) {
+            return true;
+        }
+    }
     std::fs::metadata(lock_path)
         .ok()
         .and_then(|md| md.modified().ok())
@@ -1075,7 +1100,7 @@ impl WeightIndex {
             }
             match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
                 Ok(mut lock) => {
-                    let _ = writeln!(lock, "{}", std::process::id());
+                    let _ = writeln!(lock, "{} {}", std::process::id(), pom_tree_lock_host());
                     log::info!(
                         "PoM: building shared possession tree (first GPU to reach PoM) — this can take a while…"
                     );
@@ -2445,5 +2470,28 @@ mod tests {
         assert!(super::is_h10_seed_era(super::POM_H10_SEED_ACTIVATION_DAA));
         assert!(!super::is_h10_seed_era(super::POM_H10_SEED_ACTIVATION_DAA - 1));
         assert_eq!(super::POM_H10_SEED_ACTIVATION_DAA, 87_360_000, "H10 gate must equal the node's");
+    }
+}
+
+#[cfg(test)]
+mod tree_lock_owner_tests {
+    use super::pom_tree_lock_owner_is_dead;
+
+    /// A lock is taken over at once only when its builder ran on this machine and is gone.
+    #[test]
+    fn only_a_dead_builder_on_this_host_makes_the_lock_stale() {
+        let dir = std::env::temp_dir().join(format!("keryx-lock-owner-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("self")).unwrap();
+        std::fs::create_dir_all(dir.join("100")).unwrap();
+        assert!(pom_tree_lock_owner_is_dead("200 rig-a\n", "rig-a", &dir));
+        assert!(!pom_tree_lock_owner_is_dead("100 rig-a\n", "rig-a", &dir), "builder still runs");
+        assert!(!pom_tree_lock_owner_is_dead("200 rig-b\n", "rig-a", &dir), "other machine");
+        assert!(!pom_tree_lock_owner_is_dead("200\n", "rig-a", &dir), "old lock format");
+        assert!(!pom_tree_lock_owner_is_dead("x rig-a\n", "rig-a", &dir));
+        assert!(!pom_tree_lock_owner_is_dead("200 rig-a extra\n", "rig-a", &dir));
+        assert!(!pom_tree_lock_owner_is_dead("200 -\n", "-", &dir), "unknown host name");
+        let no_proc = dir.join("missing");
+        assert!(!pom_tree_lock_owner_is_dead("200 rig-a\n", "rig-a", &no_proc), "no process table");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

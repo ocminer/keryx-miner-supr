@@ -38,7 +38,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: |
-            /tmp/llama-src-b10015
+            /tmp/llama-src-b12835
             /tmp/llama-metal-build
           key: ${{ runner.os }}-metal-llama-${{ hashFiles('hiveos/build-keryx-llama-macos.sh', 'tools/keryx-llama/keryx_llama.cpp') }}
 
