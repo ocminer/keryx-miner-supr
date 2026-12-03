@@ -765,11 +765,12 @@ pub fn note_h18_gate_seen() {
 /// The H18 models of t3 and above need engine work that is not done for AMD yet.
 pub const AMD_H18_MAX_TIER: Tier = Tier::Default;
 
-/// VRAM an AMD card needs for H18 t2. The Vulkan trace context keeps the whole attention cache
-/// of the sliding-window layers for audits (about 3.7 GB at the tier's 32k context) beside the
-/// 13.2 GB model: 17.9 GB were in use while a 24 GB card answered a request. A 16 GB card cannot
-/// allocate that context and mines t1 instead.
-pub const AMD_H18_T2_MIN_VRAM_MB: u64 = 19_000;
+/// VRAM an AMD card needs for H18 t2: a card sold as 16 GB (they report 16.3 GB). Measured on
+/// such a card: 15.2 GB in use while mining (13.2 GB model, 1 GB context pad), 14.7 GB while
+/// answering a request - the cache rows audits need are read in slices
+/// (`vulkan_trace_seq::KvSink`), so the sliding-window layers keep only their window. A card
+/// below this mines t1.
+pub const AMD_H18_T2_MIN_VRAM_MB: u64 = 15_500;
 
 /// The tier `tier` mines in the H18 lineup on this backend: itself, except on AMD/OpenCL, where a
 /// tier above [`AMD_H18_MAX_TIER`] mines that one and t2 on a card below
@@ -1379,10 +1380,12 @@ mod tests {
         for t in [Tier::High, Tier::VeryHigh, Tier::Ultra, Tier::VeryUltra, Tier::Max] {
             assert_eq!(h18_backend_tier_for(t, true, big), Tier::Default);
             assert_eq!(h18_backend_tier_for(t, true, None), Tier::Default);
-            assert_eq!(h18_backend_tier_for(t, true, Some(16_304)), Tier::Light);
+            assert_eq!(h18_backend_tier_for(t, true, Some(16_304)), Tier::Default);
+            assert_eq!(h18_backend_tier_for(t, true, Some(12_288)), Tier::Light);
             assert_eq!(h18_backend_tier_for(t, false, Some(16_304)), t);
         }
-        assert_eq!(h18_backend_tier_for(Tier::Default, true, Some(16_304)), Tier::Light);
+        assert_eq!(h18_backend_tier_for(Tier::Default, true, Some(16_304)), Tier::Default);
+        assert_eq!(h18_backend_tier_for(Tier::Default, true, Some(12_288)), Tier::Light);
         assert_eq!(h18_backend_tier_for(Tier::Default, true, Some(AMD_H18_T2_MIN_VRAM_MB)), Tier::Default);
         assert_eq!(h18_backend_tier_for(Tier::Light, true, Some(8_000)), Tier::Light);
         assert_eq!(H18_LINEUP[AMD_H18_MAX_TIER as usize].model_id, GEMMA_4_26B_A4B.model_id);
