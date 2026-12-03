@@ -1459,8 +1459,10 @@ async fn run() -> Result<(), Error> {
         let h18_tier = keryx_miner::models::h18_backend_tier(tier);
         if keryx_miner::models::stage_post_h18() && h18_tier != tier {
             warn!(
-                "AMD/OpenCL: H18 tier {:?} is not supported on AMD cards in this version — mining t1 ({}) instead.",
+                "AMD/OpenCL: H18 tier {:?} cannot be mined on this AMD card in this version (AMD serves t0..t2; t2 needs \
+                 {} MiB of VRAM) — mining {} instead.",
                 tier,
+                keryx_miner::models::AMD_H18_T2_MIN_VRAM_MB,
                 keryx_miner::models::pom_model_for_tier(keryx_miner::pom::h18_activation_daa(), h18_tier).map_or("?", |s| s.name)
             );
             h18_tier
@@ -1519,9 +1521,10 @@ async fn run() -> Result<(), Error> {
             #[cfg(feature = "pom-opencl")]
             info!(
                 "H18: staging the current lineup; at DAA {} this AMD miner restarts itself and loads {} \
-                 (prefetched in the background). AMD cards mine H18 tiers t0 and t1; a higher tier mines t1.",
+                 (prefetched in the background). AMD cards mine H18 tiers t0, t1 and t2 (t2 from {} MiB of VRAM).",
                 h18,
-                keryx_miner::models::pom_model_for_tier(h18, keryx_miner::models::h18_backend_tier(tier)).map_or("its H18 model", |s| s.name)
+                keryx_miner::models::pom_model_for_tier(h18, keryx_miner::models::h18_backend_tier(tier)).map_or("its H18 model", |s| s.name),
+                keryx_miner::models::AMD_H18_T2_MIN_VRAM_MB
             );
             #[cfg(all(target_os = "macos", feature = "pom-metal", not(feature = "pom-opencl")))]
             info!(

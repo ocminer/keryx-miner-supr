@@ -154,6 +154,7 @@ pub fn patch_set_hash() -> [u8; 32] {
         &include_bytes!("../tools/keryx-llama/vulkan-patches/0008-unaccelerated-integer-dot.patch")[..],
         &include_bytes!("../tools/keryx-llama/vulkan-patches/0009-decision-head-without-lm-head.patch")[..],
         &include_bytes!("../tools/keryx-llama/vulkan-patches/0010-bounded-buffer-writes.patch")[..],
+        &include_bytes!("../tools/keryx-llama/vulkan-patches/0011-split-ffn-and-iq4-nl-products.patch")[..],
         &include_bytes!("../tools/keryx-llama/keryx_vk_trace.inc.cpp")[..],
         &include_bytes!("vulkan_trace_seq.rs")[..],
     ] {
@@ -947,7 +948,23 @@ mod engine {
         for seed in [[0x11u8; 32], [0x77u8; 32]] {
             open_pieces(gguf, gpu, &m, &pctx, &trace, &seed, &request_hash, [0u8; 32], index.get(), None)?;
         }
+        let extra = extra_self_check_seeds();
+        for (i, seed) in extra.iter().enumerate() {
+            open_pieces(gguf, gpu, &m, &pctx, &trace, seed, &request_hash, [0u8; 32], index.get(), None)
+                .map_err(|e| format!("extra seed {i}: {e}"))?;
+            if (i + 1) % 25 == 0 || i + 1 == extra.len() {
+                log::info!("Trace '{}': {} of {} extra self-check seeds passed on GPU {}", spec.name, i + 1, extra.len(), gpu);
+            }
+        }
         Ok(())
+    }
+
+    /// Extra audit seeds for the self-check (`KERYX_TRACE_SELF_CHECK_EXTRA=<n>`, at most 5000):
+    /// an opening draws only two product points, so qualifying a model on new hardware runs the
+    /// same check under many more seeds. Off by default; start-up time grows with `n`.
+    fn extra_self_check_seeds() -> Vec<[u8; 32]> {
+        let n = std::env::var("KERYX_TRACE_SELF_CHECK_EXTRA").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(5000);
+        (0..n).map(|i| *blake3::hash(format!("keryx self-check seed {i}").as_bytes()).as_bytes()).collect()
     }
 
     /// The fixed decision request of the decision self-check (upstream H18 `decision_self_check`).
@@ -995,6 +1012,17 @@ mod engine {
             let body = bodies.get(bodies.len().wrapping_sub(2)).and_then(|b| DecisionOpening::decode(b)).ok_or("no decision piece")?;
             verify_decision_opening(&tier_ctx, &ctx, &dctx, &trace.record.response_ctx(), &seed, &answer_root, &body)
                 .map_err(|e| format!("decision point ({e:?})"))?;
+        }
+        let extra = extra_self_check_seeds();
+        for (i, seed) in extra.iter().enumerate() {
+            let bodies = open_pieces(gguf, gpu, &m, &pctx, &trace, seed, &request_hash, [0u8; 32], index.get(), Some(dctx))
+                .map_err(|e| format!("extra seed {i}: {e}"))?;
+            let body = bodies.get(bodies.len().wrapping_sub(2)).and_then(|b| DecisionOpening::decode(b)).ok_or("no decision piece")?;
+            verify_decision_opening(&tier_ctx, &ctx, &dctx, &trace.record.response_ctx(), seed, &answer_root, &body)
+                .map_err(|e| format!("extra seed {i}: decision point ({e:?})"))?;
+            if (i + 1) % 25 == 0 || i + 1 == extra.len() {
+                log::info!("Trace '{}': {} of {} extra self-check seeds passed on GPU {}", spec.name, i + 1, extra.len(), gpu);
+            }
         }
         Ok(())
     }

@@ -761,22 +761,39 @@ pub fn note_h18_gate_seen() {
     }
 }
 
-/// Highest H18 tier the AMD/Vulkan inference engine serves in this version: t1 (GLiDE-9B). The
-/// H18 models of t2 and above need engine work that is not done for AMD yet.
-pub const AMD_H18_MAX_TIER: Tier = Tier::Light;
+/// Highest H18 tier the AMD/Vulkan inference engine serves in this version: t2 (Gemma-4-26B-A4B).
+/// The H18 models of t3 and above need engine work that is not done for AMD yet.
+pub const AMD_H18_MAX_TIER: Tier = Tier::Default;
 
-/// The tier `tier` mines in the H18 lineup on this backend: itself, except on AMD/OpenCL where a
-/// tier above [`AMD_H18_MAX_TIER`] mines that one (a 16 GB or 24 GB AMD card mines t1 from the
-/// gate instead of stopping).
+/// VRAM an AMD card needs for H18 t2. The Vulkan trace context keeps the whole attention cache
+/// of the sliding-window layers for audits (about 3.7 GB at the tier's 32k context) beside the
+/// 13.2 GB model: 17.9 GB were in use while a 24 GB card answered a request. A 16 GB card cannot
+/// allocate that context and mines t1 instead.
+pub const AMD_H18_T2_MIN_VRAM_MB: u64 = 19_000;
+
+/// The tier `tier` mines in the H18 lineup on this backend: itself, except on AMD/OpenCL, where a
+/// tier above [`AMD_H18_MAX_TIER`] mines that one and t2 on a card below
+/// [`AMD_H18_T2_MIN_VRAM_MB`] mines t1 (the card keeps mining instead of stopping).
 pub fn h18_backend_tier(tier: Tier) -> Tier {
-    h18_backend_tier_for(tier, cfg!(feature = "pom-opencl"))
+    #[cfg(feature = "pom-opencl")]
+    {
+        h18_backend_tier_for(tier, true, crate::pom_opencl::gpu0_global_mem_mb())
+    }
+    #[cfg(not(feature = "pom-opencl"))]
+    {
+        h18_backend_tier_for(tier, false, None)
+    }
 }
 
-fn h18_backend_tier_for(tier: Tier, amd: bool) -> Tier {
-    if amd && tier as usize > AMD_H18_MAX_TIER as usize {
-        AMD_H18_MAX_TIER
+fn h18_backend_tier_for(tier: Tier, amd: bool, vram_mb: Option<u64>) -> Tier {
+    if !amd {
+        return tier;
+    }
+    let capped = if tier as usize > AMD_H18_MAX_TIER as usize { AMD_H18_MAX_TIER } else { tier };
+    if capped == Tier::Default && vram_mb.is_some_and(|v| v < AMD_H18_T2_MIN_VRAM_MB) {
+        Tier::Light
     } else {
-        tier
+        capped
     }
 }
 
@@ -826,7 +843,7 @@ pub fn pom_models_all_eras(tier: Tier) -> Vec<&'static ModelSpec> {
     }
     let h18 = crate::pom::h18_activation_daa();
     if h18 != u64::MAX {
-        // The H18 model this backend mines for the tier (AMD: at most t1, see `h18_backend_tier`).
+        // The H18 model this backend mines for the tier (see `h18_backend_tier`).
         if let Some(s) = pom_model_for_tier(h18, h18_backend_tier(tier)) {
             push(s);
         }
@@ -1344,17 +1361,24 @@ mod tests {
         assert_eq!(eta, 1_791_554_400);
     }
 
-    /// H18 on AMD: t0 and t1 mine their own model, every higher tier mines t1; other backends
-    /// keep every tier.
+    /// H18 on AMD: t0..t2 mine their own model, every higher tier mines t2, and t2 falls back to
+    /// t1 on a card without the VRAM for its trace context; other backends keep every tier.
     #[test]
-    fn amd_h18_tiers_above_t1_mine_t1() {
-        assert_eq!(h18_backend_tier_for(Tier::VeryLight, true), Tier::VeryLight);
-        assert_eq!(h18_backend_tier_for(Tier::Light, true), Tier::Light);
-        for t in [Tier::Default, Tier::High, Tier::VeryHigh, Tier::Ultra, Tier::VeryUltra, Tier::Max] {
-            assert_eq!(h18_backend_tier_for(t, true), Tier::Light);
-            assert_eq!(h18_backend_tier_for(t, false), t);
+    fn amd_h18_tier_mapping() {
+        let big = Some(24_560u64);
+        assert_eq!(h18_backend_tier_for(Tier::VeryLight, true, big), Tier::VeryLight);
+        assert_eq!(h18_backend_tier_for(Tier::Light, true, big), Tier::Light);
+        assert_eq!(h18_backend_tier_for(Tier::Default, true, big), Tier::Default);
+        for t in [Tier::High, Tier::VeryHigh, Tier::Ultra, Tier::VeryUltra, Tier::Max] {
+            assert_eq!(h18_backend_tier_for(t, true, big), Tier::Default);
+            assert_eq!(h18_backend_tier_for(t, true, None), Tier::Default);
+            assert_eq!(h18_backend_tier_for(t, true, Some(16_304)), Tier::Light);
+            assert_eq!(h18_backend_tier_for(t, false, Some(16_304)), t);
         }
-        assert_eq!(H18_LINEUP[AMD_H18_MAX_TIER as usize].model_id, GLIDE_9B.model_id);
+        assert_eq!(h18_backend_tier_for(Tier::Default, true, Some(16_304)), Tier::Light);
+        assert_eq!(h18_backend_tier_for(Tier::Default, true, Some(AMD_H18_T2_MIN_VRAM_MB)), Tier::Default);
+        assert_eq!(h18_backend_tier_for(Tier::Light, true, Some(8_000)), Tier::Light);
+        assert_eq!(H18_LINEUP[AMD_H18_MAX_TIER as usize].model_id, GEMMA_4_26B_A4B.model_id);
     }
 
     /// The gate marker is named after the gate, so a staging gate never marks the mainnet one.

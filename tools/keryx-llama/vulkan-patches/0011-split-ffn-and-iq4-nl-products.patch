@@ -1,0 +1,170 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 7e653a0..1382e3a 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -282,6 +282,8 @@ struct vk_keryx_trace {
+     std::unordered_map<std::string, int> rank;
+     std::vector<vk_keryx_product> prod;
+     uint32_t n_products = 0, n_layers = 0, n_router = 0, nl = 0;
++    // Split FFN (a dense FFN beside the routed experts): each layer also commits its MoE output.
++    bool moe_out = false;
+     uint32_t max_pos = 0;
+     uint32_t pos_base = 0, n_tokens = 0, n_pos = 0;
+     // Batch size the current batch is committed as (its inputs' q8_1 layout and the meta leaf):
+@@ -3073,6 +3075,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                 ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_IQ1_S][i], "mul_mat_vec_iq1_s_q8_1_f32", arr_dmmv_iq1_s_q8_1_f32_len[reduc], arr_dmmv_iq1_s_q8_1_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1*rm_iq_int(i), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(i), i+1}, 1, true, use_subgroups, subgroup_size_int);
+                 ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_IQ1_M][i], "mul_mat_vec_iq1_m_q8_1_f32", arr_dmmv_iq1_m_q8_1_f32_len[reduc], arr_dmmv_iq1_m_q8_1_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1*rm_iq_int(i), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(i), i+1}, 1, true, use_subgroups, subgroup_size_int);
+                 ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_IQ4_XS][i], "mul_mat_vec_iq4_xs_q8_1_f32", arr_dmmv_iq4_xs_q8_1_f32_len[reduc], arr_dmmv_iq4_xs_q8_1_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_int_n(1*rm_stdq_int, i), 1, 1}, {wg_size_subgroup_int, rm_int_n(1*rm_stdq_int, i), i+1}, 1, true, use_subgroups, subgroup_size_int);
++                // keryx: IQ4_NL integer mat-vec (the canonical trace of the H18 split-FFN model)
++                ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_q8_1_f32[w][GGML_TYPE_IQ4_NL][i], "mul_mat_vec_iq4_nl_q8_1_f32", arr_dmmv_iq4_nl_q8_1_f32_len[reduc], arr_dmmv_iq4_nl_q8_1_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {rm_int_n(1*rm_stdq_int, i), 1, 1}, {wg_size_subgroup_int, rm_int_n(1*rm_stdq_int, i), i+1}, 1, true, use_subgroups, subgroup_size_int);
+ 
+             }
+ #endif // GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT
+@@ -3130,6 +3134,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_IQ1_S], "mul_mat_vec_id_iq1_s_q8_1_f32", arr_dmmv_id_iq1_s_q8_1_f32_len[reduc], arr_dmmv_id_iq1_s_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, 1, true, use_subgroups, subgroup_size_int);
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_IQ1_M], "mul_mat_vec_id_iq1_m_q8_1_f32", arr_dmmv_id_iq1_m_q8_1_f32_len[reduc], arr_dmmv_id_iq1_m_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {1*rm_iq_int(0), 1, 1}, {wg_size_subgroup_int, 1*rm_iq_int(0)}, 1, true, use_subgroups, subgroup_size_int);
+             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_IQ4_XS], "mul_mat_vec_id_iq4_xs_q8_1_f32", arr_dmmv_id_iq4_xs_q8_1_f32_len[reduc], arr_dmmv_id_iq4_xs_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_stdq_int)}, 1, true, use_subgroups, subgroup_size_int);
++            ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_IQ4_NL], "mul_mat_vec_id_iq4_nl_q8_1_f32", arr_dmmv_id_iq4_nl_q8_1_f32_len[reduc], arr_dmmv_id_iq4_nl_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_id(1*rm_stdq_int), 1, 1}, {wg_size_subgroup_int, rm_id(1*rm_stdq_int)}, 1, true, use_subgroups, subgroup_size_int);
+         }
+ #endif // GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT
+     }
+@@ -5607,6 +5612,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
+             case GGML_TYPE_IQ1_S:
+             case GGML_TYPE_IQ1_M:
+             case GGML_TYPE_IQ4_XS:
++            case GGML_TYPE_IQ4_NL:
+                 break;
+             default:
+                 return nullptr;
+@@ -5695,6 +5701,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
+             case GGML_TYPE_IQ1_S:
+             case GGML_TYPE_IQ1_M:
+             case GGML_TYPE_IQ4_XS:
++            case GGML_TYPE_IQ4_NL:
+                 break;
+             default:
+                 return nullptr;
+@@ -12437,6 +12444,9 @@ static int ggml_vk_keryx_resid_leaf(const vk_keryx_trace & t, const char * name)
+     if (t.n_router > 0 && is("ffn_moe_logits")) {
+         return (int) (2 * t.n_products + 2 * t.n_layers + il);
+     }
++    if (t.moe_out && is("ffn_moe_out")) {
++        return (int) (2 * t.n_products + 2 * t.n_layers + t.n_router + il);
++    }
+     return -1;
+ }
+ 
+@@ -12610,6 +12620,11 @@ static void ggml_vk_keryx_on_node(ggml_backend_vk_context * ctx, vk_context & su
+     } else if (node->op == GGML_OP_GLU) {
+         for (int s = 0; s < 2; s++) {
+             const ggml_tensor * mm = node->src[s];
++            // A GLU fed by the gate and up views of one fused product.
++            if (s == 0 && mm && mm->op == GGML_OP_VIEW && node->src[1] && node->src[1]->op == GGML_OP_VIEW &&
++                mm->view_src && mm->view_src == node->src[1]->view_src) {
++                mm = mm->view_src;
++            }
+             if (!mm || (mm->op != GGML_OP_MUL_MAT && mm->op != GGML_OP_MUL_MAT_ID)) {
+                 continue;
+             }
+@@ -15742,7 +15757,7 @@ static bool ggml_vk_keryx_load_manifest(vk_keryx_trace & s, const uint8_t * b, s
+         return false;
+     }
+     uint32_t n_layers = 0;
+-    bool moe = false;
++    bool moe = false, split = false;
+     size_t o = 16;
+     for (uint32_t i = 0; i < n_entries; ++i) {
+         if (o + 2 > len) {
+@@ -15768,6 +15783,14 @@ static bool ggml_vk_keryx_load_manifest(vk_keryx_trace & s, const uint8_t * b, s
+             if (o >= len) {
+                 return false;
+             }
++            // Envelopes before the layer they wrap: 22 split FFN (3 fields), 19 gating (1 field).
++            if (o + 13 < len && b[o] == 22) {
++                o += 13;
++                split = true;
++            }
++            if (o + 5 < len && b[o] == 19) {
++                o += 5;
++            }
+             // Layer tags: 2 plain, 3 routed, 4/5 with attention (21 fields), 6/7 recurrent (19 fields).
+             const uint8_t tag = b[o];
+             const size_t ext = tag == 0 ? 1 : tag == 1 ? 14 : tag == 2 ? 25 : tag == 3 ? 49 : tag == 4 ? 25 + 84 : tag == 5 ? 49 + 84 : tag == 6 ? 25 + 76 : tag == 7 ? 49 + 76 : 0;
+@@ -15789,7 +15812,8 @@ static bool ggml_vk_keryx_load_manifest(vk_keryx_trace & s, const uint8_t * b, s
+     s.n_products = n_products;
+     s.n_layers   = n_layers;
+     s.n_router   = moe ? n_layers : 0;
+-    s.nl = 2 * n_products + 2 * n_layers + s.n_router + 1;
++    s.moe_out    = split;
++    s.nl = 2 * n_products + 2 * n_layers + s.n_router + (s.moe_out ? n_layers : 0) + 1;
+     return true;
+ }
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp
+index 3383aa8..bd5841e 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp
+@@ -14,7 +14,7 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+ 
+ #if defined(DATA_A_Q2_0) || defined(DATA_A_QUANT_K)
+ #define K_PER_ITER 16
+-#elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4)
++#elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4) || defined(DATA_A_IQ4_NL)
+ #define K_PER_ITER 8
+ #elif defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ4_XS)
+ #define K_PER_ITER 32
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq_funcs.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq_funcs.glsl
+index 47f3291..4b7e90f 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq_funcs.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq_funcs.glsl
+@@ -96,6 +96,19 @@ FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const i
+ }
+ #endif
+ 
++#if defined(DATA_A_IQ4_NL)
++// keryx: 2-byte loads for IQ4_NL blocks (18 bytes); the nibbles index the non-linear codebook.
++i32vec2 repack(uint ib, uint iqs) {
++    const u16vec2 quants = u16vec2(data_a_packed16[ib].qs[iqs * 2    ],
++                                   data_a_packed16[ib].qs[iqs * 2 + 1]);
++    return iq4nl_to_i8x8(pack32(quants));
++}
++
++FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const int32_t sum_divisor) {
++    return FLOAT_TYPE(da * dsb.x * float(q_sum));
++}
++#endif
++
+ #if defined(DATA_A_Q4_1)
+ // 4-byte loads for Q4_1 blocks (20 bytes)
+ i32vec2 repack(uint ib, uint iqs) {
+@@ -202,7 +215,7 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
+     // 16 quants per call => divide sums by 32/16 = 2
+     return mul_q8_1(q_sum, get_dm(ib_a), cache_b_ds, 2);
+ }
+-#elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4)
++#elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4) || defined(DATA_A_IQ4_NL)
+ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
+     int32_t q_sum = 0;
+ #if QUANT_R == 2
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index c9c08e7..18c4e51 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -813,7 +813,7 @@ void process_shaders() {
+ 
+         // mul mat vec with integer dot product
+ #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+-        if (is_legacy_quant(tname) || tname == "mxfp4" || is_k_quant(tname) || tname == "iq1_s" || tname == "iq1_m" || tname == "iq4_xs") {
++        if (is_legacy_quant(tname) || tname == "mxfp4" || is_k_quant(tname) || tname == "iq1_s" || tname == "iq1_m" || tname == "iq4_xs" || tname == "iq4_nl") {
+             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
+             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
+             string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
+@@ -1340,7 +1340,7 @@ void write_output_files() {
+ 
+     for (const std::string& btype : btypes) {
+     for (const auto& tname : type_names) {
+-        if (btype == "q8_1" && !is_legacy_quant(tname) && tname != "mxfp4" && !is_k_quant(tname) && tname != "iq1_s" && tname != "iq1_m" && tname != "iq4_xs") {
++        if (btype == "q8_1" && !is_legacy_quant(tname) && tname != "mxfp4" && !is_k_quant(tname) && tname != "iq1_s" && tname != "iq1_m" && tname != "iq4_xs" && tname != "iq4_nl") {
+             continue;
+         }
+         hdr << "extern const void * arr_dmmv_"   << tname << "_" << btype << "_f32_data[3];\n";
