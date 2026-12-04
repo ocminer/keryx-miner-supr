@@ -73,7 +73,7 @@
  
      vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-03 16:35:45.703499791 +0000
-+++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-04 08:54:29.506880203 +0000
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-04 10:22:43.139758678 +0000
 @@ -295,6 +295,12 @@
      // position, [lse_layers][max_pos][lse_heads] f32, written by `keryx_lse.comp` after each
      // flash-attention node while armed.
@@ -494,7 +494,7 @@
 +    ggml_vk_sync_buffers(ctx, subctx);
 +    ggml_vk_dispatch_pipeline(ctx, subctx, nm, { sb, lb }, pc, { (uint32_t) n_q, (uint32_t) n_head, 1 });
 +    ggml_vk_sync_buffers(ctx, subctx);
-+    ggml_vk_dispatch_pipeline(ctx, subctx, pv, { sb, vb, db }, pc, { (uint32_t) (v->ne[0] / 4), (uint32_t) n_tiles, (uint32_t) n_kvh });
++    ggml_vk_dispatch_pipeline(ctx, subctx, pv, { sb, vb, db }, pc, { (uint32_t) (v->ne[0] / 8), (uint32_t) n_tiles, (uint32_t) n_kvh });
 +    ggml_vk_sync_buffers(ctx, subctx);
 +    if (has_lse) {
 +        t.attn_node = dst;
@@ -657,15 +657,16 @@
 +    }
 +}
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_pv.comp	1970-01-01 00:00:00.000000000 +0000
-+++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_pv.comp	2026-12-04 05:23:52.823994643 +0000
-@@ -0,0 +1,100 @@
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_pv.comp	2026-12-04 10:22:43.134925286 +0000
+@@ -0,0 +1,118 @@
 +#version 450
 +
 +#include "keryx_attn_common.glsl"
 +
-+// One workgroup per (four output values, tile, key head): its 64 invocations share the keys
-+// (invocation t takes the keys j = t mod 64), so no invocation walks the whole cache alone, and
-+// their partial sums are merged in a fixed tree.
++// One workgroup (one wave of 64) per (8 output values, tile, key head): its 64 invocations share
++// the keys (invocation t takes the keys j = t mod 64), so no invocation walks the whole cache
++// alone, and a key's eight probabilities are read once for 8 values. The partial sums are merged
++// in a fixed tree.
 +
 +layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 +
@@ -673,7 +674,7 @@
 +layout(binding = 1) readonly buffer V { uint v[]; };
 +layout(binding = 2) writeonly buffer D { float o[]; };
 +
-+shared vec4 part[64 * 8];
++shared vec4 part[64 * 16];
 +
 +// The 32 bits at byte offset `off` of the value buffer (any alignment).
 +uint word_at(uint off) {
@@ -685,27 +686,30 @@
 +    return (w >> sh) | (v[(off >> 2) + 1u] << (32u - sh));
 +}
 +
++vec4 bytes4(const uint w) {
++    const int x = int(w);
++    return vec4(ivec4(x << 24, x << 16, x << 8, x) >> 24);
++}
++
 +void main() {
 +    const uint tid = gl_LocalInvocationID.x;
-+    const uint c = gl_WorkGroupID.x;  // four output values
++    const uint c = gl_WorkGroupID.x;  // 8 output values: a quarter of a q8_0 block
 +    const uint nt = gl_WorkGroupID.y;
 +    const uint kh = gl_WorkGroupID.z;
 +    const uint n_kvh = p.n_head / p.gqa;
 +    const uint sb4 = ((nt * n_kvh + kh) * p.n_kv) * 2u;   // vec4 index: 8 rows per key
-+    const uint vb = p.v_off + kh * p.v_head + 34u * (c / 8u);
-+    const uint vw = vb + 2u + 4u * (c % 8u);
++    const uint blk = c >> 2, qt = c & 3u;
++    const uint vb = p.v_off + kh * p.v_head + 34u * blk;  // byte of the block's scale
 +
-+    vec4 acc[R];
-+    [[unroll]] for (uint r = 0u; r < R; r++) {
-+        acc[r] = vec4(0.0);
++    vec4 acc[R * 2u];
++    [[unroll]] for (uint i = 0u; i < R * 2u; i++) {
++        acc[i] = vec4(0.0);
 +    }
-+    // Word-aligned values (the cache lays them out so): the scale and the four values of this
-+    // workgroup sit at fixed places of two or three words of every row.
-+    const bool fast = ((p.v_off | p.v_row | p.v_head) & 3u) == 0u;
-+    const uint ci = c % 8u;
-+    const bool even = ((c / 8u) & 1u) == 0u;
-+    const uint w_scale = even ? (vb >> 2) : ((vb - 2u) >> 2);
-+    const uint w_val = even ? (vb >> 2) + ci : ((vb - 2u) >> 2) + 1u + ci;
++    // Word-aligned values of an even number of blocks (the cache lays them out so): two blocks are
++    // 17 words - scale, 32 values, scale, 32 values.
++    const bool fast = ((p.v_off | p.v_row | p.v_head) & 3u) == 0u && ((p.dim_v / 32u) & 1u) == 0u;
++    const bool even = (blk & 1u) == 0u;
++    const uint pw = (p.v_off + kh * p.v_head + 34u * (blk & ~1u)) >> 2;  // first word of the pair
 +    const uint row4 = p.v_row >> 2;
 +    for (uint j = tid; j < p.n_kv; j += 64u) {
 +        const vec4 a = s4[sb4 + j * 2u];
@@ -714,34 +718,49 @@
 +            continue;
 +        }
 +        float d;
-+        int w;
++        vec4 v0, v1;
 +        if (fast) {
-+            const uint ws = v[w_scale + j * row4];
++            const uint w0 = pw + j * row4;
 +            if (even) {
-+                d = unpackHalf2x16(ws & 0xFFFFu).x;
-+                const uint lo = ci == 0u ? ws : v[w_val + j * row4];
-+                w = int((lo >> 16) | (v[w_val + 1u + j * row4] << 16));
++                // values at bytes 2 .. 33 of the pair: word i holds two bytes of value word i - 1
++                const uint s0 = v[w0];
++                d = unpackHalf2x16(s0 & 0xFFFFu).x;
++                const uint f = qt * 2u;
++                const uint x0 = qt == 0u ? s0 : v[w0 + f];
++                const uint x1 = v[w0 + f + 1u];
++                const uint x2 = v[w0 + f + 2u];
++                v0 = bytes4((x0 >> 16) | (x1 << 16));
++                v1 = bytes4((x1 >> 16) | (x2 << 16));
 +            } else {
-+                d = unpackHalf2x16(ws >> 16).x;
-+                w = int(v[w_val + j * row4]);
++                d = unpackHalf2x16(v[w0 + 8u] >> 16).x;
++                const uint f = 9u + qt * 2u;
++                v0 = bytes4(v[w0 + f]);
++                v1 = bytes4(v[w0 + f + 1u]);
 +            }
 +        } else {
-+            const uint ro = j * p.v_row;
-+            d = unpackHalf2x16(word_at(vb + ro) & 0xFFFFu).x;
-+            w = int(word_at(vw + ro));
++            const uint ro = vb + j * p.v_row;
++            d = unpackHalf2x16(word_at(ro) & 0xFFFFu).x;
++            v0 = bytes4(word_at(ro + 2u + 8u * qt));
++            v1 = bytes4(word_at(ro + 6u + 8u * qt));
 +        }
-+        const vec4 val = d * vec4(ivec4(w << 24, w << 16, w << 8, w) >> 24);
-+        acc[0] += a.x * val; acc[1] += a.y * val; acc[2] += a.z * val; acc[3] += a.w * val;
-+        acc[4] += b.x * val; acc[5] += b.y * val; acc[6] += b.z * val; acc[7] += b.w * val;
++        const vec4 da = d * a, db = d * b;
++        acc[0] += da.x * v0; acc[1] += da.x * v1;
++        acc[2] += da.y * v0; acc[3] += da.y * v1;
++        acc[4] += da.z * v0; acc[5] += da.z * v1;
++        acc[6] += da.w * v0; acc[7] += da.w * v1;
++        acc[8] += db.x * v0; acc[9] += db.x * v1;
++        acc[10] += db.y * v0; acc[11] += db.y * v1;
++        acc[12] += db.z * v0; acc[13] += db.z * v1;
++        acc[14] += db.w * v0; acc[15] += db.w * v1;
 +    }
-+    [[unroll]] for (uint r = 0u; r < R; r++) {
-+        part[tid * R + r] = acc[r];
++    [[unroll]] for (uint i = 0u; i < 16u; i++) {
++        part[tid * 16u + i] = acc[i];
 +    }
 +    barrier();
 +    for (uint wd = 32u; wd > 0u; wd >>= 1u) {
 +        if (tid < wd) {
-+            [[unroll]] for (uint r = 0u; r < R; r++) {
-+                part[tid * R + r] += part[(tid + wd) * R + r];
++            [[unroll]] for (uint i = 0u; i < 16u; i++) {
++                part[tid * 16u + i] += part[(tid + wd) * 16u + i];
 +            }
 +        }
 +        barrier();
@@ -750,12 +769,11 @@
 +        // Invocation r writes row r.
 +        const uint n = nt * NQ + tid / G;
 +        if (n < p.n_q) {
-+            const vec4 res = part[tid];
-+            const uint oi = p.o_off + n * p.o_row + (kh * G + tid % G) * p.o_head + c * 4u;
-+            o[oi] = res.x;
-+            o[oi + 1u] = res.y;
-+            o[oi + 2u] = res.z;
-+            o[oi + 3u] = res.w;
++            const vec4 r0 = part[tid * 2u];
++            const vec4 r1 = part[tid * 2u + 1u];
++            const uint oi = p.o_off + n * p.o_row + (kh * G + tid % G) * p.o_head + c * 8u;
++            o[oi] = r0.x; o[oi + 1u] = r0.y; o[oi + 2u] = r0.z; o[oi + 3u] = r0.w;
++            o[oi + 4u] = r1.x; o[oi + 5u] = r1.y; o[oi + 6u] = r1.z; o[oi + 7u] = r1.w;
 +        }
 +    }
 +}
