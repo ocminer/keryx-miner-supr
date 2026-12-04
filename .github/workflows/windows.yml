@@ -268,7 +268,7 @@ jobs:
           }
           if ([KeryxVkSmoke]::AvxAbi() -ne 2 -or [KeryxVkSmoke]::AvxVkAbi() -ne 6 -or
               [KeryxVkSmoke]::NoAvxAbi() -ne 2 -or [KeryxVkSmoke]::NoAvxVkAbi() -ne 6 -or
-              [KeryxVkSmoke]::AvxTraceAbi() -ne 3 -or [KeryxVkSmoke]::NoAvxTraceAbi() -ne 3 -or
+              [KeryxVkSmoke]::AvxTraceAbi() -ne 4 -or [KeryxVkSmoke]::NoAvxTraceAbi() -ne 4 -or
               [KeryxVkSmoke]::AvxV5Abi() -ne 1 -or [KeryxVkSmoke]::NoAvxV5Abi() -ne 1) {
             throw "Vulkan sidecar ABI smoke test failed"
           }
