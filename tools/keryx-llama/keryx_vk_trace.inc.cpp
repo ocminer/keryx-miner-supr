@@ -5,8 +5,8 @@
 
 struct KeryxVkTrace {
     uint32_t max_ctx = 0;
-    // Tokens fed per traced step: 8, or 64 for a model without recurrent layers on a card of
-    // 20 GB or more (set when the trace is configured). A product costs little more for 64 tokens than for 8 (per-node work
+    // Tokens fed per traced step: 8, or 64 for a model with routed experts and without recurrent
+    // layers on a card of 20 GB or more (set when the trace is configured). A product costs little more for 64 tokens than for 8 (per-node work
     // dominates), so wide steps read a prompt about three times faster. Models with recurrent
     // layers keep steps of 8: their per-token state updates gain little, and their record slots
     // hold 8 tokens (VK_KERYX_REC_TOKENS).
@@ -50,6 +50,13 @@ static void keryx_vk_trace_free(KeryxLlama* h) {
     ggml_backend_vk_keryx_trace_release(h->gpu);
     delete h->trace;
     h->trace = nullptr;
+}
+
+// Whether the model routes tokens to experts (`<architecture>.expert_count` > 0).
+static bool keryx_vk_has_experts(const llama_model* model, const char* arch) {
+    char v[32] = {};
+    const std::string key = std::string(arch) + ".expert_count";
+    return llama_model_meta_val_str(model, key.c_str(), v, sizeof(v)) > 0 && strtol(v, nullptr, 10) > 0;
 }
 
 static int keryx_vk_trace_context(KeryxLlama* h) {
@@ -220,7 +227,10 @@ int keryx_llama_trace_configure(KeryxLlama* h, const void* manifest, size_t mani
         char arch[64] = {};
         if (llama_model_meta_val_str(h->model, "general.architecture", arch, sizeof(arch)) > 0 && strcmp(arch, "kimi-linear") == 0)
             h->trace->physical_batch = 1;
-        else if (!llama_model_is_recurrent(h->model) && !llama_model_is_hybrid(h->model) && !keryx_vk_is_decision_model(h->model)) {
+        else if (!llama_model_is_recurrent(h->model) && !llama_model_is_hybrid(h->model) && !keryx_vk_is_decision_model(h->model) &&
+                 keryx_vk_has_experts(h->model, arch)) {
+            // Measured: a model with routed experts (Gemma-4-26B-A4B) reads a prompt three times
+            // faster in steps of 64; dense models (Gemma-4-12B) do not gain and keep steps of 8.
             // Only on a card of 20 GB or more: on a 16 GB card that a model nearly fills, the
             // wider context was sometimes pushed out of video memory and ran thirty times slower.
             // The card's size, not its free memory: a replay after a restart must pick the same width.
