@@ -413,8 +413,8 @@
 +    }
 +}
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_pv.comp	1970-01-01 00:00:00.000000000 +0000
-+++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_pv.comp	2026-12-04 03:20:42.384043811 +0000
-@@ -0,0 +1,64 @@
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_pv.comp	2026-12-04 03:54:50.460941354 +0000
+@@ -0,0 +1,107 @@
 +#version 450
 +
 +#include "keryx_attn_common.glsl"
@@ -422,6 +422,8 @@
 +layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 +
 +layout(binding = 0) readonly buffer S { float s[]; };
++layout(binding = 0) readonly buffer S2 { vec2 s2[]; };
++layout(binding = 0) readonly buffer S4 { vec4 s4[]; };
 +layout(binding = 1) readonly buffer V { uint v[]; };
 +layout(binding = 2) writeonly buffer D { float o[]; };
 +
@@ -453,19 +455,60 @@
 +    [[unroll]] for (uint g = 0u; g < G; g++) {
 +        acc[g] = vec4(0.0);
 +    }
++    // Word-aligned values (the cache lays them out so): the scale and the four values of this
++    // invocation sit at fixed places of two or three words of every row.
++    const bool fast = ((p.v_off | p.v_row | p.v_head) & 3u) == 0u;
++    const uint blk = c / 8u;
++    const uint ci = c % 8u;
++    const bool even = (blk & 1u) == 0u;
++    const uint w_scale = even ? (vb >> 2) : ((vb - 2u) >> 2);
++    const uint w_val = even ? (vb >> 2) + ci : ((vb - 2u) >> 2) + 1u + ci;
++    const uint row4 = p.v_row >> 2;
 +    for (uint j = 0u; j < p.n_kv; j++) {
 +        float pr[G];
-+        float any = 0.0;
-+        [[unroll]] for (uint g = 0u; g < G; g++) {
-+            pr[g] = s[sb + j * G + g];
-+            any += pr[g];
++        if (G == 8u) {
++            const vec4 a = s4[(sb >> 2) + j * 2u];
++            const vec4 b = s4[(sb >> 2) + j * 2u + 1u];
++            if (a == vec4(0.0) && b == vec4(0.0)) {
++                continue;
++            }
++            pr[0] = a.x; pr[1 % G] = a.y; pr[2 % G] = a.z; pr[3 % G] = a.w;
++            pr[4 % G] = b.x; pr[5 % G] = b.y; pr[6 % G] = b.z; pr[7 % G] = b.w;
++        } else if (G == 4u) {
++            const vec4 a = s4[(sb >> 2) + j];
++            if (a == vec4(0.0)) {
++                continue;
++            }
++            pr[0] = a.x; pr[1 % G] = a.y; pr[2 % G] = a.z; pr[3 % G] = a.w;
++        } else if (G == 2u) {
++            const vec2 a = s2[(sb >> 1) + j];
++            if (a == vec2(0.0)) {
++                continue;
++            }
++            pr[0] = a.x; pr[1 % G] = a.y;
++        } else {
++            pr[0] = s[sb + j];
++            if (pr[0] == 0.0) {
++                continue;
++            }
 +        }
-+        if (any == 0.0) {
-+            continue;
++        float d;
++        int w;
++        if (fast) {
++            const uint ws = v[w_scale + j * row4];
++            if (even) {
++                d = unpackHalf2x16(ws & 0xFFFFu).x;
++                const uint lo = ci == 0u ? ws : v[w_val + j * row4];
++                w = int((lo >> 16) | (v[w_val + 1u + j * row4] << 16));
++            } else {
++                d = unpackHalf2x16(ws >> 16).x;
++                w = int(v[w_val + j * row4]);
++            }
++        } else {
++            const uint ro = j * p.v_row;
++            d = unpackHalf2x16(word_at(vb + ro) & 0xFFFFu).x;
++            w = int(word_at(vw + ro));
 +        }
-+        const uint ro = j * p.v_row;
-+        const float d = unpackHalf2x16(word_at(vb + ro) & 0xFFFFu).x;
-+        const int w = int(word_at(vw + ro));
 +        const vec4 val = d * vec4(ivec4(w << 24, w << 16, w << 8, w) >> 24);
 +        [[unroll]] for (uint g = 0u; g < G; g++) {
 +            acc[g] += pr[g] * val;
@@ -480,8 +523,8 @@
 +    }
 +}
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_qk.comp	1970-01-01 00:00:00.000000000 +0000
-+++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_qk.comp	2026-12-04 03:20:42.378043723 +0000
-@@ -0,0 +1,74 @@
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_qk.comp	2026-12-04 03:54:50.460830062 +0000
+@@ -0,0 +1,113 @@
 +#version 450
 +
 +#include "keryx_attn_common.glsl"
@@ -489,6 +532,7 @@
 +layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 +
 +layout(binding = 0) readonly buffer Q { float q[]; };
++layout(binding = 0) readonly buffer Q4 { vec4 q4[]; };
 +layout(binding = 1) readonly buffer K { uint k[]; };
 +layout(binding = 2) readonly buffer M { uint m[]; };
 +layout(binding = 3) writeonly buffer S { float s[]; };
@@ -535,21 +579,59 @@
 +    [[unroll]] for (uint g = 0u; g < G; g++) {
 +        acc[g] = 0.0;
 +    }
-+    for (uint b = 0u; b < n_blocks; b++) {
-+        const uint bo = kb + 34u * b;
-+        const float d = unpackHalf2x16(word_at(bo) & 0xFFFFu).x;
-+        vec4 kv[8];
-+        [[unroll]] for (uint i = 0u; i < 8u; i++) {
-+            const int w = int(word_at(bo + 2u + 4u * i));
-+            kv[i] = vec4(ivec4(w << 24, w << 16, w << 8, w) >> 24);
-+        }
-+        [[unroll]] for (uint g = 0u; g < G; g++) {
-+            const uint qi = qb + g * p.q_head + 32u * b;
-+            float t = 0.0;
-+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
-+                t += dot(kv[i], vec4(q[qi + 4u * i], q[qi + 4u * i + 1u], q[qi + 4u * i + 2u], q[qi + 4u * i + 3u]));
++    // Word-aligned keys of an even number of blocks and queries on vec4 boundaries (the cache
++    // and the graph lay them out so): two q8_0 blocks are 17 words - scale, 32 values, scale,
++    // 32 values - read once each.
++    const bool fast = ((p.k_off | p.k_row | p.k_head) & 3u) == 0u && (n_blocks & 1u) == 0u && ((p.q_off | p.q_row | p.q_head) & 3u) == 0u;
++    if (fast) {
++        const uint kw = kb >> 2;
++        const uint q4b = qb >> 2;
++        const uint q4h = p.q_head >> 2;
++        for (uint b2 = 0u; b2 < n_blocks / 2u; b2++) {
++            const uint w0 = kw + 17u * b2;
++            uint w[17];
++            [[unroll]] for (uint i = 0u; i < 17u; i++) {
++                w[i] = k[w0 + i];
 +            }
-+            acc[g] += d * t;
++            const float d0 = unpackHalf2x16(w[0] & 0xFFFFu).x;
++            const float d1 = unpackHalf2x16(w[8] >> 16).x;
++            vec4 ka[8];
++            vec4 kc[8];
++            [[unroll]] for (uint i = 0u; i < 8u; i++) {
++                const int x = int((w[i] >> 16) | (w[i + 1u] << 16));
++                ka[i] = vec4(ivec4(x << 24, x << 16, x << 8, x) >> 24);
++                const int y = int(w[9u + i]);
++                kc[i] = vec4(ivec4(y << 24, y << 16, y << 8, y) >> 24);
++            }
++            [[unroll]] for (uint g = 0u; g < G; g++) {
++                const uint qi = q4b + g * q4h + 16u * b2;
++                float t0 = 0.0;
++                float t1 = 0.0;
++                [[unroll]] for (uint i = 0u; i < 8u; i++) {
++                    t0 += dot(ka[i], q4[qi + i]);
++                    t1 += dot(kc[i], q4[qi + 8u + i]);
++                }
++                acc[g] += d0 * t0;
++                acc[g] += d1 * t1;
++            }
++        }
++    } else {
++        for (uint b = 0u; b < n_blocks; b++) {
++            const uint bo = kb + 34u * b;
++            const float d = unpackHalf2x16(word_at(bo) & 0xFFFFu).x;
++            vec4 kv[8];
++            [[unroll]] for (uint i = 0u; i < 8u; i++) {
++                const int w = int(word_at(bo + 2u + 4u * i));
++                kv[i] = vec4(ivec4(w << 24, w << 16, w << 8, w) >> 24);
++            }
++            [[unroll]] for (uint g = 0u; g < G; g++) {
++                const uint qi = qb + g * p.q_head + 32u * b;
++                float t = 0.0;
++                [[unroll]] for (uint i = 0u; i < 8u; i++) {
++                    t += dot(kv[i], vec4(q[qi + 4u * i], q[qi + 4u * i + 1u], q[qi + 4u * i + 2u], q[qi + 4u * i + 3u]));
++                }
++                acc[g] += d * t;
++            }
 +        }
 +    }
 +    [[unroll]] for (uint g = 0u; g < G; g++) {
