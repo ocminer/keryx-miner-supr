@@ -1,5 +1,5 @@
 --- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h	2026-12-03 16:35:45.653269423 +0000
-+++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h	2026-12-04 03:20:42.394667484 +0000
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h	2026-12-04 04:04:41.532451663 +0000
 @@ -921,6 +921,19 @@
      uint32_t o_row;
  };
@@ -11,7 +11,7 @@
 +    uint32_t v_off, v_row, v_head;
 +    uint32_t m_off, m_row, has_mask;
 +    uint32_t n_kv, dim_k, dim_v;
-+    uint32_t gqa, gz, n_head;
++    uint32_t gqa, n_q, n_head;
 +    float    scale;
 +    uint32_t o_off, o_head, o_row;
 +    uint32_t lse_off, lse_row, has_lse;
@@ -55,7 +55,7 @@
  
      vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-03 16:35:45.703499791 +0000
-+++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-04 03:43:22.449061408 +0000
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-04 04:04:41.530956030 +0000
 @@ -295,6 +295,10 @@
      // position, [lse_layers][max_pos][lse_heads] f32, written by `keryx_lse.comp` after each
      // flash-attention node while armed.
@@ -163,7 +163,7 @@
          qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
          // grouped query attention - make the N dimension equal to gqa_ratio, reduce
          // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
-@@ -12450,6 +12477,116 @@
+@@ -12450,6 +12477,118 @@
      return -1;
  }
  
@@ -201,7 +201,9 @@
 +    while ((1u << gi) < gqa) {
 +        gi++;
 +    }
-+    const uint64_t need = n_q * n_head * n_kv * 4;
++    // Tiles of 8 rows: the gqa heads of a key head of 8 / gqa query rows.
++    const uint64_t n_tiles = CEIL_DIV(n_q, 8 / gqa);
++    const uint64_t need = n_tiles * n_kvh * n_kv * 8 * 4;
 +    if (need > UINT32_MAX) {
 +        return false;
 +    }
@@ -259,17 +261,17 @@
 +        (uint32_t) v_mis, (uint32_t) v->nb[1], (uint32_t) v->nb[2],
 +        (uint32_t) (m_mis / 2), mask ? (uint32_t) (mask->nb[1] / 2) : 0u, mask ? 1u : 0u,
 +        (uint32_t) n_kv, (uint32_t) q->ne[0], (uint32_t) v->ne[0],
-+        gqa, 1u, (uint32_t) n_head,
++        gqa, (uint32_t) n_q, (uint32_t) n_head,
 +        scale,
 +        (uint32_t) (d_mis / 4), (uint32_t) (dst->nb[1] / 4), (uint32_t) (dst->nb[2] / 4),
 +        lse_off, t.lse_heads, has_lse,
 +    };
 +    ggml_vk_sync_buffers(ctx, subctx);
-+    ggml_vk_dispatch_pipeline(ctx, subctx, qk, { qb, kb, mb, sb }, pc, { (uint32_t) CEIL_DIV(n_kv, 64), (uint32_t) n_q, (uint32_t) n_kvh });
++    ggml_vk_dispatch_pipeline(ctx, subctx, qk, { qb, kb, mb, sb }, pc, { (uint32_t) CEIL_DIV(n_kv, 64), (uint32_t) n_tiles, (uint32_t) n_kvh });
 +    ggml_vk_sync_buffers(ctx, subctx);
 +    ggml_vk_dispatch_pipeline(ctx, subctx, nm, { sb, lb }, pc, { (uint32_t) n_q, (uint32_t) n_head, 1 });
 +    ggml_vk_sync_buffers(ctx, subctx);
-+    ggml_vk_dispatch_pipeline(ctx, subctx, pv, { sb, vb, db }, pc, { (uint32_t) CEIL_DIV((uint64_t) v->ne[0] / 4, 64), (uint32_t) n_q, (uint32_t) n_kvh });
++    ggml_vk_dispatch_pipeline(ctx, subctx, pv, { sb, vb, db }, pc, { (uint32_t) CEIL_DIV((uint64_t) v->ne[0] / 4, 64), (uint32_t) n_tiles, (uint32_t) n_kvh });
 +    ggml_vk_sync_buffers(ctx, subctx);
 +    if (has_lse) {
 +        t.attn_node = dst;
@@ -280,7 +282,7 @@
  // Layer index of a node named `<kind>-<layer>` whose kind is `kind`, or -1.
  static int ggml_vk_keryx_layer_of(const char * name, const char * kind) {
      const char * dash = strrchr(name, '-');
-@@ -12644,7 +12781,7 @@
+@@ -12644,7 +12783,7 @@
              ggml_vk_keryx_tensor_rows(ctx, subctx, t, node, 2 * r + 1, t.prod[r].head ? ggml_vk_keryx_first_pos(t, ggml_nrows(node)) : t.pos_base);
          }
      }
@@ -290,23 +292,26 @@
          if (il < 0) {
              ggml_vk_keryx_fail(t, std::string("attention node ") + node->name + " names no layer");
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_common.glsl	1970-01-01 00:00:00.000000000 +0000
-+++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_common.glsl	2026-12-04 03:21:19.970639138 +0000
-@@ -0,0 +1,45 @@
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_common.glsl	2026-12-04 04:04:41.522926118 +0000
+@@ -0,0 +1,48 @@
 +// Keryx traced attention (verifiable inference): softmax(scale * Q.K^T + mask) . V over the node's
 +// own inputs - f32 queries, the q8_0 key and value cache views, the f16 mask - in three passes that
 +// share one push constant block:
-+//   keryx_attn_qk:   the scores, one invocation per key, the key decoded once for the G query
-+//                    heads of its key head (grouped-query attention);
++//   keryx_attn_qk:   the scores, one invocation per key, the key decoded once for a tile of 8
++//                    rows: the G query heads of its key head (grouped-query attention) of
++//                    NQ = 8 / G query rows;
 +//   keryx_attn_norm: per query row and head the maximum and the sum, the probabilities in place,
 +//                    and the log softmax mass the attention rule commits (as keryx_lse.comp);
 +//   keryx_attn_pv:   the output, one invocation per four output values, the value decoded once
-+//                    for the G heads.
-+// Scores and probabilities sit in a scratch buffer as s[((n * n_grp + gi) * n_kv + j) * G + g]:
-+// query row n, group gi = key head * gz + z-group, key j, head g of the group.
++//                    for the tile.
++// Scores and probabilities sit in a scratch buffer as s[((nt * n_kvh + kh) * n_kv + j) * 8 + r]:
++// tile nt = query row / NQ, key head kh, key j, row r = (query row % NQ) * G + head % G.
 +
 +#extension GL_EXT_control_flow_attributes : require
 +
-+layout(constant_id = 0) const uint G = 8;
++layout(constant_id = 0) const uint G = 8;   // query heads per key head: 1, 2, 4 or 8
++const uint NQ = 8u / G;                     // query rows of a tile
++#define R 8u
 +
 +layout(push_constant) uniform parameter {
 +    uint q_off;     // float offset of query row 0, head 0
@@ -324,8 +329,8 @@
 +    uint n_kv;
 +    uint dim_k;     // key head dimension, a multiple of 32
 +    uint dim_v;     // value head dimension, a multiple of 32
-+    uint gqa;       // query heads per key head: G * gz
-+    uint gz;        // groups of G query heads per key head
++    uint gqa;       // query heads per key head: G
++    uint n_q;       // query rows
 +    uint n_head;    // query heads
 +    float scale;
 +    uint o_off;     // float offset of output row 0, head 0
@@ -338,8 +343,8 @@
 +
 +#define NEG_INF uintBitsToFloat(0xFF800000u)
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_norm.comp	1970-01-01 00:00:00.000000000 +0000
-+++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_norm.comp	2026-12-04 03:20:42.381043767 +0000
-@@ -0,0 +1,72 @@
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_norm.comp	2026-12-04 04:04:41.523090511 +0000
+@@ -0,0 +1,69 @@
 +#version 450
 +
 +#include "keryx_attn_common.glsl"
@@ -385,44 +390,39 @@
 +    const uint tid = gl_LocalInvocationID.x;
 +    const uint n = gl_WorkGroupID.x;
 +    const uint h = gl_WorkGroupID.y;
-+    const uint hh = h % p.gqa;
-+    const uint gi = (h / p.gqa) * p.gz + hh / G;
-+    const uint g = hh % G;
-+    const uint n_grp = (p.n_head / p.gqa) * p.gz;
-+    const uint base = (n * n_grp + gi) * p.n_kv * G + g;
++    const uint n_kvh = p.n_head / p.gqa;
++    const uint base = (((n / NQ) * n_kvh + h / G) * p.n_kv) * R + (n % NQ) * G + h % G;
 +
 +    float mx = NEG_INF;
 +    for (uint j = tid; j < p.n_kv; j += 64u) {
-+        mx = max(mx, s[base + j * G]);
++        mx = max(mx, s[base + j * R]);
 +    }
 +    mx = reduce_max(mx);
 +    const bool any = !isinf(mx);
 +    float sum = 0.0;
 +    if (any) {
 +        for (uint j = tid; j < p.n_kv; j += 64u) {
-+            sum += exp(s[base + j * G] - mx);
++            sum += exp(s[base + j * R] - mx);
 +        }
 +    }
 +    sum = reduce_sum(sum);
 +    const float inv = sum > 0.0 ? 1.0 / sum : 0.0;
 +    for (uint j = tid; j < p.n_kv; j += 64u) {
-+        s[base + j * G] = any ? exp(s[base + j * G] - mx) * inv : 0.0;
++        s[base + j * R] = any ? exp(s[base + j * R] - mx) * inv : 0.0;
 +    }
 +    if (tid == 0u && p.has_lse != 0u) {
 +        lse[p.lse_off + n * p.lse_row + h] = sum > 0.0 ? mx + log(sum) : NEG_INF;
 +    }
 +}
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_pv.comp	1970-01-01 00:00:00.000000000 +0000
-+++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_pv.comp	2026-12-04 03:54:50.460941354 +0000
-@@ -0,0 +1,107 @@
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_pv.comp	2026-12-04 04:04:41.523141642 +0000
+@@ -0,0 +1,82 @@
 +#version 450
 +
 +#include "keryx_attn_common.glsl"
 +
 +layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 +
-+layout(binding = 0) readonly buffer S { float s[]; };
-+layout(binding = 0) readonly buffer S2 { vec2 s2[]; };
 +layout(binding = 0) readonly buffer S4 { vec4 s4[]; };
 +layout(binding = 1) readonly buffer V { uint v[]; };
 +layout(binding = 2) writeonly buffer D { float o[]; };
@@ -442,55 +442,30 @@
 +    if (c * 4u >= p.dim_v) {
 +        return;
 +    }
-+    const uint n = gl_WorkGroupID.y;
-+    const uint gi = gl_WorkGroupID.z;
-+    const uint kh = gi / p.gz;
-+    const uint h0 = kh * p.gqa + (gi % p.gz) * G;
-+    const uint n_grp = (p.n_head / p.gqa) * p.gz;
-+    const uint sb = (n * n_grp + gi) * p.n_kv * G;
++    const uint nt = gl_WorkGroupID.y;
++    const uint kh = gl_WorkGroupID.z;
++    const uint n_kvh = p.n_head / p.gqa;
++    const uint sb4 = ((nt * n_kvh + kh) * p.n_kv) * 2u;   // vec4 index: 8 rows per key
 +    const uint vb = p.v_off + kh * p.v_head + 34u * (c / 8u);
 +    const uint vw = vb + 2u + 4u * (c % 8u);
 +
-+    vec4 acc[G];
-+    [[unroll]] for (uint g = 0u; g < G; g++) {
-+        acc[g] = vec4(0.0);
++    vec4 acc[R];
++    [[unroll]] for (uint r = 0u; r < R; r++) {
++        acc[r] = vec4(0.0);
 +    }
 +    // Word-aligned values (the cache lays them out so): the scale and the four values of this
 +    // invocation sit at fixed places of two or three words of every row.
 +    const bool fast = ((p.v_off | p.v_row | p.v_head) & 3u) == 0u;
-+    const uint blk = c / 8u;
 +    const uint ci = c % 8u;
-+    const bool even = (blk & 1u) == 0u;
++    const bool even = ((c / 8u) & 1u) == 0u;
 +    const uint w_scale = even ? (vb >> 2) : ((vb - 2u) >> 2);
 +    const uint w_val = even ? (vb >> 2) + ci : ((vb - 2u) >> 2) + 1u + ci;
 +    const uint row4 = p.v_row >> 2;
 +    for (uint j = 0u; j < p.n_kv; j++) {
-+        float pr[G];
-+        if (G == 8u) {
-+            const vec4 a = s4[(sb >> 2) + j * 2u];
-+            const vec4 b = s4[(sb >> 2) + j * 2u + 1u];
-+            if (a == vec4(0.0) && b == vec4(0.0)) {
-+                continue;
-+            }
-+            pr[0] = a.x; pr[1 % G] = a.y; pr[2 % G] = a.z; pr[3 % G] = a.w;
-+            pr[4 % G] = b.x; pr[5 % G] = b.y; pr[6 % G] = b.z; pr[7 % G] = b.w;
-+        } else if (G == 4u) {
-+            const vec4 a = s4[(sb >> 2) + j];
-+            if (a == vec4(0.0)) {
-+                continue;
-+            }
-+            pr[0] = a.x; pr[1 % G] = a.y; pr[2 % G] = a.z; pr[3 % G] = a.w;
-+        } else if (G == 2u) {
-+            const vec2 a = s2[(sb >> 1) + j];
-+            if (a == vec2(0.0)) {
-+                continue;
-+            }
-+            pr[0] = a.x; pr[1 % G] = a.y;
-+        } else {
-+            pr[0] = s[sb + j];
-+            if (pr[0] == 0.0) {
-+                continue;
-+            }
++        const vec4 a = s4[sb4 + j * 2u];
++        const vec4 b = s4[sb4 + j * 2u + 1u];
++        if (a == vec4(0.0) && b == vec4(0.0)) {
++            continue;
 +        }
 +        float d;
 +        int w;
@@ -510,21 +485,23 @@
 +            w = int(word_at(vw + ro));
 +        }
 +        const vec4 val = d * vec4(ivec4(w << 24, w << 16, w << 8, w) >> 24);
-+        [[unroll]] for (uint g = 0u; g < G; g++) {
-+            acc[g] += pr[g] * val;
-+        }
++        acc[0] += a.x * val; acc[1] += a.y * val; acc[2] += a.z * val; acc[3] += a.w * val;
++        acc[4] += b.x * val; acc[5] += b.y * val; acc[6] += b.z * val; acc[7] += b.w * val;
 +    }
-+    [[unroll]] for (uint g = 0u; g < G; g++) {
-+        const uint oi = p.o_off + n * p.o_row + (h0 + g) * p.o_head + c * 4u;
-+        o[oi] = acc[g].x;
-+        o[oi + 1u] = acc[g].y;
-+        o[oi + 2u] = acc[g].z;
-+        o[oi + 3u] = acc[g].w;
++    [[unroll]] for (uint r = 0u; r < R; r++) {
++        const uint n = nt * NQ + r / G;
++        if (n < p.n_q) {
++            const uint oi = p.o_off + n * p.o_row + (kh * G + r % G) * p.o_head + c * 4u;
++            o[oi] = acc[r].x;
++            o[oi + 1u] = acc[r].y;
++            o[oi + 2u] = acc[r].z;
++            o[oi + 3u] = acc[r].w;
++        }
 +    }
 +}
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_qk.comp	1970-01-01 00:00:00.000000000 +0000
-+++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_qk.comp	2026-12-04 03:54:50.460830062 +0000
-@@ -0,0 +1,113 @@
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_qk.comp	2026-12-04 04:04:41.523005229 +0000
+@@ -0,0 +1,118 @@
 +#version 450
 +
 +#include "keryx_attn_common.glsl"
@@ -552,32 +529,39 @@
 +    if (j >= p.n_kv) {
 +        return;
 +    }
-+    const uint n = gl_WorkGroupID.y;
-+    const uint gi = gl_WorkGroupID.z;
-+    const uint kh = gi / p.gz;
-+    const uint h0 = kh * p.gqa + (gi % p.gz) * G;
-+    const uint n_grp = (p.n_head / p.gqa) * p.gz;
-+    const uint so = ((n * n_grp + gi) * p.n_kv + j) * G;
++    const uint nt = gl_WorkGroupID.y;
++    const uint kh = gl_WorkGroupID.z;
++    const uint n_kvh = p.n_head / p.gqa;
++    const uint so = ((nt * n_kvh + kh) * p.n_kv + j) * R;
 +
-+    float mk = 0.0;
-+    if (p.has_mask != 0u) {
-+        const uint e = p.m_off + n * p.m_row + j;
-+        const vec2 pair = unpackHalf2x16(m[e >> 1]);
-+        mk = (e & 1u) == 0u ? pair.x : pair.y;
++    // Row r of the tile: query row nt * NQ + r / G (clamped past the batch, its result unused),
++    // head kh * G + r % G.
++    float mk[R];
++    uint qrow[R];
++    bool live = false;
++    [[unroll]] for (uint r = 0u; r < R; r++) {
++        const uint n = min(nt * NQ + r / G, p.n_q - 1u);
++        qrow[r] = p.q_off + n * p.q_row + (kh * G + r % G) * p.q_head;
++        mk[r] = 0.0;
++        if (p.has_mask != 0u) {
++            const uint e = p.m_off + n * p.m_row + j;
++            const vec2 pair = unpackHalf2x16(m[e >> 1]);
++            mk[r] = (e & 1u) == 0u ? pair.x : pair.y;
++        }
++        live = live || !(isinf(mk[r]) && mk[r] < 0.0);
 +    }
-+    if (isinf(mk) && mk < 0.0) {
-+        [[unroll]] for (uint g = 0u; g < G; g++) {
-+            s[so + g] = NEG_INF;
++    if (!live) {
++        [[unroll]] for (uint r = 0u; r < R; r++) {
++            s[so + r] = NEG_INF;
 +        }
 +        return;
 +    }
 +
-+    const uint qb = p.q_off + n * p.q_row + h0 * p.q_head;
 +    const uint kb = p.k_off + j * p.k_row + kh * p.k_head;
 +    const uint n_blocks = p.dim_k / 32u;
-+    float acc[G];
-+    [[unroll]] for (uint g = 0u; g < G; g++) {
-+        acc[g] = 0.0;
++    float acc[R];
++    [[unroll]] for (uint r = 0u; r < R; r++) {
++        acc[r] = 0.0;
 +    }
 +    // Word-aligned keys of an even number of blocks and queries on vec4 boundaries (the cache
 +    // and the graph lay them out so): two q8_0 blocks are 17 words - scale, 32 values, scale,
@@ -585,8 +569,6 @@
 +    const bool fast = ((p.k_off | p.k_row | p.k_head) & 3u) == 0u && (n_blocks & 1u) == 0u && ((p.q_off | p.q_row | p.q_head) & 3u) == 0u;
 +    if (fast) {
 +        const uint kw = kb >> 2;
-+        const uint q4b = qb >> 2;
-+        const uint q4h = p.q_head >> 2;
 +        for (uint b2 = 0u; b2 < n_blocks / 2u; b2++) {
 +            const uint w0 = kw + 17u * b2;
 +            uint w[17];
@@ -603,16 +585,16 @@
 +                const int y = int(w[9u + i]);
 +                kc[i] = vec4(ivec4(y << 24, y << 16, y << 8, y) >> 24);
 +            }
-+            [[unroll]] for (uint g = 0u; g < G; g++) {
-+                const uint qi = q4b + g * q4h + 16u * b2;
++            [[unroll]] for (uint r = 0u; r < R; r++) {
++                const uint qi = (qrow[r] >> 2) + 16u * b2;
 +                float t0 = 0.0;
 +                float t1 = 0.0;
 +                [[unroll]] for (uint i = 0u; i < 8u; i++) {
 +                    t0 += dot(ka[i], q4[qi + i]);
 +                    t1 += dot(kc[i], q4[qi + 8u + i]);
 +                }
-+                acc[g] += d0 * t0;
-+                acc[g] += d1 * t1;
++                acc[r] += d0 * t0;
++                acc[r] += d1 * t1;
 +            }
 +        }
 +    } else {
@@ -624,18 +606,18 @@
 +                const int w = int(word_at(bo + 2u + 4u * i));
 +                kv[i] = vec4(ivec4(w << 24, w << 16, w << 8, w) >> 24);
 +            }
-+            [[unroll]] for (uint g = 0u; g < G; g++) {
-+                const uint qi = qb + g * p.q_head + 32u * b;
++            [[unroll]] for (uint r = 0u; r < R; r++) {
++                const uint qi = qrow[r] + 32u * b;
 +                float t = 0.0;
 +                [[unroll]] for (uint i = 0u; i < 8u; i++) {
 +                    t += dot(kv[i], vec4(q[qi + 4u * i], q[qi + 4u * i + 1u], q[qi + 4u * i + 2u], q[qi + 4u * i + 3u]));
 +                }
-+                acc[g] += d * t;
++                acc[r] += d * t;
 +            }
 +        }
 +    }
-+    [[unroll]] for (uint g = 0u; g < G; g++) {
-+        s[so + g] = p.scale * acc[g] + mk;
++    [[unroll]] for (uint r = 0u; r < R; r++) {
++        s[so + r] = p.scale * acc[r] + mk[r];
 +    }
 +}
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp	2026-12-03 16:35:45.696413298 +0000
