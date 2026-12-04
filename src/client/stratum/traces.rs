@@ -57,6 +57,11 @@ fn kept() -> &'static Mutex<HashMap<String, Kept>> {
     })
 }
 
+/// Loads the stored traces (once). Called at connect so that no answer waits for the disk.
+pub(super) fn warm() {
+    let _ = kept();
+}
+
 /// Keeps the trace of a pool-dispatched answer (memory + disk) for later openings.
 pub(super) fn keep(request_hash_hex: &str, request_hash: [u8; 32], model_id: [u8; 32], tier: u8, max_tokens: u32, gpu: usize, trace: Arc<ResponseTrace>) {
     let at = now();

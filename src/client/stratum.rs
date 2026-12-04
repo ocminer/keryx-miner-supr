@@ -1313,6 +1313,9 @@ impl StratumHandler {
         ipfs_url: String,
     ) -> Result<Box<Self>, Error> {
         info!("Connecting to {}", address);
+        // The stored answer traces are read from disk now, not in front of the first answer:
+        // with large traces on disk that load took seconds of the answer window.
+        tokio::task::spawn_blocking(traces::warm);
         let proof_encoding = Arc::new(ProofEncoding::for_pool(&address));
         let runtime_generation = keryx_miner::runtime_stats::begin_connection(
             keryx_miner::runtime_stats::MiningMode::Pool,
