@@ -5,8 +5,8 @@
 
 struct KeryxVkTrace {
     uint32_t max_ctx = 0;
-    // Tokens fed per traced step: 8, or 64 for a model without recurrent layers (set when the
-    // trace is configured). A product costs little more for 64 tokens than for 8 (per-node work
+    // Tokens fed per traced step: 8, or 64 for a model without recurrent layers on a card of
+    // 20 GB or more (set when the trace is configured). A product costs little more for 64 tokens than for 8 (per-node work
     // dominates), so wide steps read a prompt about three times faster. Models with recurrent
     // layers keep steps of 8: their per-token state updates gain little, and their record slots
     // hold 8 tokens (VK_KERYX_REC_TOKENS).
@@ -220,8 +220,14 @@ int keryx_llama_trace_configure(KeryxLlama* h, const void* manifest, size_t mani
         char arch[64] = {};
         if (llama_model_meta_val_str(h->model, "general.architecture", arch, sizeof(arch)) > 0 && strcmp(arch, "kimi-linear") == 0)
             h->trace->physical_batch = 1;
-        else if (!llama_model_is_recurrent(h->model) && !llama_model_is_hybrid(h->model) && !keryx_vk_is_decision_model(h->model))
-            h->trace->physical_batch = 64;
+        else if (!llama_model_is_recurrent(h->model) && !llama_model_is_hybrid(h->model) && !keryx_vk_is_decision_model(h->model)) {
+            // Only on a card of 20 GB or more: on a 16 GB card that a model nearly fills, the
+            // wider context was sometimes pushed out of video memory and ran thirty times slower.
+            // The card's size, not its free memory: a replay after a restart must pick the same width.
+            size_t vram_free = 0, vram_total = 0;
+            ggml_backend_vk_get_device_memory(h->gpu, &vram_free, &vram_total);
+            if (vram_total >= (size_t)19 << 30) h->trace->physical_batch = 64;
+        }
         if (const char* wide = getenv("KERYX_VK_TRACE_BATCH")) {
             // Diagnostics: tokens fed per traced step (the declared batch is unaffected). Answers
             // can only be replayed with the step width they were given with.
