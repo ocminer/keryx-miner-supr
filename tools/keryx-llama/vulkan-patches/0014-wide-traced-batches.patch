@@ -1,5 +1,27 @@
---- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-+++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h	2026-12-03 16:35:45.653269423 +0000
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-push-constants.h	2026-12-04 03:20:42.394667484 +0000
+@@ -921,6 +921,19 @@
+     uint32_t o_row;
+ };
+ 
++// Must match the push constant block of keryx_attn_common.glsl.
++struct vk_keryx_attn_push_constants {
++    uint32_t q_off, q_row, q_head;
++    uint32_t k_off, k_row, k_head;
++    uint32_t v_off, v_row, v_head;
++    uint32_t m_off, m_row, has_mask;
++    uint32_t n_kv, dim_k, dim_v;
++    uint32_t gqa, gz, n_head;
++    float    scale;
++    uint32_t o_off, o_head, o_row;
++    uint32_t lse_off, lse_row, has_lse;
++};
++
+ struct vk_op_flash_attn_split_k_reduce_push_constants {
+     uint32_t D;
+     uint32_t ne1;
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h	2026-12-03 16:35:45.678766610 +0000
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h	2026-12-04 03:20:42.394496451 +0000
 @@ -381,6 +381,9 @@
  };
  
@@ -10,7 +32,14 @@
  
  static constexpr uint32_t p021_max_gqa_ratio = 8;
  
-@@ -819,11 +822,11 @@
+@@ -814,16 +817,18 @@
+     vk_pipeline pipeline_keryx_trace;
+     // Keryx canonical trace, attention rule: log softmax mass of flash-attention rows (keryx_lse.comp).
+     vk_pipeline pipeline_keryx_lse;
++    // Traced attention (keryx_attn_*.comp), per G = 1, 2, 4, 8 query heads per group.
++    vk_pipeline pipeline_keryx_attn_qk[4], pipeline_keryx_attn_pv[4], pipeline_keryx_attn_norm[4];
+     // Keryx canonical trace, attention rule: delta-rule records of gated-delta-net heads (keryx_rec.comp).
+     vk_pipeline pipeline_keryx_rec;
  
      vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
      vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
@@ -25,9 +54,20 @@
      vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
  
      vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
---- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-+++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -2993,7 +2993,7 @@
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-03 16:35:45.703499791 +0000
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-04 03:43:22.449061408 +0000
+@@ -295,6 +295,10 @@
+     // position, [lse_layers][max_pos][lse_heads] f32, written by `keryx_lse.comp` after each
+     // flash-attention node while armed.
+     vk_buffer lse;
++    // Scores of the traced attention kernel (keryx_attn_*.comp), sized on first use; the node whose
++    // masses that kernel already wrote.
++    vk_buffer attn;
++    const ggml_tensor * attn_node = nullptr;
+     uint32_t lse_layers = 0, lse_heads = 0;
+     // Attention rule, recurrent layers: per batch, the delta-rule record of every head of every
+     // recurrent layer at every token, [slot][head][VK_KERYX_REC_TOKENS][rec_bytes], written by
+@@ -2993,7 +2997,7 @@
                                                (use_subgroups16 && w == DMMV_WG_SIZE_LARGE) ? SHADER_REDUCTION_MODE_HYBRID :
                                                SHADER_REDUCTION_MODE_SHMEM;
  
@@ -36,7 +76,19 @@
              ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_F32 ][i], "mul_mat_vec_f32_f32_f32",  arr_dmmv_f32_f32_f32_len[reduc],  arr_dmmv_f32_f32_f32_data[reduc],  "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {wg_size_subgroup, 1, i+1}, 1, false, use_subgroups, force_subgroup_size);
              ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_F16 ][i], "mul_mat_vec_f16_f32_f32",  arr_dmmv_f16_f32_f32_len[reduc],  arr_dmmv_f16_f32_f32_data[reduc],  "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {wg_size_subgroup, 2, i+1}, 1, false, use_subgroups, force_subgroup_size);
              ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_f32_f32[w][GGML_TYPE_BF16][i], "mul_mat_vec_bf16_f32_f32", arr_dmmv_bf16_f32_f32_len[reduc], arr_dmmv_bf16_f32_f32_data[reduc], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {2, 1, 1}, {wg_size_subgroup, 2, i+1}, 1, false, use_subgroups, force_subgroup_size);
-@@ -5593,7 +5593,7 @@
+@@ -3317,6 +3321,11 @@
+     ggml_vk_create_pipeline(device, device->pipeline_keryx_trace, "keryx_trace", keryx_trace_len, keryx_trace_data, "main", 4, sizeof(vk_keryx_trace_push_constants), {1, 1, 1}, {}, 1);
+     // One workgroup per (query row, head).
+     ggml_vk_create_pipeline(device, device->pipeline_keryx_lse, "keryx_lse", keryx_lse_len, keryx_lse_data, "main", 4, sizeof(vk_keryx_lse_push_constants), {1, 1, 1}, {}, 1);
++    for (uint32_t i = 0; i < 4; i++) {
++        ggml_vk_create_pipeline(device, device->pipeline_keryx_attn_qk[i], "keryx_attn_qk", keryx_attn_qk_len, keryx_attn_qk_data, "main", 4, sizeof(vk_keryx_attn_push_constants), {1, 1, 1}, {1u << i}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_keryx_attn_norm[i], "keryx_attn_norm", keryx_attn_norm_len, keryx_attn_norm_data, "main", 2, sizeof(vk_keryx_attn_push_constants), {1, 1, 1}, {1u << i}, 1);
++        ggml_vk_create_pipeline(device, device->pipeline_keryx_attn_pv[i], "keryx_attn_pv", keryx_attn_pv_len, keryx_attn_pv_data, "main", 3, sizeof(vk_keryx_attn_push_constants), {1, 1, 1}, {1u << i}, 1);
++    }
+     // One workgroup per (head, token).
+     ggml_vk_create_pipeline(device, device->pipeline_keryx_rec, "keryx_rec", keryx_rec_len, keryx_rec_data, "main", 7, sizeof(vk_keryx_rec_push_constants), {1, 1, 1}, {}, 1);
+ 
+@@ -5593,7 +5602,7 @@
  static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * ctx, ggml_type a_type, ggml_type b_type, uint32_t num_cols, uint32_t m, uint32_t k) {
      VK_LOG_DEBUG("ggml_vk_get_dequantize_mul_mat_vec()");
      GGML_ASSERT(b_type == GGML_TYPE_F32 || b_type == GGML_TYPE_F16 || b_type == GGML_TYPE_Q8_1);
@@ -45,7 +97,7 @@
  
      if (b_type == GGML_TYPE_Q8_1) {
          switch (a_type) {
-@@ -7382,7 +7382,7 @@
+@@ -7382,7 +7391,7 @@
          ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx, true);
      // mul_mat_vec supports batching ne12*ne13 when ne11==1, or treating ne11 as the batch size (up to four)
      // when ne12 and ne13 are one.
@@ -54,7 +106,7 @@
                 (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || ggml_is_quantized(src0->type))) {
          ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
      } else {
-@@ -8012,7 +8012,15 @@
+@@ -8012,7 +8021,15 @@
      ggml_tensor * dst = cgraph->nodes[node_idx];
      ggml_tensor * src0 = dst->src[0];
      ggml_tensor * src2 = dst->src[2];
@@ -71,7 +123,28 @@
  }
  
  void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
-@@ -8195,6 +8203,9 @@
+@@ -8127,6 +8144,9 @@
+     return supported;
+ }
+ 
++static bool ggml_vk_keryx_attn(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v,
++                               const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst);
++
+ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
+     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
+     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
+@@ -8146,6 +8166,10 @@
+     GGML_TENSOR_LOCALS(int64_t, ne,  dst, ne)
+     GGML_TENSOR_LOCALS(size_t,  nb,  dst, nb)
+ 
++    if (ggml_vk_keryx_attn(ctx, subctx, q, k, v, mask, sinks, dst)) {
++        return;
++    }
++
+     const uint32_t nem0 = mask ? mask->ne[0] : 0;
+     const uint32_t nem1 = mask ? mask->ne[1] : 0;
+     const uint32_t nem2 = mask ? mask->ne[2] : 0;
+@@ -8195,6 +8219,9 @@
      };
      const bool k_quant = k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_BF16 && k->type != GGML_TYPE_F32;
      const bool v_quant = v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_BF16 && v->type != GGML_TYPE_F32;
@@ -81,7 +154,7 @@
      const bool use_dequant_kv = k_quant && v_quant && neq1 >= 64 &&
                                  is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                  (uint64_t)ggml_nelements(k) * sizeof(ggml_fp16_t) <= ctx->device->properties.limits.maxStorageBufferRange &&
-@@ -8214,7 +8225,7 @@
+@@ -8214,7 +8241,7 @@
      vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 512, KV, k_type_eff, v_type_eff, f32acc);
      const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
  
@@ -90,3 +163,408 @@
          qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
          // grouped query attention - make the N dimension equal to gqa_ratio, reduce
          // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
+@@ -12450,6 +12477,116 @@
+     return -1;
+ }
+ 
++static int ggml_vk_keryx_layer_of(const char * name, const char * kind);
++
++// Traced attention of a batch of more than 8 queries (keryx_attn_*.comp): scores, normalisation
++// with the attention rule's masses, output. Returns false when the node is not of the supported
++// shape (or no trace is armed): the caller then runs the ordinary kernel. Which kernel a node gets
++// depends on its shapes alone, so a replay takes the same one.
++static bool ggml_vk_keryx_attn(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v,
++                               const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
++    if (!ggml_vk_keryx_armed(ctx->device)) {
++        return false;
++    }
++    vk_keryx_trace & t = vk_keryx_traces[ctx->device->idx];
++    t.attn_node = nullptr;
++    float scale, max_bias, softcap;
++    memcpy(&scale, (const float *) dst->op_params + 0, sizeof(float));
++    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
++    memcpy(&softcap, (const float *) dst->op_params + 2, sizeof(float));
++    const uint64_t n_q = (uint64_t) q->ne[1], n_head = (uint64_t) q->ne[2], n_kvh = (uint64_t) k->ne[2], n_kv = (uint64_t) k->ne[1];
++    if (n_q <= 8 || sinks || max_bias != 0.0f || softcap != 0.0f ||
++        q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_Q8_0 || v->type != GGML_TYPE_Q8_0 || dst->type != GGML_TYPE_F32 ||
++        (mask && (mask->type != GGML_TYPE_F16 || (uint64_t) mask->ne[0] != n_kv || (uint64_t) mask->ne[1] < n_q || mask->ne[2] > 1 || mask->ne[3] > 1 || mask->nb[0] != 2)) ||
++        q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1 || q->ne[0] != k->ne[0] || q->ne[0] % 32 != 0 || v->ne[0] % 32 != 0 ||
++        n_kvh == 0 || v->ne[2] != k->ne[2] || v->ne[1] != k->ne[1] || n_head % n_kvh != 0 ||
++        q->nb[0] != 4 || dst->nb[0] != 4 || dst->ne[0] != v->ne[0] || (uint64_t) dst->ne[1] != n_head || (uint64_t) dst->ne[2] != n_q || dst->ne[3] != 1) {
++        return false;
++    }
++    const uint32_t gqa = (uint32_t) (n_head / n_kvh);
++    if (gqa != 1 && gqa != 2 && gqa != 4 && gqa != 8) {
++        return false;
++    }
++    uint32_t gi = 0;
++    while ((1u << gi) < gqa) {
++        gi++;
++    }
++    const uint64_t need = n_q * n_head * n_kv * 4;
++    if (need > UINT32_MAX) {
++        return false;
++    }
++    if (!t.attn || t.attn->size < need) {
++        // Sized for the widest batch at the longest context, so it is created once.
++        const uint64_t full = (uint64_t) mul_mat_vec_keryx_max_cols * n_head * std::max<uint64_t>(t.max_pos, n_kv) * 4;
++        if (t.attn || full > UINT32_MAX || full < need) {
++            return false;
++        }
++        try {
++            t.attn = ggml_vk_create_buffer_device(ctx->device, (size_t) full);
++        } catch (const std::exception &) {
++            t.attn.reset();
++            return false;
++        }
++        if (!t.attn) {
++            return false;
++        }
++    }
++    const vk_subbuffer qb = ggml_vk_tensor_subbuffer(ctx, q, true);
++    const vk_subbuffer kb = ggml_vk_tensor_subbuffer(ctx, k, true);
++    const vk_subbuffer vb = ggml_vk_tensor_subbuffer(ctx, v, true);
++    const vk_subbuffer db = ggml_vk_tensor_subbuffer(ctx, dst, true);
++    const vk_subbuffer mb = mask ? ggml_vk_tensor_subbuffer(ctx, mask, true) : qb;
++    const uint64_t q_mis = ggml_vk_tensor_buffer_offset(ctx, q) - qb.offset;
++    const uint64_t k_mis = ggml_vk_tensor_buffer_offset(ctx, k) - kb.offset;
++    const uint64_t v_mis = ggml_vk_tensor_buffer_offset(ctx, v) - vb.offset;
++    const uint64_t d_mis = ggml_vk_tensor_buffer_offset(ctx, dst) - db.offset;
++    const uint64_t m_mis = mask ? ggml_vk_tensor_buffer_offset(ctx, mask) - mb.offset : 0;
++    if (q_mis % 4 != 0 || q->nb[1] % 4 != 0 || q->nb[2] % 4 != 0 || d_mis % 4 != 0 || dst->nb[1] % 4 != 0 || dst->nb[2] % 4 != 0 ||
++        m_mis % 2 != 0 || (mask && mask->nb[1] % 2 != 0)) {
++        return false;
++    }
++    // The masses of the attention rule, when they are captured for this layer.
++    uint32_t has_lse = 0, lse_off = 0;
++    if (t.lse) {
++        const int il = ggml_vk_keryx_layer_of(dst->name, "__fattn__");
++        if (il < 0 || (uint32_t) il >= t.lse_layers || n_head > t.lse_heads || n_q != t.n_tokens || t.pos_base + n_q > t.max_pos) {
++            return false;  // the ordinary kernel and capture report what is wrong
++        }
++        has_lse = 1;
++        lse_off = (uint32_t) (((uint64_t) il * t.max_pos + t.pos_base) * t.lse_heads);
++    }
++    const vk_subbuffer sb = { t.attn, 0, t.attn->size };
++    const vk_subbuffer lb = t.lse ? vk_subbuffer{ t.lse, 0, t.lse->size } : sb;
++    vk_pipeline & qk = ctx->device->pipeline_keryx_attn_qk[gi];
++    vk_pipeline & nm = ctx->device->pipeline_keryx_attn_norm[gi];
++    vk_pipeline & pv = ctx->device->pipeline_keryx_attn_pv[gi];
++    ggml_pipeline_request_descriptor_sets(ctx, qk, 1);
++    ggml_pipeline_request_descriptor_sets(ctx, nm, 1);
++    ggml_pipeline_request_descriptor_sets(ctx, pv, 1);
++    const vk_keryx_attn_push_constants pc = {
++        (uint32_t) (q_mis / 4), (uint32_t) (q->nb[1] / 4), (uint32_t) (q->nb[2] / 4),
++        (uint32_t) k_mis, (uint32_t) k->nb[1], (uint32_t) k->nb[2],
++        (uint32_t) v_mis, (uint32_t) v->nb[1], (uint32_t) v->nb[2],
++        (uint32_t) (m_mis / 2), mask ? (uint32_t) (mask->nb[1] / 2) : 0u, mask ? 1u : 0u,
++        (uint32_t) n_kv, (uint32_t) q->ne[0], (uint32_t) v->ne[0],
++        gqa, 1u, (uint32_t) n_head,
++        scale,
++        (uint32_t) (d_mis / 4), (uint32_t) (dst->nb[1] / 4), (uint32_t) (dst->nb[2] / 4),
++        lse_off, t.lse_heads, has_lse,
++    };
++    ggml_vk_sync_buffers(ctx, subctx);
++    ggml_vk_dispatch_pipeline(ctx, subctx, qk, { qb, kb, mb, sb }, pc, { (uint32_t) CEIL_DIV(n_kv, 64), (uint32_t) n_q, (uint32_t) n_kvh });
++    ggml_vk_sync_buffers(ctx, subctx);
++    ggml_vk_dispatch_pipeline(ctx, subctx, nm, { sb, lb }, pc, { (uint32_t) n_q, (uint32_t) n_head, 1 });
++    ggml_vk_sync_buffers(ctx, subctx);
++    ggml_vk_dispatch_pipeline(ctx, subctx, pv, { sb, vb, db }, pc, { (uint32_t) CEIL_DIV((uint64_t) v->ne[0] / 4, 64), (uint32_t) n_q, (uint32_t) n_kvh });
++    ggml_vk_sync_buffers(ctx, subctx);
++    if (has_lse) {
++        t.attn_node = dst;
++    }
++    return true;
++}
++
+ // Layer index of a node named `<kind>-<layer>` whose kind is `kind`, or -1.
+ static int ggml_vk_keryx_layer_of(const char * name, const char * kind) {
+     const char * dash = strrchr(name, '-');
+@@ -12644,7 +12781,7 @@
+             ggml_vk_keryx_tensor_rows(ctx, subctx, t, node, 2 * r + 1, t.prod[r].head ? ggml_vk_keryx_first_pos(t, ggml_nrows(node)) : t.pos_base);
+         }
+     }
+-    if (node->op == GGML_OP_FLASH_ATTN_EXT && t.lse) {
++    if (node->op == GGML_OP_FLASH_ATTN_EXT && t.lse && t.attn_node != node) {
+         const int il = ggml_vk_keryx_layer_of(node->name, "__fattn__");
+         if (il < 0) {
+             ggml_vk_keryx_fail(t, std::string("attention node ") + node->name + " names no layer");
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_common.glsl	1970-01-01 00:00:00.000000000 +0000
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_common.glsl	2026-12-04 03:21:19.970639138 +0000
+@@ -0,0 +1,45 @@
++// Keryx traced attention (verifiable inference): softmax(scale * Q.K^T + mask) . V over the node's
++// own inputs - f32 queries, the q8_0 key and value cache views, the f16 mask - in three passes that
++// share one push constant block:
++//   keryx_attn_qk:   the scores, one invocation per key, the key decoded once for the G query
++//                    heads of its key head (grouped-query attention);
++//   keryx_attn_norm: per query row and head the maximum and the sum, the probabilities in place,
++//                    and the log softmax mass the attention rule commits (as keryx_lse.comp);
++//   keryx_attn_pv:   the output, one invocation per four output values, the value decoded once
++//                    for the G heads.
++// Scores and probabilities sit in a scratch buffer as s[((n * n_grp + gi) * n_kv + j) * G + g]:
++// query row n, group gi = key head * gz + z-group, key j, head g of the group.
++
++#extension GL_EXT_control_flow_attributes : require
++
++layout(constant_id = 0) const uint G = 8;
++
++layout(push_constant) uniform parameter {
++    uint q_off;     // float offset of query row 0, head 0
++    uint q_row;     // floats between query rows
++    uint q_head;    // floats between query heads
++    uint k_off;     // byte offset of key 0, key head 0
++    uint k_row;     // bytes between keys
++    uint k_head;    // bytes between key heads
++    uint v_off;     // the same for the values
++    uint v_row;
++    uint v_head;
++    uint m_off;     // f16 offset of the mask row of query 0 (has_mask)
++    uint m_row;     // f16 values between mask rows
++    uint has_mask;
++    uint n_kv;
++    uint dim_k;     // key head dimension, a multiple of 32
++    uint dim_v;     // value head dimension, a multiple of 32
++    uint gqa;       // query heads per key head: G * gz
++    uint gz;        // groups of G query heads per key head
++    uint n_head;    // query heads
++    float scale;
++    uint o_off;     // float offset of output row 0, head 0
++    uint o_head;    // floats between output heads
++    uint o_row;     // floats between output rows
++    uint lse_off;   // float offset of query row 0, head 0 in the mass buffer (has_lse)
++    uint lse_row;   // floats between query rows there
++    uint has_lse;
++} p;
++
++#define NEG_INF uintBitsToFloat(0xFF800000u)
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_norm.comp	1970-01-01 00:00:00.000000000 +0000
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_norm.comp	2026-12-04 03:20:42.381043767 +0000
+@@ -0,0 +1,72 @@
++#version 450
++
++#include "keryx_attn_common.glsl"
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) buffer S { float s[]; };
++layout(binding = 1) writeonly buffer L { float lse[]; };
++
++shared float sh[64];
++
++float reduce_max(float v) {
++    const uint tid = gl_LocalInvocationID.x;
++    sh[tid] = v;
++    barrier();
++    for (uint w = 32u; w > 0u; w >>= 1u) {
++        if (tid < w) {
++            sh[tid] = max(sh[tid], sh[tid + w]);
++        }
++        barrier();
++    }
++    const float r = sh[0];
++    barrier();
++    return r;
++}
++
++float reduce_sum(float v) {
++    const uint tid = gl_LocalInvocationID.x;
++    sh[tid] = v;
++    barrier();
++    for (uint w = 32u; w > 0u; w >>= 1u) {
++        if (tid < w) {
++            sh[tid] = sh[tid] + sh[tid + w];
++        }
++        barrier();
++    }
++    const float r = sh[0];
++    barrier();
++    return r;
++}
++
++void main() {
++    const uint tid = gl_LocalInvocationID.x;
++    const uint n = gl_WorkGroupID.x;
++    const uint h = gl_WorkGroupID.y;
++    const uint hh = h % p.gqa;
++    const uint gi = (h / p.gqa) * p.gz + hh / G;
++    const uint g = hh % G;
++    const uint n_grp = (p.n_head / p.gqa) * p.gz;
++    const uint base = (n * n_grp + gi) * p.n_kv * G + g;
++
++    float mx = NEG_INF;
++    for (uint j = tid; j < p.n_kv; j += 64u) {
++        mx = max(mx, s[base + j * G]);
++    }
++    mx = reduce_max(mx);
++    const bool any = !isinf(mx);
++    float sum = 0.0;
++    if (any) {
++        for (uint j = tid; j < p.n_kv; j += 64u) {
++            sum += exp(s[base + j * G] - mx);
++        }
++    }
++    sum = reduce_sum(sum);
++    const float inv = sum > 0.0 ? 1.0 / sum : 0.0;
++    for (uint j = tid; j < p.n_kv; j += 64u) {
++        s[base + j * G] = any ? exp(s[base + j * G] - mx) * inv : 0.0;
++    }
++    if (tid == 0u && p.has_lse != 0u) {
++        lse[p.lse_off + n * p.lse_row + h] = sum > 0.0 ? mx + log(sum) : NEG_INF;
++    }
++}
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_pv.comp	1970-01-01 00:00:00.000000000 +0000
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_pv.comp	2026-12-04 03:20:42.384043811 +0000
+@@ -0,0 +1,64 @@
++#version 450
++
++#include "keryx_attn_common.glsl"
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) readonly buffer S { float s[]; };
++layout(binding = 1) readonly buffer V { uint v[]; };
++layout(binding = 2) writeonly buffer D { float o[]; };
++
++// The 32 bits at byte offset `off` of the value buffer (any alignment).
++uint word_at(uint off) {
++    const uint w = v[off >> 2];
++    const uint sh = (off & 3u) * 8u;
++    if (sh == 0u) {
++        return w;
++    }
++    return (w >> sh) | (v[(off >> 2) + 1u] << (32u - sh));
++}
++
++void main() {
++    const uint c = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;  // four output values
++    if (c * 4u >= p.dim_v) {
++        return;
++    }
++    const uint n = gl_WorkGroupID.y;
++    const uint gi = gl_WorkGroupID.z;
++    const uint kh = gi / p.gz;
++    const uint h0 = kh * p.gqa + (gi % p.gz) * G;
++    const uint n_grp = (p.n_head / p.gqa) * p.gz;
++    const uint sb = (n * n_grp + gi) * p.n_kv * G;
++    const uint vb = p.v_off + kh * p.v_head + 34u * (c / 8u);
++    const uint vw = vb + 2u + 4u * (c % 8u);
++
++    vec4 acc[G];
++    [[unroll]] for (uint g = 0u; g < G; g++) {
++        acc[g] = vec4(0.0);
++    }
++    for (uint j = 0u; j < p.n_kv; j++) {
++        float pr[G];
++        float any = 0.0;
++        [[unroll]] for (uint g = 0u; g < G; g++) {
++            pr[g] = s[sb + j * G + g];
++            any += pr[g];
++        }
++        if (any == 0.0) {
++            continue;
++        }
++        const uint ro = j * p.v_row;
++        const float d = unpackHalf2x16(word_at(vb + ro) & 0xFFFFu).x;
++        const int w = int(word_at(vw + ro));
++        const vec4 val = d * vec4(ivec4(w << 24, w << 16, w << 8, w) >> 24);
++        [[unroll]] for (uint g = 0u; g < G; g++) {
++            acc[g] += pr[g] * val;
++        }
++    }
++    [[unroll]] for (uint g = 0u; g < G; g++) {
++        const uint oi = p.o_off + n * p.o_row + (h0 + g) * p.o_head + c * 4u;
++        o[oi] = acc[g].x;
++        o[oi + 1u] = acc[g].y;
++        o[oi + 2u] = acc[g].z;
++        o[oi + 3u] = acc[g].w;
++    }
++}
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_qk.comp	1970-01-01 00:00:00.000000000 +0000
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_qk.comp	2026-12-04 03:20:42.378043723 +0000
+@@ -0,0 +1,74 @@
++#version 450
++
++#include "keryx_attn_common.glsl"
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++layout(binding = 0) readonly buffer Q { float q[]; };
++layout(binding = 1) readonly buffer K { uint k[]; };
++layout(binding = 2) readonly buffer M { uint m[]; };
++layout(binding = 3) writeonly buffer S { float s[]; };
++
++// The 32 bits at byte offset `off` of the key buffer (any alignment).
++uint word_at(uint off) {
++    const uint w = k[off >> 2];
++    const uint sh = (off & 3u) * 8u;
++    if (sh == 0u) {
++        return w;
++    }
++    return (w >> sh) | (k[(off >> 2) + 1u] << (32u - sh));
++}
++
++void main() {
++    const uint j = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
++    if (j >= p.n_kv) {
++        return;
++    }
++    const uint n = gl_WorkGroupID.y;
++    const uint gi = gl_WorkGroupID.z;
++    const uint kh = gi / p.gz;
++    const uint h0 = kh * p.gqa + (gi % p.gz) * G;
++    const uint n_grp = (p.n_head / p.gqa) * p.gz;
++    const uint so = ((n * n_grp + gi) * p.n_kv + j) * G;
++
++    float mk = 0.0;
++    if (p.has_mask != 0u) {
++        const uint e = p.m_off + n * p.m_row + j;
++        const vec2 pair = unpackHalf2x16(m[e >> 1]);
++        mk = (e & 1u) == 0u ? pair.x : pair.y;
++    }
++    if (isinf(mk) && mk < 0.0) {
++        [[unroll]] for (uint g = 0u; g < G; g++) {
++            s[so + g] = NEG_INF;
++        }
++        return;
++    }
++
++    const uint qb = p.q_off + n * p.q_row + h0 * p.q_head;
++    const uint kb = p.k_off + j * p.k_row + kh * p.k_head;
++    const uint n_blocks = p.dim_k / 32u;
++    float acc[G];
++    [[unroll]] for (uint g = 0u; g < G; g++) {
++        acc[g] = 0.0;
++    }
++    for (uint b = 0u; b < n_blocks; b++) {
++        const uint bo = kb + 34u * b;
++        const float d = unpackHalf2x16(word_at(bo) & 0xFFFFu).x;
++        vec4 kv[8];
++        [[unroll]] for (uint i = 0u; i < 8u; i++) {
++            const int w = int(word_at(bo + 2u + 4u * i));
++            kv[i] = vec4(ivec4(w << 24, w << 16, w << 8, w) >> 24);
++        }
++        [[unroll]] for (uint g = 0u; g < G; g++) {
++            const uint qi = qb + g * p.q_head + 32u * b;
++            float t = 0.0;
++            [[unroll]] for (uint i = 0u; i < 8u; i++) {
++                t += dot(kv[i], vec4(q[qi + 4u * i], q[qi + 4u * i + 1u], q[qi + 4u * i + 2u], q[qi + 4u * i + 3u]));
++            }
++            acc[g] += d * t;
++        }
++    }
++    [[unroll]] for (uint g = 0u; g < G; g++) {
++        s[so + g] = p.scale * acc[g] + mk;
++    }
++}
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp	2026-12-03 16:35:45.696413298 +0000
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp	2026-12-04 03:20:42.394217537 +0000
+@@ -946,6 +946,9 @@
+     // Keryx canonical trace (verifiable inference): BLAKE3 of captured rows.
+     string_to_spv("keryx_trace", "keryx_trace.comp", {});
+     string_to_spv("keryx_lse", "keryx_lse.comp", {});
++    string_to_spv("keryx_attn_qk", "keryx_attn_qk.comp", {});
++    string_to_spv("keryx_attn_norm", "keryx_attn_norm.comp", {});
++    string_to_spv("keryx_attn_pv", "keryx_attn_pv.comp", {});
+     string_to_spv("keryx_rec", "keryx_rec.comp", {});
+ 
+     string_to_spv("mul_f32", "mul.comp", {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}});
