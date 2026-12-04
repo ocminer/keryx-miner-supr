@@ -775,12 +775,16 @@ pub const AMD_H18_T2_MIN_VRAM_MB: u64 = 23_000;
 
 /// The tier `tier` mines in the H18 lineup on this backend: itself, except on AMD/OpenCL, where a
 /// tier above [`AMD_H18_MAX_TIER`] mines that one and t2 on a card below
-/// [`AMD_H18_T2_MIN_VRAM_MB`] mines t1 (the card keeps mining instead of stopping).
+/// [`AMD_H18_T2_MIN_VRAM_MB`] mines t1 (the card keeps mining instead of stopping). With several
+/// cards in one miner the smallest decides (measured: an RX 9070 XT 16 GB beside an RX 7900 XTX
+/// loaded t2 and read 2,048 positions in 16.8 s against 3.3 s).
 pub fn h18_backend_tier(tier: Tier) -> Tier {
     #[cfg(feature = "pom-opencl")]
     {
         // `KERYX_AMD_T2_MIN_VRAM_MB` moves the t2 threshold (qualification runs on other cards).
-        let vram = crate::pom_opencl::gpu0_global_mem_mb();
+        // The smallest selected card: every card of the process loads the same model, and any
+        // of them may be given a request.
+        let vram = crate::pom_opencl::min_gpu_global_mem_mb();
         match std::env::var("KERYX_AMD_T2_MIN_VRAM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
             Some(min) if tier as usize >= Tier::Default as usize => {
                 if vram.is_some_and(|v| v < min) { Tier::Light } else { Tier::Default }

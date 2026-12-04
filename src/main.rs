@@ -1472,8 +1472,8 @@ async fn run() -> Result<(), Error> {
         let h18_tier = keryx_miner::models::h18_backend_tier(tier);
         if keryx_miner::models::stage_post_h18() && h18_tier != tier {
             warn!(
-                "AMD/OpenCL: H18 tier {:?} cannot be mined on this AMD card in this version (AMD serves t0..t2; t2 needs \
-                 {} MiB of VRAM) — mining {} instead.",
+                "AMD/OpenCL: H18 tier {:?} cannot be mined by this AMD miner in this version (AMD serves t0..t2; t2 needs \
+                 {} MiB of VRAM on every card of the miner) — mining {} instead.",
                 tier,
                 keryx_miner::models::AMD_H18_T2_MIN_VRAM_MB,
                 keryx_miner::models::pom_model_for_tier(keryx_miner::pom::h18_activation_daa(), h18_tier).map_or("?", |s| s.name)

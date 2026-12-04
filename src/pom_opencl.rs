@@ -1960,6 +1960,19 @@ pub fn max_gpu_global_mem_mb() -> Option<u64> {
         .map(|b| b / (1024 * 1024))
 }
 
+/// The smallest total global memory, in MB, among the selected worker GPUs. The AMD backend
+/// holds one model per process, so a rule about what a card can serve in time has to hold for
+/// the smallest card. None if there is no selected OpenCL GPU or a size cannot be read.
+pub fn min_gpu_global_mem_mb() -> Option<u64> {
+    let mut min: Option<u64> = None;
+    for id in scoped_gpu_devices() {
+        let bytes = opencl3::device::Device::new(id as opencl3::types::cl_device_id).global_mem_size().ok()?;
+        let mb = bytes / (1024 * 1024);
+        min = Some(min.map_or(mb, |m| m.min(mb)));
+    }
+    min
+}
+
 /// First selected worker GPU's total global memory in MB via OpenCL
 /// (`CL_DEVICE_GLOBAL_MEM_SIZE`) — retained under the legacy `gpu0_*` name for API compatibility.
 /// This is the AMD analog of nvidia-smi's `memory.total`, so tier auto-selection follows the
