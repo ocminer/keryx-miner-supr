@@ -55,7 +55,7 @@
  
      vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-03 16:35:45.703499791 +0000
-+++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-04 04:04:41.530956030 +0000
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-04 04:15:42.433295785 +0000
 @@ -295,6 +295,10 @@
      // position, [lse_layers][max_pos][lse_heads] f32, written by `keryx_lse.comp` after each
      // flash-attention node while armed.
@@ -163,7 +163,41 @@
          qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
          // grouped query attention - make the N dimension equal to gqa_ratio, reduce
          // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
-@@ -12450,6 +12477,118 @@
+@@ -12303,6 +12330,11 @@
+ // `src_off + row * row_stride`; KIND_Q8 rows are `k_blocks` q8_1 blocks each, packed from word
+ // `src_off` as block_q8_1_x4 groups. Synchronized on both sides: the rows were written by the
+ // previous dispatch, and later nodes may reuse their memory.
++// Barriers around the hash dispatch of ggml_vk_keryx_rows: bit 0 before, bit 1 after. Two row
++// sets that are both complete (a product's input and its output) are hashed with one barrier
++// before the pair and one after it, so the device may run the two dispatches side by side.
++static thread_local int vk_keryx_rows_sync = 3;
++
+ static void ggml_vk_keryx_rows(ggml_backend_vk_context * ctx, vk_context & subctx, vk_keryx_trace & t, const vk_subbuffer & src,
+                                uint32_t src_off, uint32_t row_stride, uint64_t row_bytes, uint32_t kind, uint32_t k_blocks,
+                                uint64_t nrows, uint64_t first_pos, int leaf_a, int leaf_b, const char * what,
+@@ -12336,7 +12368,9 @@
+     // Binding 2 must hold a buffer even when nothing is captured.
+     const vk_subbuffer caps = t.caps ? vk_subbuffer{ t.caps, 0, t.caps->size } : leaves;
+     ggml_pipeline_request_descriptor_sets(ctx, pipe, 1 + (uint32_t) copies.size());
+-    ggml_vk_sync_buffers(ctx, subctx);
++    if (vk_keryx_rows_sync & 1) {
++        ggml_vk_sync_buffers(ctx, subctx);
++    }
+     vk_keryx_trace_push_constants pc = {
+         src_off, row_stride, (uint32_t) row_bytes, kind, k_blocks, (uint32_t) first_pos, t.nl,
+         leaf_a < 0 ? VK_KERYX_NO_LEAF : (uint32_t) leaf_a, leaf_b < 0 ? VK_KERYX_NO_LEAF : (uint32_t) leaf_b, 0, 0, input_slots, ids_off, ids_stride, body_words,
+@@ -12350,7 +12384,9 @@
+         ggml_vk_dispatch_pipeline(ctx, subctx, pipe, { src, leaves, caps, ids ? *ids : src }, cp, { 1, 1, 1 });
+         t.cap_len[c.second] = (uint32_t) row_bytes;
+     }
+-    ggml_vk_sync_buffers(ctx, subctx);
++    if (vk_keryx_rows_sync & 2) {
++        ggml_vk_sync_buffers(ctx, subctx);
++    }
+ }
+ 
+ // The f32 rows of `x` as leaf `leaf` of positions `first_pos`...
+@@ -12450,6 +12486,118 @@
      return -1;
  }
  
@@ -282,7 +316,26 @@
  // Layer index of a node named `<kind>-<layer>` whose kind is `kind`, or -1.
  static int ggml_vk_keryx_layer_of(const char * name, const char * kind) {
      const char * dash = strrchr(name, '-');
-@@ -12644,7 +12783,7 @@
+@@ -12609,13 +12757,17 @@
+                                  p.wtype == GGML_TYPE_Q4_K || p.wtype == GGML_TYPE_Q5_K;
+                 kind = ds4 ? VK_KERYX_KIND_Q8_DS4 : VK_KERYX_KIND_Q8_D4;
+             }
++            const bool with_output = p.form == 0 && p.bias < 0;
++            vk_keryx_rows_sync = with_output ? 1 : 3;
+             ggml_vk_keryx_rows(ctx, subctx, t, y, 0, 0, kp / 32 * 36 * slots, kind, (uint32_t) (k / 32), rows, first, 2 * r, -1,
+                                node->src[0]->name, slots);
+-            if (p.form == 0 && p.bias < 0) {
++            if (with_output) {
++                vk_keryx_rows_sync = 2;
+                 if (experts || heads) ggml_vk_keryx_grouped_output(ctx, subctx, t, node, experts ? node->src[2] : nullptr,
+                     experts ? (uint32_t)node->src[2]->ne[0] : slots, 2 * r + 1);
+                 else ggml_vk_keryx_tensor_rows(ctx, subctx, t, node, 2 * r + 1, p.head ? ggml_vk_keryx_first_pos(t, ggml_nrows(node)) : t.pos_base);
+             }
++            vk_keryx_rows_sync = 3;
+         }
+     } else if (node->op == GGML_OP_GLU) {
+         for (int s = 0; s < 2; s++) {
+@@ -12644,7 +12796,7 @@
              ggml_vk_keryx_tensor_rows(ctx, subctx, t, node, 2 * r + 1, t.prod[r].head ? ggml_vk_keryx_first_pos(t, ggml_nrows(node)) : t.pos_base);
          }
      }
