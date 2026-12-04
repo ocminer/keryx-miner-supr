@@ -12,10 +12,10 @@ t0 and t1 are decision models; t2..t7 serve chat. Until the gate the miner
 mines the current lineup as v0.16.9 and downloads its tier's H18 model in the
 background; at the gate each NVIDIA card swaps model without a restart. Linux
 NVIDIA (modern and legacy) supports H18. AMD cards mine H18 tiers t0 (Kev-4B),
-t1 (GLiDE-9B) and, from v0.18.2, t2 (Gemma-4-26B-A4B), answer requests and
-their audits, and change lineup at the gate by restarting themselves; an AMD
-card on a higher tier mines t2 from the gate. Use v0.18.2 on AMD: v0.18.1
-fails about 1 in 100 audits of a t1 answer.
+t1 (GLiDE-9B) and, from v0.18.2, t2 (Gemma-4-26B-A4B, 24 GB cards), answer
+requests and their audits, and change lineup at the gate by restarting
+themselves; an AMD card on a higher tier mines t2 from the gate. Use v0.18.2
+on AMD: v0.18.1 fails about 1 in 100 audits of a t1 answer.
 Windows NVIDIA is built by CI from the same source; H18 was not run on Windows hardware.
 [H18 lineup, switch and validation details](docs/H18.md).
 
@@ -297,9 +297,11 @@ H15 context-pad jobs. RDNA1 (RX 5600/5700) remains excluded from Vulkan mining b
 known buffer-address driver hang. These cards are not qualified for H15 mining by this release.
 
 **AMD and H18.** AMD cards mine the H18 tiers t0 (Kev-4B, 8 GB class), t1 (GLiDE-9B, 12 GB
-class) and, from v0.18.2, t2 (Gemma-4-26B-A4B, 16 GB class) and answer their requests and audits. The
+class) and, from v0.18.2, t2 (Gemma-4-26B-A4B, 24 GB cards) and answer their requests and audits. The
 H18 models of t3 and above are not served on AMD yet: a card on such a tier (pinned, forced or
-automatic) mines t2 from the gate, and a card with less than 15.5 GB of VRAM mines t1. The AMD backend keeps one model per process, so at the H18 gate (mainnet DAA
+automatic) mines t2 from the gate. All cards of an AMD miner load one model: the miner takes t2 only
+when every card it runs has at least 23,000 MiB of VRAM and mines t1 otherwise, so a 24 GB card
+beside smaller cards needs a miner process of its own to mine t2. The AMD backend keeps one model per process, so at the H18 gate (mainnet DAA
 171,205,000) the miner restarts itself and loads the H18 model, which it downloaded in the
 background; expect about two minutes without shares. On Linux the restart happens in place. On
 Windows the miner exits with code 75 and the bundled `start.bat` starts it again. See

@@ -24,14 +24,31 @@ AMD cards:
   precision with a shader built-in whose rounding the driver chooses, and
   Mesa RADV truncated very small values. They are now rounded to nearest
   explicitly. AMD rigs on v0.18.1 should update before the gate.
-- H18 tier **t2 (Gemma-4-26B-A4B, 16 GB class)** is mined and served: mining,
-  chat requests and their audit openings. AMD now serves t0, t1 and t2; a card
-  on a higher tier mines t2, or t1 when it has less than 15.5 GB of VRAM.
+- H18 tier **t2 (Gemma-4-26B-A4B)** is mined and served on **24 GB cards**:
+  mining, chat requests and their audit openings. AMD now serves t0, t1 and
+  t2; a card on a higher tier mines t2.
+- All cards of an AMD miner load one model, so the miner takes t2 only when
+  every card it runs has at least 23,000 MiB of VRAM; otherwise it mines t1.
+  A 24 GB card beside smaller cards mines t2 when it runs in a miner process
+  of its own.
+- Traced evaluation for t2 has its own Vulkan kernels: a prompt is read in
+  steps of 64 tokens, attention and the weight products are computed for the
+  whole step, and the experts of a step are grouped by the expert chosen. The
+  longest prompt the protocol carries (64 KB, 13,553 tokens) is answered in
+  30 s on an RX 7900 XTX; the chain's window for that request is 47 s.
 - The attention cache rows that audits need are read while a request runs.
   Sliding-window layers keep only their window, which saves about 3 GB of VRAM
   at the 32k context of t2.
-- The AMD engine library changed again (trace ABI 3). Install the complete
+- A model is declared to the pool only when every card of the miner is set up.
+- The AMD engine library changed again (trace ABI 4). Install the complete
   package; answers given with an earlier AMD engine cannot be replayed.
+
+All cards:
+
+- Stored answer traces are loaded when the miner connects, so the first
+  request after a start does not wait for them.
+- The stall supervisor no longer takes a running request or audit opening for
+  a stall.
 
 New for qualification runs: `KERYX_TRACE_SELF_CHECK_EXTRA=<n>` verifies `n`
 more audit draws in the start-up self-check (off by default).
@@ -43,21 +60,23 @@ vendor. That is about 3 of 4,095 audits of a t2 answer. Reported upstream.
 Tested on real cards, H18 gate simulated on an isolated test setup (no pool
 or node has accepted an AMD H18 share yet):
 
-- AMD t2: mining, a chat request and its audit opening on an RX 7900 XTX
-  (24 GB) and an RX 9070 XT (16 GB); a 3,100-token prompt with ten audit
-  openings on the RX 7900 XTX; proofs of 428,641 bytes, as on NVIDIA. The same
-  request on NVIDIA and AMD gives the same first 39 answer tokens.
-- Extra audit draws in the self-check, none failing apart from the node-side
-  case above: t2 150 on the RX 9070 XT and 160 on the RX 7900 XTX, t1 150 and
-  t0 150 after the rounding fix (t1 failed 1 of 100 before it).
-- The tiers AMD mines until the gate, with the changed engine: t0, t1 and t3 on
-  the RX 7900 XTX and t2 on the RX 9070 XT pass their self-check with 10 to 25
-  extra draws each.
-- NVIDIA with the upstream fixes: old t2 model, gate, swap to the new t2 model
-  in 10 s, chat request and audit opening, 312 proofs without a rejected one
-  (RTX 5090). 300 extra audit draws for t1 and 80 for t2 pass.
-- Unit tests: NVIDIA configuration 175 + 156 + 1, AMD configuration
-  171 + 156 + 1.
+- AMD t2 on an RX 7900 XTX: start-up self-check with 30 extra audit draws;
+  the 64 KB chat request answered in 30 s with two audit openings built;
+  proofs of 428,641 bytes, as on NVIDIA. The engine variant for CPUs without
+  AVX passes the same self-check.
+- AMD t1 on an RX 9070 XT: self-check with 10 extra audit draws. With an
+  earlier build of this version, after the rounding fix: 150 extra draws each
+  for t1 and t0 without a failure (t1 failed 1 of 100 before the fix).
+- AMD, RX 7900 XTX and RX 9070 XT (16 GB) in one miner with automatic tier
+  selection: the old t3 model before the gate on the 24 GB card, restart in
+  place at the gate, GLiDE-9B (t1) on both cards about three minutes later.
+- NVIDIA (RTX 5090): t2 self-check with 20 extra audit draws, the 64 KB chat
+  request answered in 6 s with two audit openings; t1 self-check with 10
+  extra draws, a decision request and its opening; a live crossing from the
+  old t2 model to the new one without restart, the new model serving 10 s
+  after the gate.
+- Unit tests: NVIDIA configuration 182 + 156 + 1, AMD configuration
+  178 + 156 + 1.
 
 Not run: AMD cards with 8 GB or 12 GB, RDNA1/RDNA2 and older AMD cards,
 Windows AMD hardware.
