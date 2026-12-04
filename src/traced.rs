@@ -953,7 +953,9 @@ mod engine {
                 (Ok(a), Ok(b)) => Ok(if b.2 < a.2 { b } else { a }),
                 (_, b) => b,
             };
-            let runs = (short, timed(&head, &rest, 0, 2048), counting.map(|(h, r)| timed(&h, &r, 32, 0)));
+            // `KERYX_TRACE_TIMING_PAD` (engine work): positions of the long timing run.
+            let pad = std::env::var("KERYX_TRACE_TIMING_PAD").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|v| (512..=30_000).contains(v)).unwrap_or(2048);
+            let runs = (short, timed(&head, &rest, 0, pad), counting.map(|(h, r)| timed(&h, &r, 32, 0)));
             match runs {
                 (Ok((n0, 0, t0)), Ok((n1, 0, t1)), gen) => {
                     let gen = gen.and_then(Result::ok);
