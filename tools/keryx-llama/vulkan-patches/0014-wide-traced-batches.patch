@@ -55,7 +55,7 @@
  
      vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-03 16:35:45.703499791 +0000
-+++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-04 04:15:42.433295785 +0000
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp	2026-12-04 04:37:11.412281112 +0000
 @@ -295,6 +295,10 @@
      // position, [lse_layers][max_pos][lse_heads] f32, written by `keryx_lse.comp` after each
      // flash-attention node while armed.
@@ -305,7 +305,7 @@
 +    ggml_vk_sync_buffers(ctx, subctx);
 +    ggml_vk_dispatch_pipeline(ctx, subctx, nm, { sb, lb }, pc, { (uint32_t) n_q, (uint32_t) n_head, 1 });
 +    ggml_vk_sync_buffers(ctx, subctx);
-+    ggml_vk_dispatch_pipeline(ctx, subctx, pv, { sb, vb, db }, pc, { (uint32_t) CEIL_DIV((uint64_t) v->ne[0] / 4, 64), (uint32_t) n_tiles, (uint32_t) n_kvh });
++    ggml_vk_dispatch_pipeline(ctx, subctx, pv, { sb, vb, db }, pc, { (uint32_t) (v->ne[0] / 4), (uint32_t) n_tiles, (uint32_t) n_kvh });
 +    ggml_vk_sync_buffers(ctx, subctx);
 +    if (has_lse) {
 +        t.attn_node = dst;
@@ -468,17 +468,23 @@
 +    }
 +}
 --- a/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_pv.comp	1970-01-01 00:00:00.000000000 +0000
-+++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_pv.comp	2026-12-04 04:04:41.523141642 +0000
-@@ -0,0 +1,82 @@
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/keryx_attn_pv.comp	2026-12-04 04:37:11.409473185 +0000
+@@ -0,0 +1,100 @@
 +#version 450
 +
 +#include "keryx_attn_common.glsl"
++
++// One workgroup per (four output values, tile, key head): its 64 invocations share the keys
++// (invocation t takes the keys j = t mod 64), so no invocation walks the whole cache alone, and
++// their partial sums are merged in a fixed tree.
 +
 +layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 +
 +layout(binding = 0) readonly buffer S4 { vec4 s4[]; };
 +layout(binding = 1) readonly buffer V { uint v[]; };
 +layout(binding = 2) writeonly buffer D { float o[]; };
++
++shared vec4 part[64 * 8];
 +
 +// The 32 bits at byte offset `off` of the value buffer (any alignment).
 +uint word_at(uint off) {
@@ -491,10 +497,8 @@
 +}
 +
 +void main() {
-+    const uint c = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;  // four output values
-+    if (c * 4u >= p.dim_v) {
-+        return;
-+    }
++    const uint tid = gl_LocalInvocationID.x;
++    const uint c = gl_WorkGroupID.x;  // four output values
 +    const uint nt = gl_WorkGroupID.y;
 +    const uint kh = gl_WorkGroupID.z;
 +    const uint n_kvh = p.n_head / p.gqa;
@@ -507,14 +511,14 @@
 +        acc[r] = vec4(0.0);
 +    }
 +    // Word-aligned values (the cache lays them out so): the scale and the four values of this
-+    // invocation sit at fixed places of two or three words of every row.
++    // workgroup sit at fixed places of two or three words of every row.
 +    const bool fast = ((p.v_off | p.v_row | p.v_head) & 3u) == 0u;
 +    const uint ci = c % 8u;
 +    const bool even = ((c / 8u) & 1u) == 0u;
 +    const uint w_scale = even ? (vb >> 2) : ((vb - 2u) >> 2);
 +    const uint w_val = even ? (vb >> 2) + ci : ((vb - 2u) >> 2) + 1u + ci;
 +    const uint row4 = p.v_row >> 2;
-+    for (uint j = 0u; j < p.n_kv; j++) {
++    for (uint j = tid; j < p.n_kv; j += 64u) {
 +        const vec4 a = s4[sb4 + j * 2u];
 +        const vec4 b = s4[sb4 + j * 2u + 1u];
 +        if (a == vec4(0.0) && b == vec4(0.0)) {
@@ -542,13 +546,27 @@
 +        acc[4] += b.x * val; acc[5] += b.y * val; acc[6] += b.z * val; acc[7] += b.w * val;
 +    }
 +    [[unroll]] for (uint r = 0u; r < R; r++) {
-+        const uint n = nt * NQ + r / G;
++        part[tid * R + r] = acc[r];
++    }
++    barrier();
++    for (uint wd = 32u; wd > 0u; wd >>= 1u) {
++        if (tid < wd) {
++            [[unroll]] for (uint r = 0u; r < R; r++) {
++                part[tid * R + r] += part[(tid + wd) * R + r];
++            }
++        }
++        barrier();
++    }
++    if (tid < R) {
++        // Invocation r writes row r.
++        const uint n = nt * NQ + tid / G;
 +        if (n < p.n_q) {
-+            const uint oi = p.o_off + n * p.o_row + (kh * G + r % G) * p.o_head + c * 4u;
-+            o[oi] = acc[r].x;
-+            o[oi + 1u] = acc[r].y;
-+            o[oi + 2u] = acc[r].z;
-+            o[oi + 3u] = acc[r].w;
++            const vec4 res = part[tid];
++            const uint oi = p.o_off + n * p.o_row + (kh * G + tid % G) * p.o_head + c * 4u;
++            o[oi] = res.x;
++            o[oi + 1u] = res.y;
++            o[oi + 2u] = res.z;
++            o[oi + 3u] = res.w;
 +        }
 +    }
 +}
