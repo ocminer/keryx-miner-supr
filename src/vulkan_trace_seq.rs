@@ -304,6 +304,7 @@ impl KvSink {
         let state = read(self.captured, self.fed)?;
         let part = parse_kv_range(&state, self.captured, n, spec)?;
         let heads = spec.heads as usize;
+        let mut gather: Vec<u8> = Vec::new();
         for a in &spec.attn {
             let lc = part.get(a.slot as usize).ok_or_else(|| anyhow!("no cache slice for layer {}", a.layer))?;
             let hb = a.head_dim as usize / 32 * 34;
@@ -318,14 +319,16 @@ impl KvSink {
                         continue;
                     }
                     let hasher = self.hashers.get_mut(leaf).ok_or_else(|| anyhow!("cache leaf outside the layout"))?;
-                    let kept = self.keep.iter_mut().find(|(l, _)| *l as usize == leaf);
-                    let mut kept = kept.map(|(_, b)| b);
+                    // The head's rows of this slice in one piece: BLAKE3 hashes whole chunks several
+                    // at a time, a few hundred bytes per call one block at a time.
+                    gather.clear();
+                    gather.reserve(n * hb);
                     for t in 0..n {
-                        let bytes = &rows[t * row + h * hb..t * row + (h + 1) * hb];
-                        hasher.update(bytes);
-                        if let Some(b) = kept.as_mut() {
-                            b.extend_from_slice(bytes);
-                        }
+                        gather.extend_from_slice(&rows[t * row + h * hb..t * row + (h + 1) * hb]);
+                    }
+                    hasher.update(&gather);
+                    if let Some((_, b)) = self.keep.iter_mut().find(|(l, _)| *l as usize == leaf) {
+                        b.extend_from_slice(&gather);
                     }
                 }
             }
