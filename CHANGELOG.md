@@ -19,14 +19,15 @@ behave as in v0.18.2.
 
 Tested on a B200 180 GB on a public pool: with v0.18.2 every probe came back
 empty; with the fixed engine the probes are answered and the card mines t7 at
-about 8 MH/s. The new engine libraries are in the NVIDIA packages (modern and
+about 8 MH/s. An on-chain t7 request was answered in 2 s and both steps of its
+audit (six pieces, then the attention step) were accepted by the chain. The new engine libraries are in the NVIDIA packages (modern and
 legacy); the AMD and macOS engines are unchanged because they do not serve t7.
 
 t7 needs about 260 GB of disk: `model.gguf` (138.4 GB), `engram.gguf`
 (110.6 GB) and index files.
 
-Not tested: t7 on an H200 or on several cards; Windows on t5–t7 hardware; an
-audited t7 request through a pool had not arrived when this was written.
+Not tested: t7 on an H200 or on several cards; Windows on t5–t7 hardware; t7
+in solo mode.
 
 # Keryx Miner Supr v0.18.2 — upstream v0.6.3 fixes, H18 tier t2 on AMD
 
