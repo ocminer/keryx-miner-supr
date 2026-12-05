@@ -1,3 +1,33 @@
+# Keryx Miner Supr v0.18.3 — H18 tier t7 answers pool chat requests
+
+**Needed on tier t7 cards (DeepSeek-V4.1-Flash, 141 GB+ VRAM).** Other cards
+behave as in v0.18.2.
+
+- **t7 chat prompt:** the chat template stored in the DeepSeek-V4.1-Flash model
+  file cannot be rendered by the engine, and the fallback it used left the
+  model's thinking block open. Short chat prompts, such as a pool's liveness
+  probe, then returned no text. After three empty answers the miner withdrew
+  the model and stopped mining the tier, and repeated that after each
+  self-test. The chat turn of this model is now written out by the miner, with
+  thinking closed, as upstream keryx-miner does. Audited requests were not
+  affected: they already used that form.
+- **Solo mining, t7 audits** (upstream keryx-miner
+  [v0.6.4](https://github.com/Keryx-Labs/keryx-miner/releases/tag/v0.6.4-PoM)):
+  after the first step of an attention audit on t7 the miner did not recognise
+  the compressed attention opening it had sent and did not answer the following
+  steps. Pool mining is not affected; there the pool drives the steps.
+
+Tested on a B200 180 GB on a public pool: with v0.18.2 every probe came back
+empty; with the fixed engine the probes are answered and the card mines t7 at
+about 8 MH/s. The new engine libraries are in the NVIDIA packages (modern and
+legacy); the AMD and macOS engines are unchanged because they do not serve t7.
+
+t7 needs about 260 GB of disk: `model.gguf` (138.4 GB), `engram.gguf`
+(110.6 GB) and index files.
+
+Not tested: t7 on an H200 or on several cards; Windows on t5–t7 hardware; an
+audited t7 request through a pool had not arrived when this was written.
+
 # Keryx Miner Supr v0.18.2 — upstream v0.6.3 fixes, H18 tier t2 on AMD
 
 **Recommended for every rig before the H18 gate** (mainnet DAA 171,205,000,

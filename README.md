@@ -2,7 +2,8 @@
 
 Suprnova fork of the [keryx-labs/keryx-miner](https://github.com/keryx-labs/keryx-miner) GPU miner.
 
-**v0.18.2:** the four fixes of upstream keryx-miner v0.6.3 for every card, H18 tier t2 on AMD
+**v0.18.3:** H18 tier t7 (DeepSeek-V4.1-Flash) answers pool chat requests; before, a t7 card
+stopped mining after its first pool probes. Needed on t7 cards only. **v0.18.2:** the four fixes of upstream keryx-miner v0.6.3 for every card, H18 tier t2 on AMD
 cards, and a fix for audits of t0/t1 answers on AMD. **v0.18.0 H18 upgrade:** compatible with keryx-node **v1.6.9**; mandatory for
 mining after mainnet DAA **171,205,000** (expected Saturday 2026-12-05 around
 14:00 UTC; testnet: **3,000**). From the gate there are eight tiers with new
