@@ -2077,6 +2077,13 @@ struct PendingTrace {
     gpu: Option<usize>,
 }
 
+/// Path and partials of an attention phase body, dense or compressed (upstream v0.6.4 fac135e:
+/// tier 7 opens compressed attention, which the dense decoder alone did not follow in solo mode).
+fn attn_phase_of(body: &[u8]) -> Option<(Vec<u64>, Vec<u8>)> {
+    use keryx_verifiable_inference::opening::{AttnOpening, CompAttnOpening};
+    AttnOpening::decode(body).map(|o| (o.path, o.partials)).or_else(|| CompAttnOpening::decode(body).map(|o| (o.path, o.partials)))
+}
+
 /// The attention phases of an audited response, phase order.
 struct AttnPhases {
     bodies: Vec<Vec<u8>>,
@@ -2112,9 +2119,9 @@ impl AttnPhases {
     }
 
     fn restored(s: keryx_miner::trace_store::StoredAttn, txid: String) -> Option<Self> {
-        let last = keryx_verifiable_inference::opening::AttnOpening::decode(s.bodies.last()?)?;
+        let (path, _) = attn_phase_of(s.bodies.last()?)?;
         let n = s.bodies.len();
-        if last.path.len() + 1 != n {
+        if path.len() + 1 != n {
             return None;
         }
         let mut accepted = vec![Some(String::new()); n - 1];
@@ -2128,8 +2135,8 @@ impl AttnPhases {
             txids,
             payloads,
             accepted,
-            child_blocks: vec![None; last.path.len()],
-            path: last.path,
+            child_blocks: vec![None; path.len()],
+            path,
             deadline_daa: s.deadline_daa,
             opened: false,
             failures: 0,
@@ -2149,7 +2156,7 @@ impl AttnPhases {
     }
 
     fn last_partials(&self) -> Vec<u8> {
-        self.bodies.last().and_then(|b| keryx_verifiable_inference::opening::AttnOpening::decode(b)).map(|o| o.partials).unwrap_or_default()
+        self.bodies.last().and_then(|b| attn_phase_of(b)).map(|(_, partials)| partials).unwrap_or_default()
     }
 
     fn awaiting_draw(&self) -> Option<&str> {
@@ -2593,7 +2600,7 @@ impl KeryxdHandler {
         let mut phased = None;
         for piece in pieces {
             let Some(tx) = self.opening_tx(response_txid, seed_hash, seed_daa, &piece) else { return };
-            if keryx_verifiable_inference::opening::AttnOpening::decode(&piece).is_some_and(|o| !o.partials.is_empty()) {
+            if attn_phase_of(&piece).is_some_and(|(_, partials)| !partials.is_empty()) {
                 phased = Some((piece.clone(), txs.len()));
             }
             txs.push((piece.len(), tx));
@@ -3682,6 +3689,16 @@ mod speeds {
 
     #[cfg(test)]
     mod tests {
+    #[test]
+    fn attention_phase_bodies_decode_dense_and_compressed() {
+        use keryx_verifiable_inference::opening::{AttnOpening, CompAttnOpening};
+        let comp = CompAttnOpening { path: vec![1, 3], partials: vec![7; 4], ..Default::default() }.encode();
+        assert_eq!(crate::client::grpc::attn_phase_of(&comp), Some((vec![1, 3], vec![7; 4])));
+        let dense = AttnOpening { path: vec![2], partials: vec![7; 8], ..Default::default() }.encode();
+        assert_eq!(crate::client::grpc::attn_phase_of(&dense), Some((vec![2], vec![7; 8])));
+        assert_eq!(crate::client::grpc::attn_phase_of(b"not an opening"), None);
+    }
+
         use super::*;
 
         #[test]
