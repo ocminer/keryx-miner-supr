@@ -1043,6 +1043,27 @@ int keryx_llama_generate(KeryxLlama* h, const char* prompt, int max_tokens, char
             formatted += std::string("<|turn>user\n") + prompt + "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
             ok = true;
         }
+        // DeepSeek V4.1 (H18 tier 7): its GGUF carries an 18 KB Jinja template that
+        // llama_chat_apply_template cannot render; the built-in DeepSeek fallback it picks instead
+        // leaves the thinking block open and misplaces the system turn. Short prompts (the pool's
+        // "ping" probe) then end at once or echo the system prompt: three empty answers withdrew
+        // the model and suspended mining on a B200. Render the chat turn by hand, verbatim as
+        // upstream keryx-miner's format_prompt_by_name does: thinking closed with `</think>` so the
+        // visible answer starts immediately. The literal BOS is needed: this GGUF does not set
+        // add_bos_token, and the tokenizer parses it as the special token.
+        if (!ok) {
+            char arch[32] = { 0 };
+            if (llama_model_meta_val_str(h->model, "general.architecture", arch, sizeof(arch)) > 0 &&
+                std::strcmp(arch, "deepseek41") == 0) {
+                // UTF-8 bytes spelled out (fullwidth bar U+FF5C, lower block U+2581): the literal
+                // must not depend on the compiler's execution character set.
+                static const std::string BAR = "\xef\xbd\x9c", SEP = "\xe2\x96\x81";
+                formatted = "<" + BAR + "begin" + SEP + "of" + SEP + "sentence" + BAR + ">";
+                if (!sys.empty()) formatted += "<" + BAR + "System" + BAR + ">" + sys;
+                formatted += "<" + BAR + "User" + BAR + ">" + std::string(prompt) + "<" + BAR + "Assistant" + BAR + "></think>";
+                ok = true;
+            }
+        }
         if (!ok && !sys.empty() && !glm) {
             llama_chat_message two[2] = { { "system", sys.c_str() }, { "user", prompt } };
             ok = apply(two, 2);
