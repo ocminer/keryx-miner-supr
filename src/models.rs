@@ -698,9 +698,6 @@ pub fn stage_post_h14() -> bool {
 /// at startup; every job is mined by its own DAA and a wrong guess is corrected at the first job.
 pub const H18_MAINNET_ETA_UNIX: u64 = 1_796_479_200;
 
-/// After this long past the ETA a fresh start no longer keeps the pre-H18 model of its tier.
-const H18_PRE_ERA_PREFETCH_GRACE_SECS: u64 = 24 * 3600;
-
 /// `KERYX_H18_STAGE=pre|post` forces the startup staging era. Otherwise an overridden or testnet
 /// gate stages pre-gate (the first job corrects it) and mainnet stages the H18 lineup once the ETA
 /// has passed.
@@ -827,6 +824,7 @@ pub fn staging_daa() -> u64 {
 /// first. Before the H14 gate (and for a day after its ETA) that is BOTH tier-3 models, so the
 /// crossing hot-swaps without a mid-run 16.8 GB download; afterwards only the current one. Once
 /// the H18 gate is scheduled the tier's H18 model is kept too, for the same reason.
+/// After the H18 ETA only the H18 model: no retired model is fetched again.
 pub fn pom_models_all_eras(tier: Tier) -> Vec<&'static ModelSpec> {
     let mut out = vec![tier.pom_spec()];
     let mut push = |s: &'static ModelSpec| {
@@ -844,16 +842,9 @@ pub fn pom_models_all_eras(tier: Tier) -> Vec<&'static ModelSpec> {
         // Started just after the ETA: the gate may still be a few blocks away, keep the old one.
         push(tier.pom_spec_at(crate::pom::pom_v3_activation_daa()));
     }
-    if stage_post_h18()
-        && std::env::var("KERYX_H18_STAGE").is_err()
-        && now_unix() < H18_MAINNET_ETA_UNIX.saturating_add(H18_PRE_ERA_PREFETCH_GRACE_SECS)
-        && !cfg!(feature = "pom-opencl")
-    {
-        // Started just after the ETA: the gate may still be some blocks away, keep the old model.
-        // Not on AMD/OpenCL: its one resident model cannot switch back in place, so the old model
-        // would only be a download nobody uses (it waits for the gate instead, see `pom_opencl`).
-        push(tier.pom_spec_at(crate::pom::private_inference_activation_daa()));
-    }
+    // The mainnet H18 gate is behind us: a start after its ETA stages the H18 model only. (Up to
+    // v0.18.2 a start within a day of the ETA also fetched the tier's retired pre-H18 model again,
+    // in case the gate was late; rigs restarted after the gate downloaded up to 70 GB nobody mines.)
     let h18 = crate::pom::h18_activation_daa();
     if h18 != u64::MAX {
         // The H18 model this backend mines for the tier (see `h18_backend_tier`).
@@ -1405,6 +1396,20 @@ mod tests {
         assert!(!a.is_empty() && a.len() == b.len());
         assert!(a.iter().all(|p| p.to_string_lossy().ends_with(".keryx-h18-gate-171205000.seen")));
         assert!(a.iter().zip(&b).all(|(x, y)| x != y));
+    }
+
+    /// A start after the H18 gate stages the tier's H18 model and nothing of a retired lineup.
+    #[test]
+    fn after_the_h18_gate_no_retired_model_is_staged() {
+        if !stage_post_h18() || crate::pom::h18_activation_daa() == u64::MAX {
+            return; // forced pre-gate staging or no gate scheduled in this environment
+        }
+        let h18 = crate::pom::h18_activation_daa();
+        for tier in [Tier::VeryLight, Tier::Light, Tier::Default, Tier::High, Tier::VeryHigh] {
+            let all = pom_models_all_eras(tier);
+            assert_eq!(all.len(), 1, "{:?}: {:?}", tier, all.iter().map(|s| s.name).collect::<Vec<_>>());
+            assert!(pom_tier_index(&all[0].model_id, h18).is_some(), "{:?}: {}", tier, all[0].name);
+        }
     }
 
     /// Pre-gate staging is byte-identical to 0.13.4 and prefetches Qwen3.8 for `High`; once the

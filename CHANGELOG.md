@@ -1,7 +1,7 @@
 # Keryx Miner Supr v0.18.3 — H18 tier t7 answers pool chat requests
 
-**Needed on tier t7 cards (DeepSeek-V4.1-Flash, 141 GB+ VRAM).** Other cards
-behave as in v0.18.2.
+**Needed on tier t7 cards (DeepSeek-V4.1-Flash, 141 GB+ VRAM).** On other cards
+the only change is that a restart no longer downloads retired models.
 
 - **t7 chat prompt:** the chat template stored in the DeepSeek-V4.1-Flash model
   file cannot be rendered by the engine, and the fallback it used left the
@@ -16,6 +16,12 @@ behave as in v0.18.2.
   after the first step of an attention audit on t7 the miner did not recognise
   the compressed attention opening it had sent and did not answer the following
   steps. Pool mining is not affected; there the pool drives the steps.
+
+- **No download of retired models:** a v0.18.2 miner started within 24 hours
+  after the gate estimate (until 2026-12-06 14:00 UTC) also fetched its tier's
+  pre-H18 model again when it was not on disk, up to 28 GB per tier, although
+  nothing mines or serves it any more. A start after the gate now stages the
+  H18 model only. The old model files can be deleted.
 
 Tested on a B200 180 GB on a public pool: with v0.18.2 every probe came back
 empty; with the fixed engine the probes are answered and the card mines t7 at
