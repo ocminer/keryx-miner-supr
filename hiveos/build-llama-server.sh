@@ -4,7 +4,7 @@
 # CUDA line as the package it ships in (its cublas/cudart come from the package's lib/).
 #
 # Usage: build-llama-server.sh <modern|legacy|pascal> [JOBS]
-#   modern: container CUDA 12.9, archs 75;80;86;89;90;120  (Turing+ .. Blackwell)
+#   modern: container CUDA 12.9, archs 75;80;86;89;90;100;120  (Turing+ .. Blackwell incl. B200)
 #   legacy: /tmp/cuda124 (12.4), archs 61;70;75;80;86;89;90 (Pascal .. Hopper)
 #   pascal: /tmp/cuda124 (12.4), arch 61                    (GTX 10-series; no P100)
 # Output: hiveos/dist-<line>/llama-server  (package-line.sh bundles it when present)
@@ -15,7 +15,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LINE="$1"; JOBS="${2:-16}"
 TAG=b12835
 case "$LINE" in
-  modern) ARCHS="75;80;86;89;90;120"; CUDAMOUNT=(); KCUDA=/usr/local/cuda ;;
+  modern) ARCHS="75;80;86;89;90;100;120"; CUDAMOUNT=(); KCUDA=/usr/local/cuda ;;
   legacy) ARCHS="61;70;75;80;86;89;90"; CUDAMOUNT=(-v /tmp/cuda124:/opt/cuda:ro); KCUDA=/opt/cuda ;;
   pascal) ARCHS="61";                 CUDAMOUNT=(-v /tmp/cuda124:/opt/cuda:ro); KCUDA=/opt/cuda ;;
   *) echo "usage: $0 <modern|legacy|pascal> [JOBS]"; exit 1 ;;

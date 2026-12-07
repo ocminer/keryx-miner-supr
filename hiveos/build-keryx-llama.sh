@@ -5,7 +5,7 @@
 # (cublas/cudart resolve from the package's lib/ at runtime).
 #
 # Usage: build-keryx-llama.sh <modern|legacy|pascal> [JOBS] [noavx]
-#   modern: container CUDA 12.9, archs 75;80;86;89;90;120
+#   modern: container CUDA 12.9, archs 75;80;86;89;90;100;120 (100 = B200/GB200 datacenter Blackwell, 120 = RTX 50)
 #   legacy: /tmp/cuda124 (12.4), archs 61;70;75;80;86;89;90
 #   pascal: /tmp/cuda124 (12.4), archs 60;61
 # Output: hiveos/dist-<line>/libkeryx-llama.so  (package-line.sh bundles it when present)
@@ -27,7 +27,7 @@ case "$VARIANT" in
   *) echo "usage: $0 <modern|legacy|pascal> [JOBS] [noavx]"; exit 1 ;;
 esac
 case "$LINE" in
-  modern) ARCHS="75;80;86;89;90;120"; CUDAMOUNT=(); KCUDA=/usr/local/cuda ;;
+  modern) ARCHS="75;80;86;89;90;100;120"; CUDAMOUNT=(); KCUDA=/usr/local/cuda ;;
   # LEGACY now also carries Pascal (sm_61, GTX 10-series) so we keep exactly TWO shipped lines.
   # sm_60 (P100) is deliberately NOT included: the v4 walk uses __dp4a, which is sm_61+.
   legacy) ARCHS="61;70;75;80;86;89;90"; CUDAMOUNT=(-v "${KERYX_CUDA124:-/tmp/cuda124}":/opt/cuda:ro); KCUDA=/opt/cuda ;;

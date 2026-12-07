@@ -275,7 +275,7 @@ explicit emergency fallback and is not a release route.
 
 Or skip building entirely — the release page ships two prebuilt lines:
 
-- **modern** — sm_75+ (RTX 20-series/Turing and newer, native sm_120 for RTX 50xx); driver 575+.
+- **modern** — sm_75+ (RTX 20-series/Turing and newer, native sm_120 for RTX 50xx, native sm_100 for B200/GB200); driver 575+.
   It carries **no Volta kernels** (its CUDA 13 toolchain cannot target sm_70): a **Tesla V100 /
   Titan V / Quadro GV100 must use the legacy line**, whatever driver is installed.
 - **legacy** — sm_61+ : **GTX 10-series (1080 Ti)**, **Tesla V100/Volta**, CMP 100-210, Turing and

@@ -1,3 +1,13 @@
+# Unreleased
+
+- **B200 / GB200 inference engine:** the NVIDIA modern package's `libkeryx-llama.so`
+  was built for sm_75, 80, 86, 89, 90 and 120 only. On a B200 (compute capability
+  10.0) the inference self-test therefore failed and the miner stayed in
+  "no inference = no mining" although the PoM walk plugin already carried sm_100.
+  The modern engine builds (`build-keryx-llama.sh`, `build-llama-server.sh`,
+  `build-offline.sh`) now include sm_100. Verified on a B200 180 GB with an
+  sm_100 engine built from this tree: t7 DeepSeek-V4.1-Flash mines at 8.2 MH/s.
+
 # Keryx Miner Supr v0.18.3 — H18 tier t7 answers pool chat requests
 
 **Needed on tier t7 cards (DeepSeek-V4.1-Flash, 141 GB+ VRAM).** On other cards
