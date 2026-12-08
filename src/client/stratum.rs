@@ -2679,8 +2679,21 @@ impl StratumHandler {
             Some(&request.model_id),
         );
         tokio::spawn(async move {
-            let Some(lease) = keryx_miner::slm::acquire_inference_card_async(&request.model_id, ai_busy_wait_ms()).await
-            else {
+            // 0.18.4: a request that finds its card taken is marked as waiting, so an opening
+            // replay on that card gives it up after its current engine pass (see inference_coord).
+            let lease = match keryx_miner::slm::acquire_inference_card_async(&request.model_id, AI_FREE_CARD_PROBE_MS).await {
+                Some(lease) => Some(lease),
+                None => {
+                    let _waiting = keryx_miner::inference_coord::request_waiting(&request.model_id);
+                    let wait = if keryx_miner::inference_coord::yieldable_opening_active(&request.model_id) {
+                        ai_busy_wait_ms().max(AI_OPENING_YIELD_WAIT_MS)
+                    } else {
+                        ai_busy_wait_ms()
+                    };
+                    keryx_miner::slm::acquire_inference_card_async(&request.model_id, wait).await
+                }
+            };
+            let Some(lease) = lease else {
                 runtime_attempt.busy();
                 let reason = if keryx_miner::slm::has_inference_cards(&request.model_id) {
                     "busy: all eligible GPUs are running inference"
@@ -2896,23 +2909,49 @@ impl StratumHandler {
             info!("AI opening {:.16}: replaying for response {:.16} (phase {})", op.request_hash, op.response_txid_hex, op.path.len());
             let body = tokio::task::spawn_blocking(move || {
                 let _work = keryx_miner::inference_coord::ai_work();
-                let lease = match k.gpu {
-                    Some(g) => keryx_miner::slm::acquire_inference_card_on(g, 120_000),
-                    None => keryx_miner::slm::acquire_inference_card(&k.model_id, 120_000),
-                };
-                let Some(lease) = lease else { return (op, None) };
-                let _pause = crate::miner::begin_network_inference_pause();
-                let phase = (!op.path.is_empty()).then(|| (op.path.clone(), op.prev.clone()));
-                let job = keryx_miner::slm::OpenJob {
-                    tier: k.tier,
-                    trace: &k.trace,
-                    seed: op.seed,
-                    response_txid: op.response_txid,
-                    request_hash: k.request_hash,
-                    phase,
-                };
-                let out = keryx_miner::slm::try_open_trace_on(lease.gpu(), &k.model_id, job).ok();
-                (op, out)
+                // 0.18.4: a request that arrives during the replay gets the card after the current
+                // engine pass; the replay starts again afterwards (at most MAX_OPENING_YIELDS times,
+                // so a stream of requests cannot hold an opening back past its deadline).
+                let mut yields = 0u32;
+                loop {
+                    let (out, yielded) = {
+                        let lease = match k.gpu {
+                            Some(g) => keryx_miner::slm::acquire_inference_card_on(g, 120_000),
+                            None => keryx_miner::slm::acquire_inference_card(&k.model_id, 120_000),
+                        };
+                        let Some(lease) = lease else { return (op, None) };
+                        let _pause = crate::miner::begin_network_inference_pause();
+                        let phase = (!op.path.is_empty()).then(|| (op.path.clone(), op.prev.clone()));
+                        let job = keryx_miner::slm::OpenJob {
+                            tier: k.tier,
+                            trace: &k.trace,
+                            seed: op.seed,
+                            response_txid: op.response_txid,
+                            request_hash: k.request_hash,
+                            phase,
+                        };
+                        let scope = (yields < MAX_OPENING_YIELDS).then(|| keryx_miner::inference_coord::opening_yield_scope(&k.model_id));
+                        let out = keryx_miner::slm::try_open_trace_on(lease.gpu(), &k.model_id, job).ok();
+                        let yielded = keryx_miner::inference_coord::take_opening_yielded();
+                        drop(scope);
+                        (out, yielded)
+                    };
+                    if out.is_none() && yielded {
+                        yields += 1;
+                        info!(
+                            "AI opening {:.16}: replay gave the card to a live request ({} of {}), starting again after it",
+                            op.request_hash, yields, MAX_OPENING_YIELDS
+                        );
+                        // The card is free now: let the waiting request claim it, then queue behind it.
+                        let t0 = std::time::Instant::now();
+                        while keryx_miner::inference_coord::request_is_waiting(&k.model_id) && t0.elapsed() < std::time::Duration::from_secs(30) {
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        continue;
+                    }
+                    return (op, out);
+                }
             })
             .await;
             match body {
@@ -3649,6 +3688,14 @@ mod job_id_daa_tests {
 /// How long a pool `mining.ai_request` waits for a free card before the rig replies busy (46).
 /// `KERYX_AI_BUSY_WAIT_MS` (1..=30000), default 5000 ms: long enough for a short answer already
 /// running on the card to finish, short enough that the pool can still re-dispatch in time.
+/// How long a request looks for a free card before it is marked as waiting.
+const AI_FREE_CARD_PROBE_MS: u64 = 250;
+/// How long a request waits for a card while an opening replay that can yield holds it: the
+/// replay gives the card up after its current engine pass, which takes seconds.
+const AI_OPENING_YIELD_WAIT_MS: u64 = 20_000;
+/// How often one opening replay gives its card up to requests before it runs to the end.
+const MAX_OPENING_YIELDS: u32 = 2;
+
 fn ai_busy_wait_ms() -> u64 {
     std::env::var("KERYX_AI_BUSY_WAIT_MS")
         .ok()

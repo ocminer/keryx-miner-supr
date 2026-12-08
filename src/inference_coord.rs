@@ -179,6 +179,142 @@ pub fn ai_work_active() -> bool {
     AI_WORK.load(std::sync::atomic::Ordering::Acquire) > 0
 }
 
+// ── A live request outranks an opening replay (0.18.4) ───────────────────────────────────────
+// An answer is due within seconds, an audit opening within minutes. A replay used to hold the
+// card until it was finished, so a request that arrived meanwhile was refused as busy and, on a
+// rig that is the only server of its tier, answered late. The replay now gives the card up
+// between two engine passes while a request for the same model is waiting, and is run again
+// from the start afterwards (a replay is deterministic).
+
+static REQUESTS_WAITING: Mutex<Vec<[u8; 32]>> = Mutex::new(Vec::new());
+static YIELDING_OPENINGS: Mutex<Vec<[u8; 32]>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static OPENING_MAY_YIELD: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
+    static OPENING_YIELDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The error text of a replay pass that gave its card up to a waiting request.
+pub const OPENING_YIELD_ERR: &str = "opening replay yielded the card to a live request";
+
+fn list_remove(list: &Mutex<Vec<[u8; 32]>>, model_id: &[u8; 32]) {
+    let mut l = list.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(i) = l.iter().position(|m| m == model_id) {
+        l.swap_remove(i);
+    }
+}
+
+fn list_has(list: &Mutex<Vec<[u8; 32]>>, model_id: &[u8; 32]) -> bool {
+    list.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|m| m == model_id)
+}
+
+/// A request for `model_id` that found no free card and is waiting for one.
+pub struct RequestWaiting([u8; 32]);
+
+/// Marks a request for `model_id` as waiting for a card until the guard is dropped.
+pub fn request_waiting(model_id: &[u8; 32]) -> RequestWaiting {
+    REQUESTS_WAITING.lock().unwrap_or_else(|p| p.into_inner()).push(*model_id);
+    RequestWaiting(*model_id)
+}
+
+impl Drop for RequestWaiting {
+    fn drop(&mut self) {
+        list_remove(&REQUESTS_WAITING, &self.0);
+    }
+}
+
+/// Whether a request for `model_id` is waiting for a card right now.
+pub fn request_is_waiting(model_id: &[u8; 32]) -> bool {
+    list_has(&REQUESTS_WAITING, model_id)
+}
+
+/// An opening replay of `model_id` on this thread that may give its card up to a request.
+pub struct OpeningYieldScope([u8; 32]);
+
+/// Lets the replay passes of this thread yield to a request for `model_id` until dropped.
+pub fn opening_yield_scope(model_id: &[u8; 32]) -> OpeningYieldScope {
+    OPENING_MAY_YIELD.with(|c| c.set(Some(*model_id)));
+    OPENING_YIELDED.with(|c| c.set(false));
+    YIELDING_OPENINGS.lock().unwrap_or_else(|p| p.into_inner()).push(*model_id);
+    OpeningYieldScope(*model_id)
+}
+
+impl Drop for OpeningYieldScope {
+    fn drop(&mut self) {
+        OPENING_MAY_YIELD.with(|c| c.set(None));
+        list_remove(&YIELDING_OPENINGS, &self.0);
+    }
+}
+
+/// Whether an opening replay of `model_id` that can yield is running (a request then waits for
+/// the end of the current pass instead of being refused as busy).
+pub fn yieldable_opening_active(model_id: &[u8; 32]) -> bool {
+    list_has(&YIELDING_OPENINGS, model_id)
+}
+
+/// Called before every engine pass of a replay: an error while a request for the model of this
+/// thread's yieldable opening is waiting, `Ok` otherwise (always `Ok` outside such an opening).
+pub fn opening_yield_point() -> Result<(), String> {
+    match OPENING_MAY_YIELD.with(|c| c.get()) {
+        Some(model_id) if request_is_waiting(&model_id) => {
+            OPENING_YIELDED.with(|c| c.set(true));
+            Err(OPENING_YIELD_ERR.to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether a replay pass of this thread yielded since the last call or scope; clears the mark.
+pub fn take_opening_yielded() -> bool {
+    OPENING_YIELDED.with(|c| c.replace(false))
+}
+
+#[cfg(test)]
+mod opening_yield_tests {
+    use super::*;
+
+    const A: [u8; 32] = [0xA1; 32];
+    const B: [u8; 32] = [0xB2; 32];
+
+    #[test]
+    fn a_replay_outside_a_yield_scope_never_yields() {
+        let _w = request_waiting(&A);
+        assert!(opening_yield_point().is_ok());
+        assert!(!take_opening_yielded());
+    }
+
+    #[test]
+    fn a_replay_yields_only_to_a_waiting_request_for_its_own_model() {
+        let scope = opening_yield_scope(&B);
+        assert!(yieldable_opening_active(&B));
+        assert!(opening_yield_point().is_ok(), "nobody is waiting");
+        let other = request_waiting(&[0xC3; 32]);
+        assert!(opening_yield_point().is_ok(), "a request for another model does not interrupt");
+        drop(other);
+        let w = request_waiting(&B);
+        assert_eq!(opening_yield_point().unwrap_err(), OPENING_YIELD_ERR);
+        assert!(take_opening_yielded());
+        assert!(!take_opening_yielded(), "the mark is cleared by reading it");
+        drop(w);
+        assert!(opening_yield_point().is_ok(), "the request got its card");
+        drop(scope);
+        assert!(!yieldable_opening_active(&B));
+        let _w = request_waiting(&B);
+        assert!(opening_yield_point().is_ok(), "the scope is over");
+    }
+
+    #[test]
+    fn waiting_marks_are_counted_per_request() {
+        let m = [0xD4; 32];
+        let a = request_waiting(&m);
+        let b = request_waiting(&m);
+        drop(a);
+        assert!(request_is_waiting(&m));
+        drop(b);
+        assert!(!request_is_waiting(&m));
+    }
+}
+
 #[cfg(test)]
 mod ai_work_tests {
     #[test]

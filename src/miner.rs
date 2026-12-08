@@ -1391,6 +1391,9 @@ impl MinerManager {
             let h18_stopped = keryx_miner::pom_opencl::h18_stopped();
             #[cfg(not(feature = "pom-opencl"))]
             let h18_stopped = false;
+            // 0.18.4: 0 h/s while a request is answered or an opening is replayed is expected on a
+            // rig whose only card serves it — say so at info level instead of "stalled or crashed".
+            let serving = keryx_miner::inference_coord::ai_work_active();
             let stall_or_prep: &str = if h18_stopped {
                 #[cfg(feature = "pom-opencl")]
                 {
@@ -1431,6 +1434,8 @@ impl MinerManager {
                 } else {
                     "building the possession index / resident tree — mining starts automatically when done, this is NOT a stall"
                 }
+            } else if serving {
+                "inference request / audit opening in progress — the serving GPU's walk is paused meanwhile, this is NOT a stall"
             } else {
                 "Workers stalled or crashed. Considered reducing workload and check that your node is synced"
             };
@@ -1443,7 +1448,7 @@ impl MinerManager {
                 challenge_active,
                 "",
                 None,
-                preparing,
+                preparing || serving,
             );
             let mut devices = Vec::new();
             let mut power_sum = 0.0f64;

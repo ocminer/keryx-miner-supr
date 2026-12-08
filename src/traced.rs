@@ -464,6 +464,7 @@ mod engine {
         use crate::trace::{captures_match, leaf_cap, Captures};
         let rec = &trace.record;
         let slot = wanted.iter().map(|&(_, l)| leaf_cap(m, l)).max().unwrap_or(0).div_ceil(4) * 4;
+        crate::inference_coord::opening_yield_point()?;
         let bytes = llama_engine::replay_multi(gguf, gpu, &trace.tokens, rec.n_prompt, wanted, slot)
             .map_err(|e| format!("{e} for captures {wanted:?}"))?;
         let caps: Captures = wanted.iter().copied().zip(bytes).collect();
@@ -499,6 +500,7 @@ mod engine {
         plans: &[crate::trace_seq::SpanPlan],
     ) -> Result<Vec<crate::trace::SeqCapture>, String> {
         let (groups, at) = crate::trace_seq::merge_spans(plans);
+        crate::inference_coord::opening_yield_point()?;
         let caps = llama_engine::seq_replay(gguf, gpu, &trace.tokens, trace.record.n_prompt, &groups, crate::trace_seq::max_chunks(plans))?;
         crate::trace_seq::split_captures(plans, &groups, &at, caps).ok_or_else(|| "sequence capture out of range".to_string())
     }
@@ -918,6 +920,7 @@ mod engine {
         let mut ys = Vec::with_capacity(positions.len());
         for group in positions.chunks(crate::trace::REPLAY_MAX_CAPTURES) {
             let caps: Vec<(u32, u32)> = group.iter().map(|&t| (t, leaf)).collect();
+            crate::inference_coord::opening_yield_point()?;
             ys.extend(llama_engine::replay_multi(gguf, gpu, &trace.tokens, rec.n_prompt, &caps, width)?);
         }
         crate::trace::decision_opening(m, trace, dctx, seed, response_txid, &ys)
