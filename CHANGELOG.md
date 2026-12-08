@@ -1,5 +1,19 @@
-# Unreleased
+# Keryx Miner Supr v0.18.4 — a request is answered during an audit opening; B200 engine
 
+**Recommended for every pool rig, needed on rigs that are the only server of
+their tier.**
+
+- **A live request outranks an audit opening.** An answer is due within
+  seconds, an audit opening within minutes. Until now an opening replay held
+  its card until it was finished, and a request that arrived meanwhile was
+  refused as busy. On a rig that is the only server of its tier the pool had
+  nobody else to ask and the answer came after its deadline. The replay now
+  gives the card up after its current engine pass while a request for the same
+  model is waiting, and is run again from the start afterwards. One opening
+  yields at most twice; a request waits up to 20 s for such a replay.
+- **No false "Workers stalled or crashed" line.** While a request is answered
+  or an opening is replayed on a rig's only card, the hashrate line now says
+  that inference is in progress.
 - **B200 / GB200 inference engine:** the NVIDIA modern package's `libkeryx-llama.so`
   was built for sm_75, 80, 86, 89, 90 and 120 only. On a B200 (compute capability
   10.0) the inference self-test therefore failed and the miner stayed in
@@ -7,6 +21,12 @@
   The modern engine builds (`build-keryx-llama.sh`, `build-llama-server.sh`,
   `build-offline.sh`) now include sm_100. Verified on a B200 180 GB with an
   sm_100 engine built from this tree: t7 DeepSeek-V4.1-Flash mines at 8.2 MH/s.
+
+Tested on an RTX 5090 behind an isolating proxy (tier t2, 2,553 prompt
+tokens): a second request sent 0.5 s into an opening replay was answered
+0.9 s later, and the opening built after it is byte-identical to the opening
+of the same answer built without interruption. Host unit tests: 344 passed.
+Not tested: the yield on a tier t7 card, Windows and macOS on hardware.
 
 # Keryx Miner Supr v0.18.3 — H18 tier t7 answers pool chat requests
 
