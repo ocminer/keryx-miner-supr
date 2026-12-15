@@ -162,6 +162,31 @@ impl AiRequest {
     }
 }
 
+/// The encoded partials an attention phase body carries (`body` bare, seeded, or one piece of a
+/// `trace_seq::bundle`, as the first opening is sent). Upstream takes the parent partials of phase
+/// n from its OWN phase n-1 body this way (`audit::phase_body`).
+pub(crate) fn phase_partials(body: &[u8]) -> Option<Vec<u8>> {
+    use keryx_verifiable_inference::opening::{inner_body, AttnOpening, CompAttnOpening};
+    let one = |b: &[u8]| -> Option<Vec<u8>> {
+        let b = inner_body(b)?;
+        AttnOpening::decode(&b)
+            .map(|o| o.partials)
+            .or_else(|| CompAttnOpening::decode(&b).map(|o| o.partials))
+            .filter(|p| !p.is_empty())
+    };
+    one(body).or_else(|| keryx_miner::trace_seq::unbundle(body)?.iter().find_map(|b| one(b)))
+}
+
+/// The parent partials of a phase request: the pool's `prev` as sent when it is the bare encoded
+/// partials (Suprnova, Cryo, communistpool), else the partials inside it when the pool sends the
+/// previous phase's whole opening body (seeded or not) or a bundle (NODVEXA).
+pub(crate) fn pool_prev_partials(prev: &[u8]) -> (Vec<u8>, &'static str) {
+    match phase_partials(prev) {
+        Some(p) => (p, "pool body"),
+        None => (prev.to_vec(), "pool partials"),
+    }
+}
+
 /// A pool's `mining.ai_opening`: build the opening (or attention phase) of a traced answer.
 #[derive(Debug)]
 pub(super) struct AiOpening {
@@ -254,6 +279,24 @@ mod tests {
         assert_eq!(json["params"][1], "ab".repeat(32));
         assert_eq!(json["params"][4], BASE64.encode("Hi there"));
         assert!(req.response(8, "w".into(), "").is_err(), "never send an empty answer");
+    }
+
+    #[test]
+    fn phase_parent_partials_in_every_form_a_pool_sends() {
+        use keryx_verifiable_inference::opening::{seeded, AttnOpening};
+        let partials: Vec<u8> = (0..96u8).collect();
+        let op = AttnOpening { response_txid: [7; 32], partials: partials.clone(), ..Default::default() };
+        let body = op.encode();
+        // a bare encoded partials list (Suprnova, Cryo, communistpool) is passed on unchanged
+        assert_eq!(pool_prev_partials(&partials), (partials.clone(), "pool partials"));
+        // the whole previous phase body, bare, seeded, or inside a bundle (NODVEXA): its partials
+        assert_eq!(pool_prev_partials(&body).0, partials);
+        assert_eq!(pool_prev_partials(&seeded(&body, &[9; 32]).unwrap()).0, partials);
+        let b = keryx_miner::trace_seq::bundle(&[vec![3u8; 40], body.clone()]);
+        assert_eq!(pool_prev_partials(&b).0, partials);
+        // our own built bodies give the same partials for the next phase
+        assert_eq!(phase_partials(&b), Some(partials));
+        assert_eq!(phase_partials(&[1u8, 2, 3]), None);
     }
 
     #[test]

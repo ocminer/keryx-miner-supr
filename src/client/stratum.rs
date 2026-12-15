@@ -288,6 +288,27 @@ async fn await_detached_outcome(mut follower: DetachedTaskFollower) -> DetachedT
     }
 }
 
+
+/// Partials of the attention phase bodies this miner built, by (request, seed, path): the parent of
+/// the next phase (upstream keeps the same per draw). Small: a phase chain is a handful of bodies.
+static PHASE_PARTIALS: std::sync::LazyLock<std::sync::Mutex<std::collections::VecDeque<((String, [u8; 32], Vec<u64>), Vec<u8>)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+
+fn phase_cache_get(request_hash: &str, seed: &[u8; 32], path: &[u64]) -> Option<Vec<u8>> {
+    let c = PHASE_PARTIALS.lock().ok()?;
+    c.iter().rev().find(|((r, s, p), _)| r == request_hash && s == seed && p.as_slice() == path).map(|(_, v)| v.clone())
+}
+
+fn phase_cache_put(request_hash: &str, seed: &[u8; 32], path: &[u64], partials: Vec<u8>) {
+    if let Ok(mut c) = PHASE_PARTIALS.lock() {
+        c.retain(|((r, s, p), _)| !(r == request_hash && s == seed && p.as_slice() == path));
+        c.push_back(((request_hash.to_string(), *seed, path.to_vec()), partials));
+        while c.len() > 256 {
+            c.pop_front();
+        }
+    }
+}
+
 #[cfg(test)]
 mod inference_coordination_tests {
     use super::*;
@@ -2905,6 +2926,20 @@ impl StratumHandler {
                 }
             },
         };
+        // Parent partials of an attention phase: our OWN previous phase body first (as upstream
+        // does; it is what the node checks the phase against), else the pool's `prev` field in
+        // whichever form the pool sends it (bare partials, or the whole previous opening).
+        let prev = if op.path.is_empty() {
+            Vec::new()
+        } else {
+            let own = phase_cache_get(&op.request_hash, &op.seed, &op.path[..op.path.len() - 1]);
+            let (p, src) = match own {
+                Some(p) => (p, "own"),
+                None => ai::pool_prev_partials(&op.prev),
+            };
+            info!("AI opening {:.16}: parent partials of phase {} from {} ({} B; pool sent {} B)", op.request_hash, op.path.len(), src, p.len(), op.prev.len());
+            p
+        };
         tokio::spawn(async move {
             info!("AI opening {:.16}: replaying for response {:.16} (phase {})", op.request_hash, op.response_txid_hex, op.path.len());
             let body = tokio::task::spawn_blocking(move || {
@@ -2921,7 +2956,7 @@ impl StratumHandler {
                         };
                         let Some(lease) = lease else { return (op, None) };
                         let _pause = crate::miner::begin_network_inference_pause();
-                        let phase = (!op.path.is_empty()).then(|| (op.path.clone(), op.prev.clone()));
+                        let phase = (!op.path.is_empty()).then(|| (op.path.clone(), prev.clone()));
                         let job = keryx_miner::slm::OpenJob {
                             tier: k.tier,
                             trace: &k.trace,
@@ -2957,6 +2992,9 @@ impl StratumHandler {
             match body {
                 Ok((op, Some(b))) => {
                     info!("AI opening {:.16}: built ({} B)", op.request_hash, b.len());
+                    if let Some(p) = ai::phase_partials(&b) {
+                        phase_cache_put(&op.request_hash, &op.seed, &op.path, p);
+                    }
                     let _ = send_channel.send(op.result(id, worker, Ok(&b))).await;
                 }
                 Ok((op, None)) => {
