@@ -1,3 +1,22 @@
+# Keryx Miner Supr v0.18.5 — audit openings on pools that send the whole previous opening
+
+**Needed for mining on NODVEXA; recommended for every rig.**
+
+- **Attention-phase openings and pool qualification:** for an attention phase
+  after the first, the miner read the parent partials from the field in which
+  the pool repeats the previous phase. NODVEXA sends the whole previous
+  opening in that field instead of the partials alone, so every later phase
+  failed ("no parent partial") and NODVEXA refused the miner's qualification
+  ("invalid qualification opening"). The miner now keeps the partials of each
+  phase it built and uses its own previous phase, as upstream keryx-miner does
+  and as the node checks it. Only when it has no own previous phase does it
+  read the pool's field, in either form. Pools that send the partials alone
+  work as before.
+
+Tested on an RTX 5090, tier t3: qualification on NODVEXA passed and shares
+were accepted. A host unit test covers every form a pool sends. No engine
+change; no hashrate change.
+
 # Keryx Miner Supr v0.18.4 — a request is answered during an audit opening; B200 engine
 
 **Recommended for every pool rig, needed on rigs that are the only server of

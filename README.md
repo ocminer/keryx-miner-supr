@@ -2,7 +2,8 @@
 
 Suprnova fork of the [keryx-labs/keryx-miner](https://github.com/keryx-labs/keryx-miner) GPU miner.
 
-**v0.18.4:** a pool request that arrives while an audit opening is being replayed is answered
+**v0.18.5:** audit openings and qualification work on pools that send the whole previous
+opening with an attention phase (NODVEXA). **v0.18.4:** a pool request that arrives while an audit opening is being replayed is answered
 at once instead of being refused as busy (the opening is rebuilt afterwards), and the NVIDIA modern
 engine runs on B200 / GB200 cards. **v0.18.3:** H18 tier t7 (DeepSeek-V4.1-Flash) answers pool chat requests; before, a t7 card
 stopped mining after its first pool probes. A restart no longer downloads retired pre-H18 models. **v0.18.2:** the four fixes of upstream keryx-miner v0.6.3 for every card, H18 tier t2 on AMD
