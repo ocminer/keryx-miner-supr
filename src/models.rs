@@ -920,7 +920,7 @@ pub const H18_MAINNET_ETA_UNIX: u64 = 1_796_479_200;
 
 /// `KERYX_H18_STAGE=pre|post` forces the startup staging era. Otherwise an overridden or testnet
 /// gate stages pre-gate (the first job corrects it) and mainnet stages the H18 lineup once the ETA
-/// has passed.
+/// has passed. (A gate at DAA 0 or 1 stages post-gate: see `stage_post_h18`.)
 fn stage_post_h18_at(now: u64, forced: Option<&str>, gate_is_mainnet: bool) -> bool {
     match forced.map(|s| s.trim().to_ascii_lowercase()) {
         Some(ref s) if s == "post" => return true,
@@ -942,7 +942,12 @@ pub fn stage_post_h18() -> bool {
         // AMD/OpenCL holds one resident model per process and restarts itself at the gate
         // (`pom_opencl`): the restarted process must stage the H18 lineup even when the gate came
         // before its estimate, so a gate this rig has already seen in a job counts like the clock.
-        stage_post_h18_at(now_unix(), forced.as_deref(), by_clock)
+        // A gate at the first block (the testnet table since First Contact: H18 at DAA 1) is in
+        // force for every job: staging the lineup before it would fetch three retired models
+        // only to swap them out at the first job.
+        let from_genesis = forced.is_none() && crate::pom::h18_activation_daa() <= 1;
+        from_genesis
+            || stage_post_h18_at(now_unix(), forced.as_deref(), by_clock)
             || (forced.is_none() && cfg!(feature = "pom-opencl") && h18_gate_seen())
     })
 }
