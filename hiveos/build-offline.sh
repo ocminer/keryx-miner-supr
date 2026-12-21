@@ -177,6 +177,9 @@ if [ ! -d "$SCRATCH/registry" ]; then echo ">> copying crate cache to scratch...
 rm -rf "$OUT"; mkdir -p "$OUT/lib"
 BUILD_TMP="${KERYX_BUILD_TMP:-${TMPDIR:-/tmp}/keryx-offline-$SUF}"
 mkdir -p "$BUILD_TMP"
+# $BUILD_TMP outlives the container, and with it the engines' CMake trees. Name them after the
+# pin and the patch series so that objects of another pin or series are never linked.
+LLAMA_KEY="$LLAMA_TAG-$( { cat -- "$PATCH_DIR"/*.patch 2>/dev/null || true; } | sha256sum | cut -c1-12)"
 GIT_META="$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)"
 echo ">> offline build in $IMAGE (suffix=$SUF) $(date +%H:%M:%S)"
 docker run --rm --network none \
@@ -188,7 +191,7 @@ docker run --rm --network none \
   -e KCUDA="$KCUDA" -e POMARCH="$POMARCH" -e CCAP="$CCAP" \
   -e KERYX_LINE="$SUF" -e EXPECTED_CUDA_RELEASE="$EXPECTED_CUDA_RELEASE" \
   -e KERYX_TARGET_DIR="$TGT" -e KERYX_OUTDIR="$OUTDIR" \
-  -e LLAMA_ARCHS="$LLAMA_ARCHS" -e LLAMA_JOBS="$LLAMA_JOBS" \
+  -e LLAMA_ARCHS="$LLAMA_ARCHS" -e LLAMA_JOBS="$LLAMA_JOBS" -e LLAMA_KEY="$LLAMA_KEY" \
   "$IMAGE" bash -euo pipefail -c '
     git config --global --add safe.directory /src
     export CUDA_HOME=$KCUDA CUDA_PATH=$KCUDA CUDA_COMPUTE_CAP=$CCAP
@@ -255,7 +258,7 @@ docker run --rm --network none \
     build_llama_engine() {
       variant="$1"
       outname="$2"
-      build_dir="/tmp/keryx-llama-$variant"
+      build_dir="/tmp/keryx-llama-$variant-$LLAMA_KEY"
       simd_flags=()
       if [ "$variant" = noavx ]; then
         simd_flags=(
