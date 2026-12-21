@@ -4202,6 +4202,23 @@ mod private_inference_tests {
     use super::{decode_private_prompt, KeryxdHandler, PrivateRequest, COMPRESSED_PROMPT_MAGIC, MAX_DECOMPRESSED_PROMPT_LEN};
     use keryx_inference::{escrow_pubkey_of, open_response, seal_request, AiRequestPayload};
 
+    /// Upstream first-contact: an answer travels deflated behind the prompt marker, and one too
+    /// short to gain stays plain.
+    #[test]
+    fn answers_compress_behind_the_prompt_marker() {
+        use super::{compress_answer, private_prompt_bytes};
+        let text = "fn main() { println!(\"hello\"); }\n".repeat(200);
+        let ids: Vec<u32> = (0..2_000u32).map(|i| 1_000 + i % 50).collect();
+        let plain = keryx_verifiable_inference::answer::encode(text.as_bytes(), &ids);
+        let packed = compress_answer(plain.clone());
+        assert!(packed.starts_with(&COMPRESSED_PROMPT_MAGIC) && packed.len() < plain.len() / 4, "{} of {}", packed.len(), plain.len());
+        let inflated = private_prompt_bytes(&packed);
+        assert_eq!(inflated, plain);
+        let (got_text, got_ids) = keryx_verifiable_inference::answer::decode(&inflated).unwrap();
+        assert_eq!((got_text, got_ids), (text.as_bytes(), ids));
+        assert_eq!(compress_answer(b"ok".to_vec()), b"ok".to_vec());
+    }
+
     /// Only the responses signed by this miner's escrow key mark a request as already answered.
     #[test]
     fn own_answered_request_hashes_keeps_only_this_responder() {

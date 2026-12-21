@@ -2398,6 +2398,61 @@ mod engine {
             llama_engine::unload_for_gpu(0);
         }
     }
+
+    /// Host tests of upstream first-contact llm.rs (no engine needed).
+    #[cfg(test)]
+    mod decision_tests {
+        use super::*;
+
+        #[test]
+        fn any_text_reads_as_a_decision() {
+            use keryx_verifiable_inference::decision::DecisionRequest;
+            for text in ["", "Reply with exactly: OK", "a\0b", "KXDQ", "\u{fffd}\n\n"] {
+                let req = text_decision(text);
+                assert_eq!(req.state, text.replace('\0', ""));
+                assert_eq!(DecisionRequest::decode(&req.encode()), Some(req));
+            }
+        }
+
+        #[test]
+        fn a_decision_is_fitted_to_its_bounds() {
+            use keryx_verifiable_inference::decision::{DecisionOption, DecisionRequest, QuestionType};
+            // one token per byte, spaces free
+            let render = |r: &DecisionRequest| -> Result<Vec<i32>, ()> {
+                let text = r.options.iter().fold(format!("{}{}", r.state, r.instructions), |t, o| t + &o.key + &o.description);
+                Ok(text.bytes().filter(|b| *b != b' ').map(i32::from).collect())
+            };
+            let ask = |state: String, description: String| DecisionRequest {
+                kind: QuestionType::Choice,
+                state,
+                instructions: "Which one?".into(),
+                options: vec![DecisionOption { key: "a".into(), description }, DecisionOption { key: "b".into(), description: String::new() }],
+            };
+            let short = ask("x".repeat(50), String::new());
+            assert_eq!(fitted_decision(&short.encode(), (1, 100), render).unwrap().0, short);
+            let long = ask("x".repeat(5_000), String::new());
+            let (cut, tokens) = fitted_decision(&long.encode(), (1, 100), render).unwrap();
+            assert_eq!((cut.kind, &cut.instructions, &cut.options), (long.kind, &long.instructions, &long.options));
+            assert!((98..=100).contains(&tokens.len()), "{}", tokens.len());
+            let wide = ask("x".into(), "y".repeat(5_000));
+            let (text, tokens) = fitted_decision(&wide.encode(), (1, 100), render).unwrap();
+            assert_eq!((text.kind, text.options.len()), (QuestionType::Noul, 2));
+            assert!(tokens.len() <= 100);
+            for plain in [vec![b' '; 5_000], ask(" ".repeat(5_000), String::new()).encode()] {
+                let tokens = fitted_decision(&plain, (90, 100), render).unwrap().1;
+                assert!((90..=91).contains(&tokens.len()), "{}", tokens.len());
+            }
+        }
+
+        #[test]
+        fn decision_bounds_mirror_the_node() {
+            let t = |prompt_len, read_cap| Traced { tier: 0, prompt_len, request_hash: [0; 32], chain: true, attention: true, read_cap };
+            assert_eq!(decision_bounds(&t(1_600, None), 65_536), (100, 65_520));
+            assert_eq!(decision_bounds(&t(130_000, Some(100)), 65_536), (100, 612));
+            assert_eq!(decision_bounds(&t(1_600, Some(65_536)), 65_536), (100, 65_520));
+            assert_eq!(decision_bounds(&t(u32::MAX, Some(u32::MAX)), 65_536).1, 65_520);
+        }
+    }
 }
 
 /// Stub for builds without the CUDA in-process engine: private answers are refused.

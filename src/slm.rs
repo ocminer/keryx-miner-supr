@@ -3778,7 +3778,7 @@ pub fn try_load_and_run_inference_on(
                     log::warn!(
                         "SlmEngine: in-process llama load failed on GPU {} — trying configured llama-server fallback. \
                          Most often this is too little free VRAM for '{}' (another process on the card, or a tier \
-                         too large for it): pin a smaller tier with --tier <t0..t7>.",
+                         too large for it): pin a smaller tier with --tier <t0..t8>.",
                         gpu, spec.name
                     );
                 }

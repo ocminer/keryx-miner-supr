@@ -1534,6 +1534,15 @@ mod tests {
         assert_eq!(pom_tier_index(&QWEN3_8_27B_TURBO.model_id, daa), None);
         assert_eq!(crate::trace::service_work_daa(5, 1_000, 100, daa), 50 + 70);
         assert_eq!(crate::trace::service_work_daa(0, 0, 20_000, daa), 90 * 4_096 / 100 + 1);
+        // Upstream llm.rs `context_floors_mirror_the_node`: every model outside the H19 lineup
+        // keeps the floor it had.
+        for m in REGISTRY {
+            if H19_MODELS.iter().any(|(h, _)| h.model_id == m.model_id) {
+                continue;
+            }
+            let expected = if m.name == "qwen3.5-9b-abliterated" { 8_192 } else { 32_768 };
+            assert_eq!(m.ctx_floor, expected, "{}", m.name);
+        }
     }
 
     /// The H19 model ids, pinned as hex against a silent edit of a byte (the CID binding of each
