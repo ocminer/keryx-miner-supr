@@ -4670,7 +4670,10 @@ pub fn mine_v4(
         // GPU walk and the host re-check can never pad-seed different tiers. The index was built
         // for a tier too; if the two ever disagree the index is the wrong one for this DAA — idle.
         let tier = current_tier(device_id, daa).unwrap_or(idx.1);
-        if tier != idx.1 {
+        // H19: a model both lineups hold can sit on another tier past the gate (Ling-3.2-air 5 -> 6,
+        // GLM-5.3-Flash 6 -> 7). The possession index is the model's and stays valid; only a tier
+        // that the INDEX'S OWN model does not have at this DAA means a wrong index.
+        if tier != idx.1 && crate::models::pom_tier_index(&model_id, daa) != Some(tier) {
             log_throttled(device_id, "pad-tier", || {
                 log::warn!("PoM v5[gpu{}]: index tier {} != current tier {} at DAA {} — not grinding until the index is rebuilt", device_id, idx.1, tier, daa)
             });
@@ -4832,9 +4835,63 @@ pub enum EraSwap {
 /// era gate (H14: tier 3 Qwen3.6-27B -> Qwen3.8-27B). Symmetric, so a process that staged the
 /// post-gate model early (clock ahead of the chain) swaps back for pre-gate blocks.
 pub fn era_model_for(current: &[u8; 32], daa: u64) -> Option<&'static crate::models::ModelSpec> {
-    let tier = crate::models::Tier::for_model(current)?;
+    era_model_for_tier(crate::models::Tier::for_model(current)?, current, daa)
+}
+
+fn era_model_for_tier(tier: crate::models::Tier, current: &[u8; 32], daa: u64) -> Option<&'static crate::models::ModelSpec> {
     let want = tier.pom_spec_at(daa);
     (want.model_id != *current).then_some(want)
+}
+
+/// Hardware tier (VRAM class) each device was assigned at startup. H19: the class is no longer
+/// readable from the model alone — before the gate the 48 GB class (`Tier::Ultra`) mines the same
+/// model as `VeryHigh` (upstream `models::lineup_index`), and at the gate it moves to its own tier.
+fn device_tiers() -> &'static Mutex<HashMap<u32, crate::models::Tier>> {
+    static T: OnceLock<Mutex<HashMap<u32, crate::models::Tier>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Records the hardware tier of `device_id` (upstream `set_device_tier`).
+pub fn set_device_tier(device_id: u32, tier: crate::models::Tier) {
+    if let Ok(mut t) = device_tiers().lock() {
+        t.insert(device_id, tier);
+    }
+}
+
+/// The hardware tier recorded for `device_id`, if any.
+pub fn device_tier(device_id: u32) -> Option<crate::models::Tier> {
+    device_tiers().lock().ok().and_then(|t| t.get(&device_id).copied())
+}
+
+/// The hardware tier whose lineup `device_id` follows across era gates: the recorded one while the
+/// device still holds one of that class's models, else the class of the model it holds (a card
+/// demoted after an OOM follows the smaller model's class from then on).
+fn era_tier_of(device_id: u32, current: &[u8; 32]) -> Option<crate::models::Tier> {
+    let by_model = crate::models::Tier::for_model(current);
+    let recorded = device_tier(device_id).filter(|t| {
+        let gates = [
+            crate::pom::pom_v3_activation_daa(),
+            crate::pom::private_inference_activation_daa(),
+            crate::pom::h18_activation_daa(),
+            crate::pom::h19_activation_daa(),
+        ];
+        gates.into_iter().any(|g| t.pom_spec_at(g).model_id == *current)
+    });
+    recorded.or(by_model)
+}
+
+/// Era decision of one device: like [`era_model_for`], by the device's own hardware tier.
+pub fn era_model_for_device(device_id: u32, current: &[u8; 32], daa: u64) -> Option<&'static crate::models::ModelSpec> {
+    era_model_for_tier(era_tier_of(device_id, current)?, current, daa)
+}
+
+/// Highest DAA the mining loop has reported; 0 before the first tick. The mining model never moves
+/// back below it (upstream `pom_gpu::era_daa`).
+static ERA_DAA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Highest DAA the mining loop has reported; 0 before the first tick.
+pub fn era_daa() -> u64 {
+    ERA_DAA.load(Ordering::Acquire)
 }
 
 /// Hot-swap this device's mining model at an era crossing (H14), in place, without a restart —
@@ -4852,10 +4909,9 @@ pub fn advance_era_model_if_due(device_id: u32, daa: u64) -> EraSwap {
     // Upstream v0.6.3: the mining model never moves back across an era gate. A late job below a
     // gate this process has already crossed is not worth unloading and reloading a model for;
     // such a job is skipped by its own DAA instead.
-    static ERA_DAA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let daa = ERA_DAA.fetch_max(daa, Ordering::AcqRel).max(daa);
     let Some((current, old_gguf)) = device_model(device_id) else { return EraSwap::NotDue };
-    let Some(want) = era_model_for(&current, daa) else { return EraSwap::NotDue };
+    let Some(want) = era_model_for_device(device_id, &current, daa) else { return EraSwap::NotDue };
     let new_gguf = crate::slm::gguf_path_for(want).to_string_lossy().into_owned();
     let staged = std::path::Path::new(&new_gguf).parent().map_or(false, |d| d.join(".ok").exists());
     if !staged {
@@ -7277,8 +7333,8 @@ mod intensity_tests {
 
 #[cfg(test)]
 mod era_swap_decision_tests {
-    use super::era_model_for;
-    use crate::models::{GEMMA_4_12B_ABLITERATED, GLM_4_9B_0414, KIMI_LINEAR_48B, QWEN3_5_9B_ABLITERATED, QWEN3_6_27B, QWEN3_8_27B};
+    use super::{era_model_for, era_model_for_device, set_device_tier};
+    use crate::models::{Tier, GEMMA_4_12B_ABLITERATED, GLM_4_9B_0414, KIMI_LINEAR_48B, QWEN3_5_9B_ABLITERATED, QWEN3_6_27B, QWEN3_8_27B};
 
     /// The per-card hot-swap decision. At the H14 gate only tier 3 changes, exactly at the gate, in
     /// both directions (an early post-gate staging swaps back for pre-gate blocks). At the H18 gate
@@ -7302,14 +7358,56 @@ mod era_swap_decision_tests {
         let old = [&QWEN3_5_9B_ABLITERATED, &GLM_4_9B_0414, &GEMMA_4_12B_ABLITERATED, &QWEN3_8_27B, &KIMI_LINEAR_48B];
         for (tier, spec) in old.iter().enumerate() {
             let next = crate::models::H18_LINEUP[tier];
-            for daa in [h18, h18 + 1, u64::MAX] {
+            for daa in [h18, h18 + 1, crate::pom::h19_activation_daa() - 1] {
                 assert_eq!(name(&spec.model_id, daa), Some(next.name), "tier {tier} must swap at H18");
-                assert_eq!(name(&next.model_id, daa), None, "tier {tier} H18 model stays after the gate");
+                assert_eq!(name(&next.model_id, daa), None, "tier {tier} H18 model stays until H19");
             }
             assert_eq!(name(&next.model_id, h18 - 1), Some(spec.name), "tier {tier} swaps back before the gate");
         }
         assert_eq!(name(&[0u8; 32], gate), None);
         assert_eq!(name(&[0u8; 32], h18), None);
+    }
+
+    /// H19: every hardware class moves to its `H19_LINEUP` model at the gate (and back for a
+    /// pre-gate block); the models both lineups share stay. The 48 GB class leaves the tier-4
+    /// model for its own tier 5, which only the device's recorded hardware tier can tell.
+    #[test]
+    fn era_model_for_follows_the_h19_lineup() {
+        use crate::models::{H18_LINEUP, H19_LINEUP};
+        let h19 = crate::pom::h19_activation_daa();
+        let name = |m: &[u8; 32], daa| era_model_for(m, daa).map(|s| s.name);
+        // hardware class -> (H18 model, H19 model)
+        for (class, h18_tier, h19_tier) in [(0usize, 0usize, 0usize), (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4), (6, 5, 6), (7, 6, 7), (8, 7, 8)] {
+            let (old, new) = (H18_LINEUP[h18_tier], H19_LINEUP[h19_tier]);
+            if old.model_id == new.model_id {
+                for daa in [h19 - 1, h19, u64::MAX] {
+                    assert_eq!(name(&old.model_id, daa), None, "class {class}: {} stays", old.name);
+                }
+                continue;
+            }
+            for daa in [h19, h19 + 1, u64::MAX] {
+                assert_eq!(name(&old.model_id, daa), Some(new.name), "class {class} must swap at H19");
+                assert_eq!(name(&new.model_id, daa), None, "class {class} H19 model stays after the gate");
+            }
+            assert_eq!(name(&old.model_id, h19 - 1), None);
+            assert_eq!(name(&new.model_id, h19 - 1), Some(old.name), "class {class} swaps back before the gate");
+        }
+        // The 48 GB class: by the model alone it would follow `VeryHigh`; its recorded tier decides.
+        let turbo = H18_LINEUP[4].model_id;
+        let (ultra_dev, vh_dev, demoted_dev) = (9_101u32, 9_102u32, 9_103u32);
+        set_device_tier(ultra_dev, Tier::Ultra);
+        set_device_tier(vh_dev, Tier::VeryHigh);
+        let dev = |d, m: &[u8; 32], daa| era_model_for_device(d, m, daa).map(|s| s.name);
+        assert_eq!(dev(ultra_dev, &turbo, h19 - 1), None);
+        assert_eq!(dev(ultra_dev, &turbo, h19), Some("qwen4-35b-a3b"));
+        assert_eq!(dev(ultra_dev, &H19_LINEUP[5].model_id, h19), None);
+        assert_eq!(dev(ultra_dev, &H19_LINEUP[5].model_id, h19 - 1), Some("qwen3.8-27b-turbo"));
+        assert_eq!(dev(vh_dev, &turbo, h19), Some("inkling-2-mini-q6k"));
+        assert_eq!(dev(9_199, &turbo, h19), Some("inkling-2-mini-q6k"), "no recorded tier: the model's class");
+        // A card demoted to a smaller model follows that model's class, not its recorded one.
+        set_device_tier(demoted_dev, Tier::Ultra);
+        assert_eq!(dev(demoted_dev, &H18_LINEUP[2].model_id, h19), Some("gemma-4-26b-a4b-iq3m"));
+        super::device_tiers().lock().unwrap().retain(|d, _| ![ultra_dev, vh_dev, demoted_dev].contains(d));
     }
 }
 

@@ -9,7 +9,7 @@ use std::ffi::OsStr;
 
 use clap::{App, FromArgMatches, IntoApp};
 use keryx_miner::PluginManager;
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use rand::{thread_rng, RngCore};
 use std::fs;
 use std::sync::atomic::AtomicU16;
@@ -72,16 +72,24 @@ fn restart_into_h18_lineup() -> ! {
     {
         use std::os::unix::process::CommandExt;
         if let Ok(exe) = std::env::current_exe() {
-            log::warn!("H18 gate: restarting in place to load the H18 lineup.");
+            // The H19 gate's restart stages the First Contact lineup (the H18 one is behind it).
+            let h19 = keryx_miner::pom_opencl::restart_is_h19();
+            let (gate, lineup) = if h19 { ("H19", "First Contact") } else { ("H18", "H18") };
+            log::warn!("{gate} gate: restarting in place to load the {lineup} lineup.");
             log::logger().flush();
             tui_driver::restore_terminal_for_exit();
-            let err = std::process::Command::new(exe).args(std::env::args_os().skip(1)).env("KERYX_H18_STAGE", "post").exec();
-            log::error!("H18 gate: in-place restart failed ({err}).");
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(std::env::args_os().skip(1)).env("KERYX_H18_STAGE", "post");
+            if h19 {
+                cmd.env("KERYX_H19_STAGE", "post");
+            }
+            let err = cmd.exec();
+            log::error!("{gate} gate: in-place restart failed ({err}).");
         }
     }
     exit_with_reason(
         75,
-        "H18 gate reached: exiting (code 75) so the launcher restarts the miner into the H18 lineup. If nothing \
+        "Lineup gate reached: exiting (code 75) so the launcher restarts the miner into the new lineup. If nothing \
          restarts it, start the miner again.",
     )
 }
@@ -214,7 +222,7 @@ fn check_gpu_power_limit(tier: keryx_miner::models::Tier) {
             vram_mb,
             vram_mb / 1024
         );
-        log::error!("   Use a smaller tier (--tier t0..t7 / --high / --light / --very-light) or leave the tier on auto.");
+        log::error!("   Use a smaller tier (--tier t0..t8 / --high / --light / --very-light) or leave the tier on auto.");
         // Non-fatal: let the engine fail with its own OOM so the miner logs the actual error. Do
         // NOT then claim the model is "ready" on the same GPU.
     } else {
@@ -235,10 +243,12 @@ fn tier_flag(t: keryx_miner::models::Tier) -> &'static str {
         Ultra => "--ultra",
         VeryUltra => "--very-ultra",
         Max => "--max",
+        VeryMax => "--very-max",
     }
 }
 
-/// Ordinal rank of a tier (VeryLight=0 … Max=7) = its `tN` number.
+/// Ordinal rank of a tier (VeryLight=0 … VeryMax=8) = its `tN` number = the lineup tier it mines
+/// from the H19 gate (`models::lineup_index` gives the tier it mines at a DAA before it).
 #[cfg_attr(feature = "pom-opencl", allow(dead_code))]
 fn tier_rank(t: keryx_miner::models::Tier) -> u8 {
     use keryx_miner::models::Tier::*;
@@ -251,6 +261,7 @@ fn tier_rank(t: keryx_miner::models::Tier) -> u8 {
         Ultra => 5,
         VeryUltra => 6,
         Max => 7,
+        VeryMax => 8,
     }
 }
 
@@ -453,15 +464,15 @@ fn select_tier_nvidia(opt: &cli::Opt) -> keryx_miner::models::Tier {
         if t == "auto" {
             return select_tier_auto();
         }
-        // Same names as `--force-model` (t0..t7 and the flag names); the model follows the staged lineup.
+        // Same names as `--force-model` (t0..t8 and the flag names); the model follows the staged lineup.
         return match parse_tier_name(&t) {
             Some(tier) => {
-                info!("--tier {}: tier {} — mines {} under PoM.", t, tier_rank(tier), tier.pom_spec().dir_name);
+                info!("--tier {}: tier {} — mines {} under PoM.", t, staged_lineup_tier(tier), tier.pom_spec().dir_name);
                 tier
             }
             None => {
                 warn!(
-                    "--tier '{}' not recognised (expected auto|t0..t7|very-light|light|default|high|very-high|ultra|very-ultra|max) — defaulting to auto.",
+                    "--tier '{}' not recognised (expected auto|t0..t8|very-light|light|default|high|very-high|ultra|very-ultra|max|very-max) — defaulting to auto.",
                     t
                 );
                 select_tier_auto()
@@ -469,36 +480,32 @@ fn select_tier_nvidia(opt: &cli::Opt) -> keryx_miner::models::Tier {
         };
     }
 
-    // Legacy bool flags pin an explicit tier (override auto).
-    if opt.max {
-        info!("--max mode: tier 7 — mines {} under PoM.", Tier::Max.pom_spec().dir_name);
-        Tier::Max
-    } else if opt.very_ultra {
-        info!("--very-ultra mode: tier 6 — mines {} under PoM.", Tier::VeryUltra.pom_spec().dir_name);
-        Tier::VeryUltra
-    } else if opt.ultra {
-        info!("--ultra mode: tier 5 — mines {} under PoM.", Tier::Ultra.pom_spec().dir_name);
-        Tier::Ultra
-    } else if opt.very_high {
-        info!("--very-high mode: tier 4 — mines {} under PoM.", Tier::VeryHigh.pom_spec().dir_name);
-        Tier::VeryHigh
-    } else if opt.high {
-        info!("--high mode: tier 3 — mines {} under PoM.", Tier::High.pom_spec().dir_name);
-        Tier::High
-    } else if opt.light {
-        info!("--light mode: tier 1 — mines {} under PoM.", Tier::Light.pom_spec().dir_name);
-        Tier::Light
-    } else if opt.very_light {
-        info!("--very-light mode: tier 0 — mines {} under PoM.", Tier::VeryLight.pom_spec().dir_name);
-        Tier::VeryLight
+    // Legacy bool flags pin an explicit tier (override auto). Upstream first-contact: the flag names
+    // a hardware class; the lineup tier it mines follows the era (`models::lineup_index`).
+    if let Some((flag, tier)) = [
+        (opt.very_max, "--very-max", Tier::VeryMax),
+        (opt.max, "--max", Tier::Max),
+        (opt.very_ultra, "--very-ultra", Tier::VeryUltra),
+        (opt.ultra, "--ultra", Tier::Ultra),
+        (opt.very_high, "--very-high", Tier::VeryHigh),
+        (opt.high, "--high", Tier::High),
+        (opt.light, "--light", Tier::Light),
+        (opt.very_light, "--very-light", Tier::VeryLight),
+    ]
+    .into_iter()
+    .find(|(on, _, _)| *on)
+    .map(|(_, f, t)| (f, t))
+    {
+        info!("{} mode: tier {} — mines {} under PoM.", flag, staged_lineup_tier(tier), tier.pom_spec().dir_name);
+        tier
     } else {
         // No tier flag given at all → AUTO is the default: pick the largest tier that fits this
         // GPU's VRAM (per-process) and is already on disk. Heavier model = higher PoM tier reward
         // (TIER_REWARD_BPS 82%→100% of the miner cut, active post-fork). The auto resolver is fully
         // OOM-safe (conservative VRAM margin keeps 8 GB cards on Light) and never blocks on a slow
         // IPFS fetch (it falls back to the largest fitting tier already downloaded). Pin a tier with
-        // --light / --high / --very-high / --ultra / --very-ultra / --max / --tier <name> to override.
-        info!("no tier flag given — defaulting to AUTO (largest tier that fits this GPU's VRAM). Use --tier t0..t7 (or --light/--high/--very-high/...) to pin a tier.");
+        // --light / --high / --very-high / --ultra / --very-ultra / --max / --very-max / --tier <name> to override.
+        info!("no tier flag given — defaulting to AUTO (largest tier that fits this GPU's VRAM). Use --tier t0..t8 (or --light/--high/--very-high/...) to pin a tier.");
         select_tier_auto()
     }
 }
@@ -576,7 +583,16 @@ fn select_tier_auto() -> keryx_miner::models::Tier {
     picked
 }
 
-/// Parse a tier name (for `--force-model` / `--tier`). None on an unrecognised token.
+/// Lineup tier the hardware class `tier` mines in the staged era (`models::lineup_index`): before
+/// the H19 gate `--ultra` mines tier 4 and the larger classes the tier below their own.
+#[cfg_attr(feature = "pom-opencl", allow(dead_code))]
+fn staged_lineup_tier(tier: keryx_miner::models::Tier) -> u8 {
+    keryx_miner::models::lineup_index(tier, keryx_miner::models::staging_daa())
+}
+
+/// Parse a tier name (for `--force-model` / `--tier`). `tN` names the hardware class by the lineup
+/// tier it mines from the H19 gate (t5 = `--ultra`, 48 GB … t8 = `--very-max`). None on an
+/// unrecognised token.
 fn parse_tier_name(s: &str) -> Option<keryx_miner::models::Tier> {
     use keryx_miner::models::Tier;
     match s.trim().to_ascii_lowercase().as_str() {
@@ -588,6 +604,7 @@ fn parse_tier_name(s: &str) -> Option<keryx_miner::models::Tier> {
         "ultra" | "t5" | "tier5" | "5" => Some(Tier::Ultra),
         "very-ultra" | "veryultra" | "very_ultra" | "t6" | "tier6" | "6" => Some(Tier::VeryUltra),
         "max" | "t7" | "tier7" | "7" => Some(Tier::Max),
+        "very-max" | "verymax" | "very_max" | "t8" | "tier8" | "8" => Some(Tier::VeryMax),
         _ => None,
     }
 }
@@ -599,7 +616,9 @@ fn pinned_tier(opt: &cli::Opt) -> Option<keryx_miner::models::Tier> {
         let t = raw.trim().to_ascii_lowercase();
         return if t == "auto" { None } else { parse_tier_name(&t) };
     }
-    if opt.max {
+    if opt.very_max {
+        Some(Tier::VeryMax)
+    } else if opt.max {
         Some(Tier::Max)
     } else if opt.very_ultra {
         Some(Tier::VeryUltra)
@@ -688,7 +707,7 @@ fn resolve_device_tiers(opt: &cli::Opt) -> Vec<(u32, keryx_miner::models::Tier, 
             }
             None => {
                 if forced.get(slot).is_some() {
-                    warn!("GPU {}: --force-model entry unrecognised — using auto (names: t0..t7 or very-light|light|default|high|very-high|ultra|very-ultra|max).", dev);
+                    warn!("GPU {}: --force-model entry unrecognised — using auto (names: t0..t8 or very-light|light|default|high|very-high|ultra|very-ultra|max|very-max).", dev);
                 }
                 if let Some(t) = pinned {
                     (t, false)
@@ -813,6 +832,77 @@ fn tokio_worker_threads() -> usize {
     std::env::var("KERYX_ASYNC_WORKERS").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(2).clamp(1, 8)
 }
 
+// Holder-reward standing of a solo miner's payout address (upstream first-contact f5a39f6, verbatim).
+/// Seconds between two holder-reward reads.
+const HOLDER_REWARD_POLL_SECS: u64 = 900;
+
+/// Public API base of the network this miner runs on.
+fn public_api_base() -> &'static str {
+    if keryx_miner::pom::is_testnet() { "https://testnet.keryx-labs.com/api/v1" } else { "https://keryx-labs.com/api/v1" }
+}
+
+/// The holder-reward standing of an `/addresses/{addr}/holder-reward` body, as one log line.
+fn holder_reward_line(body: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    if !v.get("is_miner")?.as_bool()? {
+        return Some("Holder reward: no block in the window yet".to_string());
+    }
+    let pct = v.get("bracket_bps")?.as_u64()? as f64 / 100.0;
+    let ratio = v.get("ratio").and_then(|r| r.as_f64()).unwrap_or(0.0);
+    let mut line = format!("Holder reward: {pct:.0}% of the miner cut (balance / production ratio {ratio:.3})");
+    if v.get("ratio_probation").and_then(|p| p.as_bool()).unwrap_or(false) {
+        line.push_str(", on probation");
+    }
+    if let Some(next) = v.get("next_bracket").filter(|n| !n.is_null()) {
+        let next_pct = next.get("bps")?.as_u64()? as f64 / 100.0;
+        let need = next.get("need_sompi")?.as_u64()? as f64 / 1e8;
+        line.push_str(&format!("; hold {need:.2} KRX more for {next_pct:.0}%"));
+    }
+    Some(line)
+}
+
+/// Logs the holder-reward standing of `address` when it changes, for the life of the process.
+fn spawn_holder_reward_watch(address: String) {
+    let spawned = std::thread::Builder::new().name("holder-reward".into()).spawn(move || {
+        let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(15)).build();
+        let url = format!("{}/addresses/{}/holder-reward", public_api_base(), address);
+        let mut last = String::new();
+        loop {
+            match agent.get(&url).call().ok().and_then(|r| r.into_string().ok()).and_then(|b| holder_reward_line(&b)) {
+                Some(line) if line != last => {
+                    info!("{line}");
+                    last = line;
+                }
+                Some(_) => {}
+                None => debug!("Holder reward: public API unavailable"),
+            }
+            std::thread::sleep(std::time::Duration::from_secs(HOLDER_REWARD_POLL_SECS));
+        }
+    });
+    if let Err(e) = spawned {
+        warn!("Holder reward: watch not started ({e})");
+    }
+}
+
+#[cfg(test)]
+mod holder_reward_tests {
+    use super::holder_reward_line;
+
+    #[test]
+    fn reads_bracket_and_next_step() {
+        let body = r#"{"is_miner":true,"ratio":0.1234,"bracket_bps":3000,"ratio_probation":false,
+            "next_bracket":{"bps":4000,"target_balance_sompi":500000000000,"need_sompi":12345000000}}"#;
+        assert_eq!(
+            holder_reward_line(body).unwrap(),
+            "Holder reward: 30% of the miner cut (balance / production ratio 0.123); hold 123.45 KRX more for 40%"
+        );
+        let top = r#"{"is_miner":true,"ratio":9.0,"bracket_bps":10000,"next_bracket":null}"#;
+        assert_eq!(holder_reward_line(top).unwrap(), "Holder reward: 100% of the miner cut (balance / production ratio 9.000)");
+        assert_eq!(holder_reward_line(r#"{"is_miner":false}"#).unwrap(), "Holder reward: no block in the window yet");
+        assert!(holder_reward_line("not json").is_none());
+    }
+}
+
 /// Optional cap for the `spawn_blocking` pool (SLM inference, IPFS upload, model prefetch). Only
 /// applied when `KERYX_BLOCKING_THREADS` is set: the blocking pool spawns lazily and idles out, so
 /// tokio's default costs nothing at rest and capping it low would bottleneck parallel multi-model
@@ -867,7 +957,27 @@ fn main() -> Result<(), Error> {
     if let Some(n) = tokio_blocking_threads() {
         builder.max_blocking_threads(n);
     }
-    builder.build()?.block_on(run())
+    let outcome = builder.build()?.block_on(run());
+    if let Err(e) = &outcome {
+        // The whole cause chain, not only the outermost message (upstream first-contact).
+        error!("{}", error_chain(e.as_ref()));
+    }
+    outcome
+}
+
+/// `e` followed by each of its causes.
+fn error_chain(e: &(dyn StdError + 'static)) -> String {
+    let mut out = e.to_string();
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        let text = c.to_string();
+        if !out.ends_with(&text) {
+            out.push_str(": ");
+            out.push_str(&text);
+        }
+        cause = c.source();
+    }
+    out
 }
 
 async fn run() -> Result<(), Error> {
@@ -1260,6 +1370,13 @@ async fn run() -> Result<(), Error> {
     // (Previously this hard-errored at startup for pool miners once H6 was active.)
     let solo_mining =
         std::iter::once(&opt.keryxd_address).chain(opt.backup_pool.iter()).any(|a| !client::stratum::is_stratum_url(a));
+    // Upstream first-contact: a solo miner is shown its holder-reward standing (a pool miner's
+    // coinbase is the pool's, so there is nothing of its own to show).
+    if !client::stratum::is_stratum_url(&opt.keryxd_address) {
+        if let Some(address) = opt.mining_address.clone().filter(|a| !a.is_empty()) {
+            spawn_holder_reward_watch(address);
+        }
+    }
     let escrow_cert: Option<String> = if !solo_mining {
         info!("Pool (stratum) mining — escrow delegation cert not required (the pool signs the coinbase).");
         None
@@ -1430,7 +1547,9 @@ async fn run() -> Result<(), Error> {
     // PoM: one flag = one tier. Each GPU mines AND serves exactly the single model it
     // proves possession of (multi-tier coverage is a network property, not per-GPU).
     //   --very-light → tier 0, --light → 1, --tier default → 2, --high → 3, --very-high → 4,
-    //   --ultra → 5, --very-ultra → 6, --max → 7 (models per era in `models.rs`; no flag → AUTO).
+    //   --ultra → 5, --very-ultra → 6, --max → 7, --very-max → 8 from First Contact (models per era
+    //   in `models.rs`; before it --ultra mines tier 4 and the larger classes the tier below;
+    //   no flag → AUTO).
     // AMD: ONE tier per process (the OpenCL PoM backend keeps a single resident blob — no
     // per-card model map like CUDA's set_device_model). An explicit user override (--force-model /
     // --tier / --light etc.) is honored PROCESS-WIDE; AUTO selects from the current H6 floors. A forced
@@ -1443,7 +1562,7 @@ async fn run() -> Result<(), Error> {
             let entries: Vec<&str> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
             let first = entries.first().and_then(|s| parse_tier_name(s));
             if first.is_none() {
-                warn!("AMD/OpenCL: --force-model entry unrecognised — ignoring (names: t0..t7 or very-light|light|default|high|very-high|ultra|very-ultra|max).");
+                warn!("AMD/OpenCL: --force-model entry unrecognised — ignoring (names: t0..t8 or very-light|light|default|high|very-high|ultra|very-ultra|max|very-max).");
             } else if entries.iter().any(|e| parse_tier_name(e) != first) {
                 warn!("AMD/OpenCL: --force-model is PROCESS-WIDE on AMD (one resident tier, no per-card map) — applying the FIRST entry to ALL cards.");
             }
@@ -1526,8 +1645,30 @@ async fn run() -> Result<(), Error> {
     // tier 3 = Qwen3.8-27B) — matching `Tier::pom_spec()`. The per-block truth is the job DAA: a
     // CUDA card hot-swaps its tier model at the crossing (pom_gpu::advance_era_model_if_due).
     let lineup_daa = keryx_miner::models::staging_daa();
-    if keryx_miner::models::stage_post_h18() {
-        info!("H18: staging the H18 lineup (eight tiers, t0 Kev-4B .. t7 DeepSeek-V4.1-Flash); every job is still mined by its own DAA.");
+    if keryx_miner::models::stage_post_h19() {
+        info!("H19: staging the First Contact lineup (nine tiers, t0 Kev-4B .. t8 DeepSeek-V4.1-Flash-1214); every job is still mined by its own DAA.");
+    } else if keryx_miner::models::stage_post_h18() {
+        let h19 = keryx_miner::pom::h19_activation_daa();
+        if h19 == u64::MAX {
+            info!("H18: staging the H18 lineup (eight tiers, t0 Kev-4B .. t7 DeepSeek-V4.1-Flash); every job is still mined by its own DAA.");
+        } else {
+            #[cfg(feature = "pom-opencl")]
+            info!(
+                "H19: staging the H18 lineup; the First Contact lineup starts at DAA {}. This AMD miner keeps mining \
+                 through the gate when its model stays (t0, t1) and restarts itself there to load {} when it changes \
+                 (t2; prefetched in the background).",
+                h19,
+                keryx_miner::models::pom_model_for_tier(h19, keryx_miner::models::h18_backend_tier(tier)).map_or("its First Contact model", |s| s.name)
+            );
+            #[cfg(all(target_os = "macos", feature = "pom-metal", not(feature = "pom-opencl")))]
+            info!("H19: the lineup changes at DAA {} — no H18 / H19 mining on macOS in this version.", h19);
+            #[cfg(not(any(feature = "pom-opencl", all(target_os = "macos", feature = "pom-metal"))))]
+            info!(
+                "H19: staging the H18 lineup; every card switches to its First Contact model in place at DAA {} \
+                 (prefetched in the background, no restart needed on NVIDIA).",
+                h19
+            );
+        }
     } else if keryx_miner::models::stage_post_h14() {
         let h18 = keryx_miner::pom::h18_activation_daa();
         if h18 != u64::MAX {
@@ -1559,6 +1700,12 @@ async fn run() -> Result<(), Error> {
             "H14: staging the pre-gate lineup; tier-3 cards switch to Qwen3.8-27B in place at DAA {} \
              (prefetched in the background, no restart needed on NVIDIA).",
             keryx_miner::pom::private_inference_activation_daa()
+        );
+    }
+    if keryx_miner::pom::h19_activation_daa() != keryx_miner::pom::H19_ACTIVATION_DAA && std::env::var_os("KERYX_H19_ACTIVATION_DAA").is_some() {
+        warn!(
+            "PoM: H19 GATE OVERRIDDEN to DAA {} via KERYX_H19_ACTIVATION_DAA — staging/testing ONLY, never on mainnet!",
+            keryx_miner::pom::h19_activation_daa()
         );
     }
     if keryx_miner::pom::h18_activation_daa() != keryx_miner::pom::H18_ACTIVATION_DAA && std::env::var_os("KERYX_H18_ACTIVATION_DAA").is_some() {
@@ -1817,7 +1964,10 @@ async fn run() -> Result<(), Error> {
             keryx_miner::pom_gpu::set_mining_tier(spec.model_id, gpath);
             // Record which cards are --force-model-pinned so the OOM auto-demotion never overrides an
             // explicit forced choice (forced = load exactly this, no VRAM check).
-            for (dev, _t, is_forced) in &device_tiers {
+            for (dev, t, is_forced) in &device_tiers {
+                // The hardware class of each card: the era swap follows it across the H19 gate,
+                // where the 48 GB class leaves the tier-4 model for its own tier.
+                keryx_miner::pom_gpu::set_device_tier(*dev, *t);
                 if *is_forced {
                     keryx_miner::pom_gpu::set_device_forced(*dev);
                 }

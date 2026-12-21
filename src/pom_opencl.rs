@@ -2255,10 +2255,7 @@ pub fn h18_stop(daa: u64) -> Option<&'static str> {
     let gate = crate::pom::h18_activation_daa();
     let forced_pre = std::env::var("KERYX_H18_STAGE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("pre"));
     match h18_gate_action(crate::models::stage_post_h18(), forced_pre, daa, gate) {
-        H18Gate::Mine => {
-            H18_WAITING.store(false, Ordering::Relaxed);
-            None
-        }
+        H18Gate::Mine => h19_stop(daa),
         H18Gate::Wait => {
             if !H18_WAITING.swap(true, Ordering::Relaxed) {
                 log::warn!(
@@ -2295,6 +2292,105 @@ pub fn h18_stop(daa: u64) -> Option<&'static str> {
     }
 }
 
+/// Operator-facing status while the H19 gate keeps the resident model from mining.
+pub const H19_RESTART_STATUS: &str = "H19 gate reached — restarting to load the First Contact model of this tier.";
+pub const H19_WAIT_STATUS: &str = "First Contact model loaded, waiting for the H19 gate — jobs are still below it.";
+pub const H19_FORCED_PRE_STATUS: &str =
+    "the chain is past the H19 gate but KERYX_H19_STAGE=pre keeps the H18 lineup — not mining. Remove that setting.";
+
+/// The stop in force is the H19 gate's (status wording).
+static STOP_IS_H19: AtomicBool = AtomicBool::new(false);
+
+/// What the H19 gate asks of a job at `job_daa` for a resident model that is (`in_h18`) / is not a
+/// model of the H18 lineup and is (`in_h19`) / is not a model of the H19 lineup. A model both
+/// lineups hold (t0 Kev-4B, t1 GLiDE-9B on AMD: same tier in both) mines straight through the
+/// gate: pad size and tier follow each job's DAA and its context already has the H19 floor
+/// (`models::ctx_window`). Only a model the job's lineup does not hold stops, as at the H18 gate.
+pub fn h19_gate_action(staged_post: bool, forced_pre: bool, job_daa: u64, gate: u64, in_h18: bool, in_h19: bool) -> H18Gate {
+    if gate == u64::MAX || job_daa == 0 {
+        return H18Gate::Mine;
+    }
+    if job_daa >= gate {
+        if in_h19 {
+            H18Gate::Mine
+        } else if staged_post {
+            // The H19 lineup is staged but the resident model is not of it: nothing a restart of
+            // the same staging would change; the generic "model retired" pause reports it.
+            H18Gate::Mine
+        } else if forced_pre {
+            H18Gate::ForcedPre
+        } else {
+            H18Gate::Restart
+        }
+    } else if in_h18 {
+        H18Gate::Mine
+    } else if staged_post {
+        H18Gate::Wait
+    } else {
+        H18Gate::Mine
+    }
+}
+
+/// H19 on AMD, after the H18 gate let the job through: like [`h18_stop`] for the next gate. The
+/// first job at/after the gate records it for the next start in every case; a restart is asked
+/// for only when the resident model leaves the lineup there (t2: Gemma-4-26B-A4B IQ4_XS -> IQ3_M).
+fn h19_stop(daa: u64) -> Option<&'static str> {
+    let gate = crate::pom::h19_activation_daa();
+    let clear = || {
+        H18_WAITING.store(false, Ordering::Relaxed);
+        None
+    };
+    if gate == u64::MAX || daa == 0 {
+        return clear();
+    }
+    let Some((model_id, _, _)) = TIER.lock().ok().and_then(|g| g.clone()) else { return clear() };
+    let in_h18 = crate::models::H18_LINEUP.iter().any(|m| m.model_id == model_id);
+    let in_h19 = crate::models::H19_LINEUP.iter().any(|m| m.model_id == model_id);
+    let forced_pre = std::env::var("KERYX_H19_STAGE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("pre"));
+    if daa >= gate {
+        static NOTED: AtomicBool = AtomicBool::new(false);
+        if !forced_pre && !NOTED.swap(true, Ordering::Relaxed) {
+            crate::models::note_h19_gate_seen();
+        }
+    }
+    match h19_gate_action(crate::models::stage_post_h19(), forced_pre, daa, gate, in_h18, in_h19) {
+        H18Gate::Mine => clear(),
+        H18Gate::Wait => {
+            STOP_IS_H19.store(true, Ordering::Relaxed);
+            if !H18_WAITING.swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    "PoM[opencl]: the First Contact (H19) model of this tier is loaded but the job at DAA {daa} is \
+                     still below the H19 gate (DAA {gate}) — waiting for the gate, mining starts there by itself. To \
+                     mine the H18 lineup until then, start the miner with KERYX_H19_STAGE=pre."
+                );
+            }
+            Some("waiting for the H19 gate")
+        }
+        H18Gate::ForcedPre => {
+            STOP_IS_H19.store(true, Ordering::Relaxed);
+            if !H18_AT_GATE.swap(true, Ordering::Relaxed) {
+                log::error!(
+                    "PoM[opencl]: DAA {daa} is at/after the H19 gate (DAA {gate}) but KERYX_H19_STAGE=pre keeps the \
+                     H18 lineup staged — not mining. Remove KERYX_H19_STAGE and restart the miner."
+                );
+            }
+            Some("past the H19 gate with KERYX_H19_STAGE=pre")
+        }
+        H18Gate::Restart => {
+            STOP_IS_H19.store(true, Ordering::Relaxed);
+            if !H18_AT_GATE.swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    "PoM[opencl]: DAA {daa} is at/after the H19 gate (DAA {gate}) — this tier's H18 model ends here. \
+                     Restarting the miner to load its First Contact model (prefetched in the background)."
+                );
+                crate::slm::retire_model_at_era_gate(&model_id);
+                H18_RESTART_DUE.store(true, Ordering::Release);
+            }
+            Some("H19 gate reached — restarting into the First Contact lineup")
+        }
+    }
+}
+
 /// Whether the H18 gate currently keeps the resident model from mining (see [`h18_stop`]).
 pub fn h18_stopped() -> bool {
     H18_AT_GATE.load(Ordering::Relaxed) || H18_WAITING.load(Ordering::Relaxed)
@@ -2307,6 +2403,15 @@ pub fn h18_waiting() -> bool {
 
 /// The status line for [`h18_stopped`].
 pub fn h18_status() -> &'static str {
+    if STOP_IS_H19.load(Ordering::Relaxed) {
+        return if H18_RESTART_DUE.load(Ordering::Relaxed) {
+            H19_RESTART_STATUS
+        } else if H18_AT_GATE.load(Ordering::Relaxed) {
+            H19_FORCED_PRE_STATUS
+        } else {
+            H19_WAIT_STATUS
+        };
+    }
     if H18_RESTART_DUE.load(Ordering::Relaxed) {
         H18_RESTART_STATUS
     } else if H18_AT_GATE.load(Ordering::Relaxed) {
@@ -2319,6 +2424,11 @@ pub fn h18_status() -> &'static str {
 /// Whether `main` should restart the process into the H18 lineup now.
 pub fn h18_restart_due() -> bool {
     H18_RESTART_DUE.load(Ordering::Acquire)
+}
+
+/// Whether the restart that is due is the H19 gate's (else the H18 gate's).
+pub fn restart_is_h19() -> bool {
+    STOP_IS_H19.load(Ordering::Relaxed)
 }
 
 /// PoM v4 (v0.11.0) grind on THIS thread's bound GPU: the D=32 int8 matrix-state walk on the
@@ -2372,13 +2482,13 @@ pub fn mine_v4(
             if !WARNED.swap(true, Ordering::Relaxed) {
                 let want = crate::models::Tier::for_model(&model_id).map(|t| t.pom_spec_at(daa).name).unwrap_or("?");
                 log::error!(
-                    "PoM[opencl]: DAA {daa} is past the H14 gate and this tier now mines '{want}' — the resident \
-                     model is retired, mining PAUSED. Restart the miner to load '{want}' (prefetched in the background); \
-                     if the restart still stages the old model (gate reached before its 2026-10-09 14:00 UTC estimate), \
-                     start it with KERYX_H14_STAGE=post."
+                    "PoM[opencl]: at DAA {daa} this tier mines '{want}' — the resident model is not of that lineup, \
+                     mining PAUSED. Restart the miner to load '{want}' (prefetched in the background); if the restart \
+                     still stages the other lineup (gate reached before its estimate), start it with \
+                     KERYX_H14_STAGE=post / KERYX_H18_STAGE=post / KERYX_H19_STAGE=post for the gate that was crossed."
                 );
             }
-            return Err(crate::pom::GrindError::Paused("tier model retired at the H14 gate — restart required"));
+            return Err(crate::pom::GrindError::Paused("tier model not in the lineup of this job — restart required"));
         }
     }
     // A memory-reserved worker has no standalone install to build the host
@@ -2868,7 +2978,31 @@ mod per_card_pause_tests {
 
 #[cfg(test)]
 mod h18_gate_tests {
-    use super::{h18_gate_action, H18Gate::*};
+    use super::{h18_gate_action, h19_gate_action, H18Gate::*};
+
+    /// H19 on AMD: a model of both lineups mines through the gate; a model the job's lineup does
+    /// not hold restarts (pre-gate staging) or waits (post-gate staging).
+    #[test]
+    fn h19_gate_actions() {
+        let gate = 189_350_000u64;
+        // t0 / t1: in both lineups — never stopped, whatever was staged.
+        for staged in [false, true] {
+            for daa in [gate - 1, gate, gate + 1] {
+                assert_eq!(h19_gate_action(staged, false, daa, gate, true, true), Mine);
+                assert_eq!(h19_gate_action(staged, true, daa, gate, true, true), Mine);
+            }
+        }
+        // t2 H18 model (not in H19), H18 lineup staged: mines until the gate, then restarts.
+        assert_eq!(h19_gate_action(false, false, gate - 1, gate, true, false), Mine);
+        assert_eq!(h19_gate_action(false, false, gate, gate, true, false), Restart);
+        assert_eq!(h19_gate_action(false, true, gate, gate, true, false), ForcedPre);
+        // t2 H19 model (not in H18), H19 lineup staged: waits below the gate, mines from it.
+        assert_eq!(h19_gate_action(true, false, gate - 1, gate, false, true), Wait);
+        assert_eq!(h19_gate_action(true, false, gate, gate, false, true), Mine);
+        // Unknown job DAA or no gate scheduled: never a stop.
+        assert_eq!(h19_gate_action(false, false, 0, gate, true, false), Mine);
+        assert_eq!(h19_gate_action(true, false, gate, u64::MAX, false, true), Mine);
+    }
 
     /// The old lineup mines up to the gate and restarts exactly there; the H18 lineup waits below
     /// the gate and mines from it; an unknown job DAA and an unscheduled gate never stop mining.
