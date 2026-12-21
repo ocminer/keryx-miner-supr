@@ -19,6 +19,12 @@
 /// with eight tiers (`H18_LINEUP`): the five hardware tiers get new models and the datacenter
 /// tiers `--ultra`, `--very-ultra` and `--max` are added.
 ///
+/// H19 "First Contact" (`crate::pom::h19_activation_daa()`): the node's `POM_TIERS_H19` has nine
+/// tiers (`H19_LINEUP`). A 48 GB hardware class (`--ultra`) is inserted as tier 5, so the classes
+/// above it move up one tier each (`--very-ultra` 6, `--max` 7, new `--very-max` 8); before the
+/// gate `--ultra` mines the tier-4 model and the larger classes the tier below their own
+/// (`lineup_index`). Every tier holds a 64k context (`CONTEXT_FLOORS_H19`).
+///
 /// All GGUF weights + tokenizers are pinned on the Keryx IPFS gateway; each
 /// model_id = base58-decode(weight CID)[2..34].
 
@@ -55,6 +61,9 @@ pub enum ModelFormat {
     GgufInkling2Loop,
     /// GGUF quantized — Bailing MoE 3 hybrid KDA + MLA architecture. llama-served.
     GgufBailingMoe3,
+    /// GGUF quantized — Qwen 4 hybrid architecture with gated hyper-connections, n-gram table in a
+    /// separate file. llama-served.
+    GgufQwen4Exp,
 }
 
 #[derive(Clone)]
@@ -362,6 +371,30 @@ pub const DEEPSEEK_V4_1_FLASH: ModelSpec = ModelSpec {
     ctx_cap: 32_768,
 };
 
+/// H19 tier-8 model — DeepSeek-V4.1-Flash-1214 Uncensored IQ2_XXS (AtomicChat GSQ-RCO), mixes,
+/// compressor and indexer in Q8_0, routers in BF16; Engram tables in `companion`. `model_id` MUST
+/// equal the node's `DEEPSEEK_V4_1_FLASH_1214_MODEL_ID`.
+pub const DEEPSEEK_V4_1_FLASH_1214: ModelSpec = ModelSpec {
+    name: "deepseek-v4.1-flash-1214",
+    model_id: [
+        0xe8, 0x53, 0x04, 0xce, 0xd8, 0xa8, 0x6a, 0x04,
+        0x99, 0x89, 0x92, 0x2a, 0xd4, 0x9b, 0x0a, 0xd2,
+        0xdd, 0xd5, 0x52, 0x29, 0x16, 0x60, 0xaf, 0x67,
+        0x35, 0xc0, 0x2b, 0xe3, 0x73, 0x20, 0x1d, 0x67,
+    ],
+    format: ModelFormat::GgufDeepseek41,
+    tokenizer_cid: "",
+    config_cid: "",
+    weight_cids: &["QmdyYiaRf9zpNpFVAegYoMrbM5u9ADxDjJRveMNw1fsbo4"],
+    dir_name: "DeepSeek-V4.1-Flash-1214",
+    min_vram_mb: 135_000,
+    ctx_floor: 65_536,
+    ctx_cap: 65_536,
+};
+
+/// CID of the Engram tables of `DEEPSEEK_V4_1_FLASH_1214` (IQ4_NL GGUF, read from host memory).
+pub const DEEPSEEK_V4_1_FLASH_1214_ENGRAM_CID: &str = "QmdcCuAYTKWMKUhE4JJQZoYnvS1Cw8714VJyuTLuyxWc9m";
+
 /// CID of the Engram tables of `DEEPSEEK_V4_1_FLASH` (IQ4_NL GGUF, read from host memory).
 pub const DEEPSEEK_V4_1_FLASH_ENGRAM_CID: &str = "QmXxL7hkDj98hi66pJz6h4u5wF8MrFeNdmT3XzXasi5GXd";
 
@@ -373,6 +406,8 @@ pub struct Companion {
     /// File name in the model directory; the engine loads it with the model.
     pub file: &'static str,
     pub root: [u8; 32],
+    /// Architecture whose `<arch>.engram.token_map` the body stores; `None` = no token map.
+    pub token_map_arch: Option<&'static str>,
 }
 
 /// File name of the n-gram tables next to a model.
@@ -380,14 +415,149 @@ pub const ENGRAM_FILE: &str = "engram.gguf";
 
 /// The second weight file of `spec`, if it has one.
 pub fn companion(spec: &ModelSpec) -> Option<Companion> {
-    (spec.model_id == DEEPSEEK_V4_1_FLASH.model_id).then_some(Companion {
-        cid: DEEPSEEK_V4_1_FLASH_ENGRAM_CID,
+    if spec.model_id == DEEPSEEK_V4_1_FLASH.model_id {
+        return Some(Companion {
+            cid: DEEPSEEK_V4_1_FLASH_ENGRAM_CID,
+            file: ENGRAM_FILE,
+            root: [
+                0x3b, 0xc5, 0x06, 0xf3, 0xa9, 0x28, 0xe2, 0x3d, 0x11, 0xe5, 0x0c, 0xfd, 0xeb, 0x25, 0x94, 0x20,
+                0xe1, 0x19, 0x1c, 0x18, 0x6e, 0x1b, 0xcd, 0x2c, 0x07, 0xd3, 0x50, 0xcc, 0x21, 0xa0, 0x79, 0x13,
+            ],
+            token_map_arch: Some("deepseek41"),
+        });
+    }
+    if spec.model_id == DEEPSEEK_V4_1_FLASH_1214.model_id {
+        return Some(Companion {
+            cid: DEEPSEEK_V4_1_FLASH_1214_ENGRAM_CID,
+            file: ENGRAM_FILE,
+            root: [
+                0xaf, 0x66, 0x45, 0x00, 0xbc, 0x9f, 0x23, 0xb0, 0xcb, 0x5b, 0x0f, 0x54, 0x5d, 0x72, 0x36, 0x1a,
+                0xfa, 0x88, 0xf8, 0x8a, 0x25, 0xb7, 0x44, 0x3b, 0x9a, 0xaa, 0x10, 0x6f, 0x2f, 0x0c, 0x9e, 0x0b,
+            ],
+            token_map_arch: Some("deepseek41"),
+        });
+    }
+    (spec.model_id == QWEN4_35B_A3B.model_id).then_some(Companion {
+        cid: QWEN4_35B_A3B_TABLE_CID,
         file: ENGRAM_FILE,
         root: [
-            0x3b, 0xc5, 0x06, 0xf3, 0xa9, 0x28, 0xe2, 0x3d, 0x11, 0xe5, 0x0c, 0xfd, 0xeb, 0x25, 0x94, 0x20,
-            0xe1, 0x19, 0x1c, 0x18, 0x6e, 0x1b, 0xcd, 0x2c, 0x07, 0xd3, 0x50, 0xcc, 0x21, 0xa0, 0x79, 0x13,
+            0xfe, 0x3c, 0xbd, 0x9f, 0xe0, 0xd2, 0x5d, 0x41, 0x01, 0x1e, 0x02, 0xf0, 0x1f, 0xb5, 0x40, 0xbb,
+            0xa5, 0x84, 0xb0, 0x2f, 0x57, 0xaf, 0x12, 0xfc, 0xf8, 0x9c, 0x28, 0x24, 0xf8, 0x8b, 0x07, 0x8d,
         ],
+        token_map_arch: None,
     })
+}
+
+// ── H19 "First Contact" lineup ──────────────────────────────────
+// Active at `crate::pom::h19_activation_daa()`. model_id bytes MUST equal the node's
+// `POM_TIERS_H19` constants (taken verbatim from upstream keryx-miner first-contact fbf7ff5b).
+
+/// H19 tier-2 model — Gemma-4-26B-A4B abliterated IQ3_M (Huihui, mradermacher i1 GGUF).
+/// `model_id` MUST equal the node's `GEMMA_4_26B_A4B_SMALL_MODEL_ID`.
+pub const GEMMA_4_26B_A4B_SMALL: ModelSpec = ModelSpec {
+    name: "gemma-4-26b-a4b-iq3m",
+    model_id: [
+        0x6c, 0xff, 0x8b, 0x8a, 0xda, 0x12, 0x90, 0xd6,
+        0x9d, 0x8c, 0xa1, 0x64, 0x02, 0xac, 0xde, 0x29,
+        0x4a, 0xc4, 0x56, 0xaa, 0x9c, 0xff, 0x9f, 0x92,
+        0xcf, 0x61, 0x02, 0x48, 0x4c, 0x6a, 0xea, 0xaa,
+    ],
+    format: ModelFormat::GgufGemma4,
+    tokenizer_cid: "",
+    config_cid: "",
+    weight_cids: &["QmVg8kEhGKwVGjxg6K8if9BvPpR2DDrTXazx4gR7ATgBny"],
+    dir_name: "Gemma-4-26B-A4B-IQ3_M",
+    min_vram_mb: 16_000,
+    ctx_floor: 65_536,
+    ctx_cap: 65_536,
+};
+
+/// H19 tier-4 model — Inkling-2-Mini Uncensored Q6_K (AtomicChat GGUF), loop controllers as Q8_0.
+/// `model_id` MUST equal the node's `INKLING_2_MINI_Q6_MODEL_ID`.
+pub const INKLING_2_MINI_Q6: ModelSpec = ModelSpec {
+    name: "inkling-2-mini-q6k",
+    model_id: [
+        0x0e, 0x30, 0x98, 0x2f, 0xcb, 0xbd, 0xca, 0x3b,
+        0x38, 0x82, 0x96, 0xe9, 0x12, 0xfa, 0xc5, 0x62,
+        0xad, 0xd3, 0xea, 0x48, 0x4a, 0xa2, 0xe5, 0xd2,
+        0x96, 0x28, 0xf6, 0x5f, 0xe0, 0x14, 0xbd, 0xf2,
+    ],
+    format: ModelFormat::GgufInkling2Loop,
+    tokenizer_cid: "",
+    config_cid: "",
+    weight_cids: &["QmPJ3PqPM5MkjoPnCQMPRGT75Pv3neo22c4hBZeE5wdsS1"],
+    dir_name: "Inkling-2-Mini-Q6_K",
+    min_vram_mb: 32_000,
+    ctx_floor: 65_536,
+    ctx_cap: 65_536,
+};
+
+/// H19 tier-3 model — Cerno-27B v1.1 Q4_K_M (decision model).
+/// `model_id` MUST equal the node's `CERNO_27B_MODEL_ID`.
+pub const CERNO_27B: ModelSpec = ModelSpec {
+    name: "cerno-27b",
+    model_id: [
+        0xf5, 0x58, 0x36, 0x73, 0x2d, 0xaa, 0x1f, 0x6a,
+        0xe8, 0x30, 0x68, 0x06, 0x21, 0x9c, 0x87, 0xff,
+        0x05, 0xee, 0x27, 0x63, 0x15, 0xa0, 0x6b, 0x25,
+        0xf3, 0xe8, 0x98, 0x04, 0x42, 0x5c, 0x61, 0x2a,
+    ],
+    format: ModelFormat::GgufQwen35,
+    tokenizer_cid: "",
+    config_cid: "",
+    weight_cids: &["QmerNcQUgMJEGS7V9w3MAr7GpmWkK7eaA6D8JX3XbXWcEd"],
+    dir_name: "Cerno-27B",
+    min_vram_mb: 24_000,
+    ctx_floor: 65_536,
+    ctx_cap: 65_536,
+};
+
+/// H19 tier-5 model — Qwen4-35B-A3B Uncensored Q8_0 (AtomicChat GGUF), indexer projections as
+/// Q8_0; n-gram table in `companion`. `model_id` MUST equal the node's `QWEN4_35B_A3B_MODEL_ID`.
+pub const QWEN4_35B_A3B: ModelSpec = ModelSpec {
+    name: "qwen4-35b-a3b",
+    model_id: [
+        0x24, 0xb2, 0x9f, 0x57, 0x68, 0xb3, 0x4e, 0x65,
+        0x3c, 0x22, 0x93, 0xc9, 0x2f, 0x98, 0x53, 0x34,
+        0xba, 0x00, 0x4a, 0xc5, 0x09, 0x42, 0x45, 0x1f,
+        0x19, 0x63, 0xc3, 0x94, 0x89, 0x6d, 0xef, 0x2d,
+    ],
+    format: ModelFormat::GgufQwen4Exp,
+    tokenizer_cid: "",
+    config_cid: "",
+    weight_cids: &["QmQouMuTSeHadVX4we1fqYJ4S3h1n7b6NJVkUzfAhWnRMn"],
+    dir_name: "Qwen4-35B-A3B",
+    min_vram_mb: 42_000,
+    ctx_floor: 65_536,
+    ctx_cap: 65_536,
+};
+
+/// CID of the n-gram table of `QWEN4_35B_A3B` (Q8_0 GGUF, read from host memory).
+pub const QWEN4_35B_A3B_TABLE_CID: &str = "Qmf98exw3NkuYSwwvy1ukQMvr2kWHMTdf22AFggq7DJPgh";
+
+/// H19 models new to the lineup or replacing an H18 one, with their tier.
+pub const H19_MODELS: &[(&ModelSpec, u8)] = &[(&GEMMA_4_26B_A4B_SMALL, 2), (&INKLING_2_MINI_Q6, 4), (&CERNO_27B, 3), (&QWEN4_35B_A3B, 5), (&DEEPSEEK_V4_1_FLASH_1214, 8)];
+
+/// H19 models by tier. Mirror of the node's `POM_TIERS_H19`.
+pub const H19_LINEUP: &[&ModelSpec] =
+    &[&KEV_4B, &GLIDE_9B, &GEMMA_4_26B_A4B_SMALL, &CERNO_27B, &INKLING_2_MINI_Q6, &QWEN4_35B_A3B, &LING_3_2_AIR, &GLM_5_3_FLASH, &DEEPSEEK_V4_1_FLASH_1214];
+
+/// Number of tiers of the H19 lineup. MUST equal the node's `H19_TIER_COUNT`.
+pub const H19_TIER_COUNT: usize = 9;
+
+/// Context floor of each H19 tier, in tokens. MUST equal the node's `CONTEXT_FLOORS_H19`.
+pub const CONTEXT_FLOORS_H19: &[u32] = &[65_536; H19_TIER_COUNT];
+
+/// Context floor and cap `spec` is loaded with: the H19 floor of its tier once that gate is
+/// scheduled, since a resident model keeps its context across the crossing.
+pub fn ctx_window(spec: &ModelSpec) -> (u32, u32) {
+    if crate::pom::h19_activation_daa() != u64::MAX {
+        if let Some(t) = H19_LINEUP.iter().position(|m| m.model_id == spec.model_id) {
+            let floor = CONTEXT_FLOORS_H19[t];
+            return (floor, spec.ctx_cap.max(floor));
+        }
+    }
+    (spec.ctx_floor, spec.ctx_cap)
 }
 
 /// H18 models by tier. Mirror of the node's `POM_TIERS_H18`.
@@ -396,9 +566,9 @@ pub const H18_LINEUP: &[&ModelSpec] = &[&KEV_4B, &GLIDE_9B, &GEMMA_4_26B_A4B, &I
 /// Number of tiers of the H18 lineup. MUST equal the node's `H18_TIER_COUNT`.
 pub const H18_TIER_COUNT: usize = 8;
 
-/// Whether `model_id` is a decision model. MUST equal the node's `DECISION_MODELS_H18`.
+/// Whether `model_id` is a decision model. MUST equal the node's `DECISION_MODELS_H19`.
 pub fn is_decision_model(model_id: &[u8; 32]) -> bool {
-    *model_id == KEV_4B.model_id || *model_id == GLIDE_9B.model_id
+    *model_id == KEV_4B.model_id || *model_id == GLIDE_9B.model_id || *model_id == CERNO_27B.model_id
 }
 
 /// Whether `model_id` is traced with its last layer run over every row.
@@ -417,10 +587,12 @@ pub fn is_pom_model(model_id: &[u8; 32]) -> bool {
         || *model_id == QWEN3_8_27B.model_id
         || *model_id == KIMI_LINEAR_48B.model_id
         || H18_LINEUP.iter().any(|m| m.model_id == *model_id)
+        || H19_MODELS.iter().any(|(m, _)| m.model_id == *model_id)
 }
 
 /// Mirror of the node's per-block tier table (`POM_TIERS_H6`, `POM_TIERS_H14` from the H14
-/// private-inference gate, `POM_TIERS_H18` from the H18 gate), recomputed from the block DAA.
+/// private-inference gate, `POM_TIERS_H18` from the H18 gate, `POM_TIERS_H19` from the H19 gate),
+/// recomputed from the block DAA.
 /// A wrong index → wrong reward bracket → BadWeightPath / divergence, so this MUST match the node.
 /// Below the H6 gate this binary refuses to mine (None) — it never produces a pre-H6-era block.
 ///
@@ -430,6 +602,9 @@ pub fn is_pom_model(model_id: &[u8; 32]) -> bool {
 pub fn pom_tier_index(model_id: &[u8; 32], daa: u64) -> Option<u8> {
     if daa < crate::pom::pom_v3_activation_daa() {
         return None;
+    }
+    if daa >= crate::pom::h19_activation_daa() {
+        return H19_LINEUP.iter().position(|m| m.model_id == *model_id).map(|t| t as u8);
     }
     if daa >= crate::pom::h18_activation_daa() {
         return H18_LINEUP.iter().position(|m| m.model_id == *model_id).map(|t| t as u8);
@@ -480,18 +655,32 @@ pub enum Tier {
     Default,
     High,
     VeryHigh,
-    /// 80 GB class, from the H18 gate.
+    /// 48 GB class: tier 5 from the H19 gate, the tier-4 model before it.
     Ultra,
-    /// 96 GB class, from the H18 gate.
+    /// 80 GB class, from the H18 gate.
     VeryUltra,
-    /// 141 GB class, from the H18 gate.
+    /// 96 GB class, from the H18 gate.
     Max,
+    /// 141 GB class, from the H18 gate.
+    VeryMax,
+}
+
+/// Lineup tier a hardware `tier` mines at `daa`. Before the H19 gate the 48 GB class mines tier 4
+/// and the larger classes the tier below their own. (Upstream first-contact, verbatim.)
+pub fn lineup_index(tier: Tier, daa: u64) -> u8 {
+    let t = tier as u8;
+    if daa >= crate::pom::h19_activation_daa() || t < Tier::Ultra as u8 {
+        t
+    } else {
+        t - 1
+    }
 }
 
 impl Tier {
     /// Tiers from largest to smallest — used by `--tier auto` to pick the biggest that fits. The
     /// three datacenter tiers only carry a model from the H18 gate (`pom_model_for_tier`).
-    pub const DESCENDING: [Tier; 8] = [
+    pub const DESCENDING: [Tier; 9] = [
+        Tier::VeryMax,
         Tier::Max,
         Tier::VeryUltra,
         Tier::Ultra,
@@ -508,8 +697,8 @@ impl Tier {
     /// so our auto-selection uses the same field-proven boundaries — notably Gemma-4-12B ("default")
     /// runs on a 16 GB card (5070 Ti / 5080 / 4080), where our old `min_vram+2GB` math wrongly
     /// demoted it to GLM. The floor IS the final threshold (margin already baked in — no extra
-    /// headroom added, matching upstream). The Ultra/VeryUltra/Max floors are upstream's H18
-    /// `pom_tier_ladder` entries.
+    /// headroom added, matching upstream). The Ultra/VeryUltra/Max/VeryMax floors are upstream's
+    /// H19 `pom_tier_ladder` entries (48 / 80 / 96 / 141 GB classes).
     pub fn pom_tier_floor_mb(self) -> u64 {
         match self {
             Tier::VeryLight => 7_000,
@@ -517,9 +706,10 @@ impl Tier {
             Tier::Default => 15_000,
             Tier::High => 22_000,
             Tier::VeryHigh => 28_000,
-            Tier::Ultra => 76_000,
-            Tier::VeryUltra => 93_000,
-            Tier::Max => 135_000,
+            Tier::Ultra => 44_000,
+            Tier::VeryUltra => 76_000,
+            Tier::Max => 93_000,
+            Tier::VeryMax => 135_000,
         }
     }
 
@@ -542,13 +732,16 @@ impl Tier {
     /// The model this hardware tier mines (and serves) for a block at `daa` — mirror of the node's
     /// `pom_tiers(..)` lineup for that block (`pom_model_for_tier`).
     ///
-    /// Never `None`: where the node's table has no model for the tier in that era — Ultra,
-    /// VeryUltra and Max before the H18 gate — this returns the tier's H18 model, the only one it
+    /// Never `None`: where the node's table has no model for the tier in that era — VeryUltra,
+    /// Max and VeryMax before the H18 gate — this returns the tier's H18 model, the first one it
     /// ever mines. Such a device stages that model and idles until its gate (`pom_tier_index` is
     /// `None` for it before H18, so nothing is ground).
     pub fn pom_spec_at(self, daa: u64) -> &'static ModelSpec {
+        if daa >= crate::pom::h19_activation_daa() {
+            return H19_LINEUP[self as usize];
+        }
         if daa >= crate::pom::h18_activation_daa() {
-            return H18_LINEUP[self as usize];
+            return H18_LINEUP[lineup_index(self, daa) as usize];
         }
         match self {
             Tier::VeryLight => &QWEN3_5_9B_ABLITERATED,
@@ -556,14 +749,20 @@ impl Tier {
             Tier::Default => &GEMMA_4_12B_ABLITERATED,
             Tier::High if crate::pom::is_h14_era(daa) => &QWEN3_8_27B,
             Tier::High => &QWEN3_6_27B,
-            Tier::VeryHigh => &KIMI_LINEAR_48B,
-            Tier::Ultra | Tier::VeryUltra | Tier::Max => H18_LINEUP[self as usize],
+            // The 48 GB class mines the tier-4 model before H19 (upstream `pom_model_for_tier`).
+            Tier::VeryHigh | Tier::Ultra => &KIMI_LINEAR_48B,
+            Tier::VeryUltra | Tier::Max | Tier::VeryMax => H18_LINEUP[self as usize - 1],
         }
     }
 
     /// The hardware tier a PoM model belongs to, in ANY era (Qwen3.6-27B and Qwen3.8-27B are both
-    /// `High`; an H18 model belongs to the tier of its `H18_LINEUP` position). `None` for a
-    /// non-PoM model.
+    /// `High`; an H19 model belongs to the tier of its `H19_LINEUP` position, an H18-only model to
+    /// the class that mines its `H18_LINEUP` position before the H19 gate). `None` for a non-PoM
+    /// model.
+    ///
+    /// NOT unique for the H18 tier-4 model (Qwen3.8-27B-TURBO): before the H19 gate the 48 GB
+    /// class (`Ultra`) mines it too, and this returns `VeryHigh`. A device that knows its own
+    /// hardware tier must use that (`pom_gpu::device_tier`) and fall back to this only without it.
     pub fn for_model(model_id: &[u8; 32]) -> Option<Tier> {
         if *model_id == QWEN3_5_9B_ABLITERATED.model_id {
             Some(Tier::VeryLight)
@@ -575,9 +774,18 @@ impl Tier {
             Some(Tier::High)
         } else if *model_id == KIMI_LINEAR_48B.model_id {
             Some(Tier::VeryHigh)
+        } else if let Some(t) = H19_LINEUP.iter().position(|m| m.model_id == *model_id) {
+            tier_from_lineup_index(t as u8, true)
         } else {
-            H18_LINEUP.iter().position(|m| m.model_id == *model_id).and_then(|t| tier_from_index(t as u8))
+            H18_LINEUP.iter().position(|m| m.model_id == *model_id).and_then(|t| tier_from_lineup_index(t as u8, false))
         }
+    }
+
+    /// Lineup tier this class mines before the H18 gate (test helper): its own, tier 4 for the
+    /// 48 GB class.
+    #[cfg(test)]
+    fn min_index_pre_h18(self) -> u8 {
+        (self as u8).min(Tier::VeryHigh as u8)
     }
 
     /// Short dashboard/log name of the tier.
@@ -591,21 +799,30 @@ impl Tier {
             Tier::Ultra => "ultra",
             Tier::VeryUltra => "very-ultra",
             Tier::Max => "max",
+            Tier::VeryMax => "very-max",
         }
     }
 }
 
-/// The tier of a `pom_tier_index` value.
-pub fn tier_from_index(index: u8) -> Option<Tier> {
-    Some(match index {
-        0 => Tier::VeryLight,
-        1 => Tier::Light,
-        2 => Tier::Default,
-        3 => Tier::High,
-        4 => Tier::VeryHigh,
-        5 => Tier::Ultra,
-        6 => Tier::VeryUltra,
-        7 => Tier::Max,
+/// The hardware tier that mines lineup tier `index` at `daa`. (Upstream first-contact, verbatim
+/// mapping.)
+pub fn tier_from_index(index: u8, daa: u64) -> Option<Tier> {
+    tier_from_lineup_index(index, daa >= crate::pom::h19_activation_daa())
+}
+
+/// The hardware tier that mines lineup tier `index` in the H19 lineup (`h19`) or before it. Before
+/// H19 tier 4 is returned as `VeryHigh` (the 48 GB class `Ultra` mines it as well).
+fn tier_from_lineup_index(index: u8, h19: bool) -> Option<Tier> {
+    Some(match (index, h19) {
+        (0, _) => Tier::VeryLight,
+        (1, _) => Tier::Light,
+        (2, _) => Tier::Default,
+        (3, _) => Tier::High,
+        (4, _) => Tier::VeryHigh,
+        (5, true) => Tier::Ultra,
+        (5, false) | (6, true) => Tier::VeryUltra,
+        (6, false) | (7, true) => Tier::Max,
+        (7, false) | (8, true) => Tier::VeryMax,
         _ => return None,
     })
 }
@@ -620,8 +837,11 @@ pub fn pom_model_for_tier(daa: u64, tier: Tier) -> Option<&'static ModelSpec> {
     if daa < crate::pom::pom_v3_activation_daa() {
         return None;
     }
+    if daa >= crate::pom::h19_activation_daa() {
+        return H19_LINEUP.get(tier as usize).copied();
+    }
     if daa >= crate::pom::h18_activation_daa() {
-        return H18_LINEUP.get(tier as usize).copied();
+        return H18_LINEUP.get(lineup_index(tier, daa) as usize).copied();
     }
     Some(match tier {
         Tier::VeryLight => &QWEN3_5_9B_ABLITERATED,
@@ -629,8 +849,8 @@ pub fn pom_model_for_tier(daa: u64, tier: Tier) -> Option<&'static ModelSpec> {
         Tier::Default => &GEMMA_4_12B_ABLITERATED,
         Tier::High if daa >= crate::pom::private_inference_activation_daa() => &QWEN3_8_27B,
         Tier::High => &QWEN3_6_27B,
-        Tier::VeryHigh => &KIMI_LINEAR_48B,
-        Tier::Ultra | Tier::VeryUltra | Tier::Max => return None,
+        Tier::VeryHigh | Tier::Ultra => &KIMI_LINEAR_48B,
+        Tier::VeryUltra | Tier::Max | Tier::VeryMax => return None,
     })
 }
 
@@ -727,6 +947,67 @@ pub fn stage_post_h18() -> bool {
     })
 }
 
+/// Estimated wall-clock time of the mainnet H19 gate (2026-12-26 14:00 UTC, the estimate for DAA
+/// 189 350 000). Like [`H18_MAINNET_ETA_UNIX`] it ONLY chooses the lineup staged at startup; every
+/// job is mined by its own DAA and a wrong guess is corrected at the first job.
+pub const H19_MAINNET_ETA_UNIX: u64 = 1_798_293_600;
+
+/// `KERYX_H19_STAGE=pre|post` forces the startup staging era. Otherwise an overridden or testnet
+/// gate stages pre-gate (the first job corrects it) and mainnet stages the H19 lineup once the ETA
+/// has passed.
+fn stage_post_h19_at(now: u64, forced: Option<&str>, gate_is_mainnet: bool) -> bool {
+    match forced.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(ref s) if s == "post" => return true,
+        Some(ref s) if s == "pre" => return false,
+        _ => {}
+    }
+    gate_is_mainnet && now >= H19_MAINNET_ETA_UNIX
+}
+
+/// Whether startup staging should already use the H19 lineup (see `stage_post_h19_at`).
+pub fn stage_post_h19() -> bool {
+    static CELL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CELL.get_or_init(|| {
+        // macOS/Metal mines no H18 / H19 lineup: it never stages one by the clock.
+        let by_clock = !cfg!(all(target_os = "macos", feature = "pom-metal"))
+            && crate::pom::h19_activation_daa() == crate::pom::H19_ACTIVATION_DAA;
+        let forced = std::env::var("KERYX_H19_STAGE").ok();
+        // AMD/OpenCL restarts itself at a gate that changes its model (`pom_opencl`): the
+        // restarted process must stage the H19 lineup even when the gate came before its
+        // estimate, so a gate this rig has already seen in a job counts like the clock.
+        stage_post_h19_at(now_unix(), forced.as_deref(), by_clock)
+            || (forced.is_none() && cfg!(feature = "pom-opencl") && h19_gate_seen())
+    })
+}
+
+/// Marker files of the H19 gate, like [`h18_gate_marker_paths`].
+fn h19_gate_marker_paths(gate: u64) -> Vec<std::path::PathBuf> {
+    let name = format!(".keryx-h19-gate-{gate}.seen");
+    let mut v = Vec::new();
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf)) {
+        v.push(dir.join(&name));
+    }
+    v.push(std::env::temp_dir().join(&name));
+    v
+}
+
+/// Whether this rig recorded the H19 gate as crossed (see [`note_h19_gate_seen`]).
+pub fn h19_gate_seen() -> bool {
+    let gate = crate::pom::h19_activation_daa();
+    gate != u64::MAX && h19_gate_marker_paths(gate).iter().any(|p| p.exists())
+}
+
+/// Records that a job at/after the H19 gate was seen, for the next start of this miner.
+pub fn note_h19_gate_seen() {
+    let gate = crate::pom::h19_activation_daa();
+    if gate == u64::MAX {
+        return;
+    }
+    for p in h19_gate_marker_paths(gate) {
+        let _ = std::fs::write(&p, b"H19 gate seen\n");
+    }
+}
+
 /// Files that record "a job at/after the H18 gate `gate` was seen on this rig" (AMD/OpenCL
 /// restart at the gate): next to the executable and in the temp directory, so one of them is
 /// writable on every install. The gate value is part of the name: a staging gate
@@ -770,7 +1051,8 @@ pub const AMD_H18_MAX_TIER: Tier = Tier::Default;
 /// for a test. A card below this mines t1.
 pub const AMD_H18_T2_MIN_VRAM_MB: u64 = 23_000;
 
-/// The tier `tier` mines in the H18 lineup on this backend: itself, except on AMD/OpenCL, where a
+/// The hardware tier `tier` mines as in the H18 and H19 lineups on this backend (t0..t2 are the
+/// same hardware classes and lineup tiers in both): itself, except on AMD/OpenCL, where a
 /// tier above [`AMD_H18_MAX_TIER`] mines that one and t2 on a card below
 /// [`AMD_H18_T2_MIN_VRAM_MB`] mines t1 (the card keeps mining instead of stopping). With several
 /// cards in one miner the smallest decides (measured: an RX 9070 XT 16 GB beside an RX 7900 XTX
@@ -807,11 +1089,13 @@ fn h18_backend_tier_for(tier: Tier, amd: bool, vram_mb: Option<u64>) -> Tier {
     }
 }
 
-/// The DAA whose lineup startup staging uses: the H18 gate once `stage_post_h18()`, else the H14
-/// gate once `stage_post_h14()`, else the H6 (`pom_v3`) gate. A wrong guess is corrected by the
-/// first job's DAA (CUDA hot-swap / AMD+Metal pause).
+/// The DAA whose lineup startup staging uses: the H19 gate once `stage_post_h19()`, else the H18
+/// gate once `stage_post_h18()`, else the H14 gate once `stage_post_h14()`, else the H6 (`pom_v3`)
+/// gate. A wrong guess is corrected by the first job's DAA (CUDA hot-swap / AMD+Metal pause).
 pub fn staging_daa() -> u64 {
-    if stage_post_h18() {
+    if stage_post_h19() {
+        crate::pom::h19_activation_daa()
+    } else if stage_post_h18() {
         crate::pom::h18_activation_daa()
     } else if stage_post_h14() {
         crate::pom::private_inference_activation_daa()
@@ -823,8 +1107,10 @@ pub fn staging_daa() -> u64 {
 /// Every model `tier` may have to mine across the eras this process can still meet, staging era
 /// first. Before the H14 gate (and for a day after its ETA) that is BOTH tier-3 models, so the
 /// crossing hot-swaps without a mid-run 16.8 GB download; afterwards only the current one. Once
-/// the H18 gate is scheduled the tier's H18 model is kept too, for the same reason.
-/// After the H18 ETA only the H18 model: no retired model is fetched again.
+/// the H18 gate is scheduled the tier's H18 model is kept too, for the same reason, and likewise
+/// its H19 model once that gate is scheduled.
+/// After the H18 ETA no pre-H18 model and after the H19 ETA only the H19 model: no retired model
+/// is fetched again ("no past-era downloads").
 pub fn pom_models_all_eras(tier: Tier) -> Vec<&'static ModelSpec> {
     let mut out = vec![tier.pom_spec()];
     let mut push = |s: &'static ModelSpec| {
@@ -846,9 +1132,17 @@ pub fn pom_models_all_eras(tier: Tier) -> Vec<&'static ModelSpec> {
     // v0.18.2 a start within a day of the ETA also fetched the tier's retired pre-H18 model again,
     // in case the gate was late; rigs restarted after the gate downloaded up to 70 GB nobody mines.)
     let h18 = crate::pom::h18_activation_daa();
-    if h18 != u64::MAX {
+    let h19 = crate::pom::h19_activation_daa();
+    // Once the H19 lineup is staged (its ETA is behind us) the H18 era can no longer be mined.
+    if h18 != u64::MAX && h18 < h19 && !stage_post_h19() {
         // The H18 model this backend mines for the tier (see `h18_backend_tier`).
         if let Some(s) = pom_model_for_tier(h18, h18_backend_tier(tier)) {
+            push(s);
+        }
+    }
+    if h19 != u64::MAX {
+        // The H19 model this backend mines for the tier, on disk before the crossing.
+        if let Some(s) = pom_model_for_tier(h19, h18_backend_tier(tier)) {
             push(s);
         }
     }
@@ -1029,7 +1323,7 @@ pub fn auto_select_tier(vram_mb: u64, _headroom_mb: u64) -> (Tier, u64) {
         if pom_model_for_tier(staging, tier).is_none() {
             continue;
         }
-        // AMD/OpenCL in the H18 lineup: nothing above its highest served tier is auto-assigned.
+        // AMD/OpenCL in the H18 / H19 lineups: nothing above its highest served tier is auto-assigned.
         if staging >= crate::pom::h18_activation_daa() && h18_backend_tier(tier) != tier {
             continue;
         }
@@ -1051,8 +1345,12 @@ pub fn specs_for(daa: u64, tier: Tier) -> &'static [&'static ModelSpec] {
     if daa < crate::pom::pom_v3_activation_daa() {
         return &[];
     }
-    if daa >= crate::pom::h18_activation_daa() {
+    if daa >= crate::pom::h19_activation_daa() {
         let t = tier as usize;
+        return H19_LINEUP.get(t..t + 1).unwrap_or(&[]);
+    }
+    if daa >= crate::pom::h18_activation_daa() {
+        let t = lineup_index(tier, daa) as usize;
         return H18_LINEUP.get(t..t + 1).unwrap_or(&[]);
     }
     match tier {
@@ -1061,8 +1359,8 @@ pub fn specs_for(daa: u64, tier: Tier) -> &'static [&'static ModelSpec] {
         Tier::Default => &[&GEMMA_4_12B_ABLITERATED],
         Tier::High if crate::pom::is_h14_era(daa) => &[&QWEN3_8_27B],
         Tier::High => &[&QWEN3_6_27B],
-        Tier::VeryHigh => &[&KIMI_LINEAR_48B],
-        Tier::Ultra | Tier::VeryUltra | Tier::Max => &[],
+        Tier::VeryHigh | Tier::Ultra => &[&KIMI_LINEAR_48B],
+        Tier::VeryUltra | Tier::Max | Tier::VeryMax => &[],
     }
 }
 
@@ -1086,6 +1384,12 @@ pub const REGISTRY: &[&ModelSpec] = &[
     &LING_3_2_AIR,
     &GLM_5_3_FLASH,
     &DEEPSEEK_V4_1_FLASH,
+    // H19 models new to the lineup, upstream's order — appended for the same reason.
+    &GEMMA_4_26B_A4B_SMALL,
+    &INKLING_2_MINI_Q6,
+    &CERNO_27B,
+    &QWEN4_35B_A3B,
+    &DEEPSEEK_V4_1_FLASH_1214,
 ];
 
 pub fn find(name: &str) -> Option<&'static ModelSpec> {
@@ -1146,7 +1450,7 @@ mod tests {
         assert_eq!(specs_for(daa, Tier::High)[0].model_id, QWEN3_6_27B.model_id);
         assert_eq!(specs_for(daa, Tier::VeryHigh)[0].model_id, KIMI_LINEAR_48B.model_id);
         for tier in Tier::DESCENDING {
-            // Ultra/VeryUltra/Max carry no model before the H18 gate.
+            // VeryUltra/Max/VeryMax carry no model before the H18 gate.
             if let Some(spec) = specs_for(daa, tier).first() {
                 assert_eq!(spec.model_id, tier.pom_spec_at(daa).model_id);
             }
@@ -1177,12 +1481,20 @@ mod tests {
         assert_eq!(pom_model_for_tier(daa, Tier::Default).unwrap().model_id, GEMMA_4_26B_A4B.model_id);
         assert_eq!(pom_model_for_tier(daa, Tier::High).unwrap().model_id, INKLING_2_MINI.model_id);
         assert_eq!(pom_model_for_tier(daa, Tier::VeryHigh).unwrap().model_id, QWEN3_8_27B_TURBO.model_id);
-        assert_eq!(pom_model_for_tier(daa, Tier::Ultra).unwrap().model_id, LING_3_2_AIR.model_id);
-        assert!(pom_model_for_tier(daa - 1, Tier::Ultra).is_none());
-        assert_eq!(pom_model_for_tier(daa, Tier::VeryUltra).unwrap().model_id, GLM_5_3_FLASH.model_id);
+        // the 48 GB class mines tier 4 until H19, the larger classes the tier below their own
+        assert_eq!(pom_model_for_tier(daa, Tier::Ultra).unwrap().model_id, QWEN3_8_27B_TURBO.model_id);
+        assert_eq!(pom_model_for_tier(daa - 1, Tier::Ultra).unwrap().model_id, KIMI_LINEAR_48B.model_id);
+        assert_eq!(pom_model_for_tier(daa, Tier::VeryUltra).unwrap().model_id, LING_3_2_AIR.model_id);
         assert!(pom_model_for_tier(daa - 1, Tier::VeryUltra).is_none());
-        assert_eq!(pom_model_for_tier(daa, Tier::Max).unwrap().model_id, DEEPSEEK_V4_1_FLASH.model_id);
+        assert_eq!(pom_model_for_tier(daa, Tier::Max).unwrap().model_id, GLM_5_3_FLASH.model_id);
         assert!(pom_model_for_tier(daa - 1, Tier::Max).is_none());
+        assert_eq!(pom_model_for_tier(daa, Tier::VeryMax).unwrap().model_id, DEEPSEEK_V4_1_FLASH.model_id);
+        assert!(pom_model_for_tier(daa - 1, Tier::VeryMax).is_none());
+        for t in 0..H18_TIER_COUNT as u8 {
+            let hw = tier_from_index(t, daa).unwrap();
+            assert_eq!(lineup_index(hw, daa), t);
+            assert_eq!(pom_model_for_tier(daa, hw).unwrap().model_id, H18_LINEUP[t as usize].model_id);
+        }
         for old in [&QWEN3_5_9B_ABLITERATED, &GLM_4_9B_0414, &GEMMA_4_12B_ABLITERATED, &QWEN3_8_27B, &KIMI_LINEAR_48B] {
             assert_eq!(pom_tier_index(&old.model_id, daa), None, "{}", old.name);
         }
@@ -1192,40 +1504,120 @@ mod tests {
         assert_eq!(crate::trace::service_work_daa(1, 0, 100, daa - 1), 180);
     }
 
-    /// The fork's per-tier views (`pom_spec_at`, `specs_for`, `for_model`, `tier_from_index`)
-    /// agree with `pom_model_for_tier` on both sides of the H18 gate.
+    /// From the H19 gate nine tiers, each hardware class on its own tier. (Upstream first-contact
+    /// `h19_table_mirrors_node`, verbatim.)
     #[test]
-    fn h18_fork_tier_views_agree_with_the_table() {
-        let gate = crate::pom::h18_activation_daa();
-        assert_eq!(Tier::DESCENDING.len(), H18_TIER_COUNT);
+    fn h19_table_mirrors_node() {
+        assert!(crate::pom::h19_activation_daa() == u64::MAX || H19_LINEUP.len() == H19_TIER_COUNT);
+        assert_eq!((H19_LINEUP.len(), CONTEXT_FLOORS_H19.len(), crate::pom_v5::POM_V5_PAD_TILES_H19.len()), (H19_TIER_COUNT, H19_TIER_COUNT, H19_TIER_COUNT));
+        let daa = crate::pom::h19_activation_daa();
+        for (t, spec) in H19_LINEUP.iter().enumerate() {
+            assert_eq!(pom_tier_index(&spec.model_id, daa), Some(t as u8), "{}", spec.name);
+            assert_eq!(crate::pom_v5::pom_v5_pad_tiles(t as u8, daa), crate::pom_v5::POM_V5_PAD_TILES_H19[t]);
+            let hw = tier_from_index(t as u8, daa).unwrap();
+            assert_eq!((hw as u8, lineup_index(hw, daa)), (t as u8, t as u8));
+            assert_eq!(pom_model_for_tier(daa, hw).unwrap().model_id, spec.model_id);
+        }
+        for (m, t) in H19_MODELS {
+            assert_eq!(H19_LINEUP[*t as usize].model_id, m.model_id, "{}", m.name);
+            assert_eq!(m.ctx_floor, CONTEXT_FLOORS_H19[*t as usize], "{}", m.name);
+        }
+        assert_eq!(pom_model_for_tier(daa, Tier::Ultra).unwrap().model_id, QWEN4_35B_A3B.model_id);
+        assert_eq!(pom_model_for_tier(daa, Tier::VeryMax).unwrap().model_id, DEEPSEEK_V4_1_FLASH_1214.model_id);
+        assert_eq!(pom_tier_index(&DEEPSEEK_V4_1_FLASH.model_id, daa), None);
+        assert_eq!(pom_tier_index(&GEMMA_4_26B_A4B.model_id, daa), None);
+        assert_eq!(pom_tier_index(&QWEN3_8_27B_TURBO.model_id, daa), None);
+        assert_eq!(crate::trace::service_work_daa(5, 1_000, 100, daa), 50 + 70);
+        assert_eq!(crate::trace::service_work_daa(0, 0, 20_000, daa), 90 * 4_096 / 100 + 1);
+    }
+
+    /// The H19 model ids, pinned as hex against a silent edit of a byte (the CID binding of each
+    /// is checked in `every_registry_model_has_a_tier_and_an_anchor`).
+    #[test]
+    fn h19_model_ids_are_pinned() {
+        let hexes: Vec<String> = H19_LINEUP.iter().map(|m| hex::encode(m.model_id)).collect();
+        assert_eq!(
+            hexes,
+            [
+                "d32575e61af49d71fa6c310f6d6befe1fe4ba9e384bc03a16181940e5ceb5251",
+                "d5a0880f9f329233f2e21dcf1dc9cc4381048003200961bb9c47cd67995f7181",
+                "6cff8b8ada1290d69d8ca16402acde294ac456aa9cff9f92cf6102484c6aeaaa",
+                "f55836732daa1f6ae8306806219c87ff05ee276315a06b25f3e89804425c612a",
+                "0e30982fcbbdca3b388296e912fac562add3ea484aa2e5d29628f65fe014bdf2",
+                "24b29f5768b34e653c2293c92f985334ba004ac50942451f1963c394896def2d",
+                "750e12bed07fd6c4975f67067a8dfd3cc356b42a4ea70a7c3618f1baa9f82931",
+                "3660760659df7f1726c047de0b305462dcd4b22911622c03beee10cd29469967",
+                "e85304ced8a86a049989922ad49b0ad2ddd552291660af6735c02be373201d67",
+            ]
+        );
+        assert_eq!((crate::pom::H19_ACTIVATION_DAA, crate::pom::TESTNET_H19_ACTIVATION_DAA), (189_350_000, 3_000));
+        for id in [&KEV_4B.model_id, &GLIDE_9B.model_id, &CERNO_27B.model_id] {
+            assert!(is_decision_model(id));
+        }
+        assert_eq!(REGISTRY.iter().filter(|m| is_decision_model(&m.model_id)).count(), 3);
+        // every H19 tier holds a 64k context once the gate is scheduled, also the models kept from H18
+        for m in H19_LINEUP {
+            assert_eq!(ctx_window(m), (65_536, 65_536), "{}", m.name);
+        }
+        assert_eq!(ctx_window(&GEMMA_4_26B_A4B), (32_768, 32_768));
+        assert_eq!(companion(&QWEN4_35B_A3B).unwrap().token_map_arch, None);
+        assert_eq!(companion(&DEEPSEEK_V4_1_FLASH_1214).unwrap().token_map_arch, Some("deepseek41"));
+        assert!(companion(&CERNO_27B).is_none());
+    }
+
+    /// The fork's per-tier views (`pom_spec_at`, `specs_for`, `for_model`, `tier_from_index`)
+    /// agree with `pom_model_for_tier` on both sides of the H18 and H19 gates.
+    #[test]
+    fn fork_tier_views_agree_with_the_table() {
+        let (h18, h19) = (crate::pom::h18_activation_daa(), crate::pom::h19_activation_daa());
+        assert_eq!(Tier::DESCENDING.len(), H19_TIER_COUNT);
         for tier in Tier::DESCENDING {
-            assert_eq!(tier_from_index(tier as u8), Some(tier));
-            for daa in [gate - 1, gate, gate + 1, u64::MAX] {
+            assert_eq!(tier_from_index(tier as u8, h19), Some(tier));
+            assert_eq!(lineup_index(tier, h19), tier as u8);
+            for daa in [h18 - 1, h18, h18 + 1, h19 - 1, h19, h19 + 1, u64::MAX] {
                 match pom_model_for_tier(daa, tier) {
                     Some(s) => {
                         assert_eq!(tier.pom_spec_at(daa).model_id, s.model_id);
                         assert_eq!(specs_for(daa, tier).len(), 1);
                         assert_eq!(specs_for(daa, tier)[0].model_id, s.model_id);
-                        assert_eq!(pom_tier_index(&s.model_id, daa), Some(tier as u8));
-                        assert_eq!(Tier::for_model(&s.model_id), Some(tier));
+                        assert_eq!(pom_tier_index(&s.model_id, daa), if daa >= h18 { Some(lineup_index(tier, daa)) } else { Some(tier.min_index_pre_h18()) });
+                        // The 48 GB class shares its pre-H19 model with `VeryHigh`.
+                        let owner = if tier == Tier::Ultra && daa < h19 { Tier::VeryHigh } else { tier };
+                        assert_eq!(Tier::for_model(&s.model_id), Some(owner), "{:?} at {}", tier, daa);
                     }
                     None => {
                         // Datacenter tier before its gate: stages its H18 model, mines nothing.
-                        assert!(daa < gate && matches!(tier, Tier::Ultra | Tier::VeryUltra | Tier::Max));
+                        assert!(daa < h18 && matches!(tier, Tier::VeryUltra | Tier::Max | Tier::VeryMax));
                         assert!(specs_for(daa, tier).is_empty());
                         let s = tier.pom_spec_at(daa);
-                        assert_eq!(s.model_id, H18_LINEUP[tier as usize].model_id);
+                        assert_eq!(s.model_id, H18_LINEUP[tier as usize - 1].model_id);
                         assert_eq!(pom_tier_index(&s.model_id, daa), None);
                     }
                 }
             }
-            if gate != u64::MAX {
-                // The H18 model this backend mines for the tier (AMD: at most t1).
-                let h18_tier = h18_backend_tier(tier);
-                assert!(pom_models_all_eras(tier).iter().any(|s| s.model_id == H18_LINEUP[h18_tier as usize].model_id));
+            if h19 != u64::MAX {
+                // The H19 model this backend mines for the tier (AMD: at most t2).
+                let b = h18_backend_tier(tier);
+                assert!(pom_models_all_eras(tier).iter().any(|s| s.model_id == H19_LINEUP[b as usize].model_id));
             }
         }
-        assert_eq!(tier_from_index(H18_TIER_COUNT as u8), None);
+        assert_eq!(tier_from_index(H19_TIER_COUNT as u8, h19), None);
+        assert_eq!(tier_from_index(H18_TIER_COUNT as u8, h19 - 1), None);
+        // Before H19: tier 4 belongs to `VeryHigh`, and `Ultra` mines it too.
+        assert_eq!(tier_from_index(4, h19 - 1), Some(Tier::VeryHigh));
+        assert_eq!(lineup_index(Tier::Ultra, h19 - 1), 4);
+        assert_eq!(lineup_index(Tier::VeryMax, h19 - 1), 7);
+        // Hardware classes keep their model class across the gate where the model stays.
+        for (m, class) in [(&LING_3_2_AIR, Tier::VeryUltra), (&GLM_5_3_FLASH, Tier::Max), (&KEV_4B, Tier::VeryLight), (&GLIDE_9B, Tier::Light)] {
+            assert_eq!(Tier::for_model(&m.model_id), Some(class), "{}", m.name);
+            assert_eq!(class.pom_spec_at(h19 - 1).model_id, m.model_id);
+            assert_eq!(class.pom_spec_at(h19).model_id, m.model_id);
+        }
+        // Floors of the classes: 48 / 80 / 96 / 141 GB (upstream `pom_tier_ladder`).
+        assert_eq!(
+            [Tier::Ultra, Tier::VeryUltra, Tier::Max, Tier::VeryMax].map(Tier::pom_tier_floor_mb),
+            [44_000, 76_000, 93_000, 135_000]
+        );
     }
     /// The H14 lineup — mirror of the node's `POM_TIERS_H14` (h14_swaps_only_tier_3): only tier 3
     /// changes, to Qwen3.8-27B, exactly at the gate DAA.
@@ -1236,6 +1628,7 @@ mod tests {
         assert_eq!(gate, 121_985_000);
         // The H14 lineup holds from its gate up to the last pre-H18 block (node `POM_TIERS_H14`).
         for daa in [gate, gate + 1, crate::pom::h18_activation_daa() - 1] {
+            // (mainnet gates: H18 is far above the H14 gate)
             assert_eq!(pom_tier_index(&QWEN3_5_9B_ABLITERATED.model_id, daa), Some(0));
             assert_eq!(pom_tier_index(&GLM_4_9B_0414.model_id, daa), Some(1));
             assert_eq!(pom_tier_index(&GEMMA_4_12B_ABLITERATED.model_id, daa), Some(2));
@@ -1262,12 +1655,14 @@ mod tests {
         for spec in REGISTRY {
             assert!(is_pom_model(&spec.model_id), "{} is not a PoM model", spec.name);
             let tier = pom_tier_index(&spec.model_id, u64::MAX)
+                .or_else(|| pom_tier_index(&spec.model_id, crate::pom::h18_activation_daa()))
                 .or_else(|| pom_tier_index(&spec.model_id, pre + 1))
                 .or_else(|| pom_tier_index(&spec.model_id, pre));
             assert!(tier.is_some(), "{} has no tier in any era", spec.name);
             assert!(Tier::for_model(&spec.model_id).is_some(), "{} has no hardware tier", spec.name);
-            // The node's (R_T, N) anchors of the H18 models are not pinned in this tree yet.
-            if !H18_LINEUP.iter().any(|m| m.model_id == spec.model_id) {
+            // The node's (R_T, N) anchors of the H19 models are not pinned in this tree (upstream's
+            // miner does not carry them); the H18 ones are pinned but not asserted here.
+            if !H18_LINEUP.iter().any(|m| m.model_id == spec.model_id) && !H19_MODELS.iter().any(|(m, _)| m.model_id == spec.model_id) {
                 assert!(pinned_pom_anchor(&spec.model_id).is_some(), "{} has no pinned anchor", spec.name);
             }
             assert_eq!(find(spec.name).map(|s| s.model_id), Some(spec.model_id));
@@ -1279,10 +1674,12 @@ mod tests {
             for daa in [pre, pre + 1, u64::MAX] {
                 let s = tier.pom_spec_at(daa);
                 assert!(REGISTRY.iter().any(|r| r.model_id == s.model_id), "{} not in REGISTRY", s.name);
-                assert_eq!(Tier::for_model(&s.model_id), Some(tier));
+                // Before H19 the 48 GB class mines the `VeryHigh` model.
+                let owner = if tier == Tier::Ultra && daa != u64::MAX { Tier::VeryHigh } else { tier };
+                assert_eq!(Tier::for_model(&s.model_id), Some(owner));
             }
         }
-        // The pre-H18 registry order is unchanged (dashboards and logs index it); H18 is appended.
+        // The pre-H18 registry order is unchanged (dashboards and logs index it); H18 and H19 are appended.
         let names: Vec<_> = REGISTRY.iter().map(|s| s.name).collect();
         assert_eq!(
             names,
@@ -1300,7 +1697,12 @@ mod tests {
                 "qwen3.8-27b-turbo",
                 "ling-3.2-air",
                 "glm-5.3-flash",
-                "deepseek-v4.1-flash"
+                "deepseek-v4.1-flash",
+                "gemma-4-26b-a4b-iq3m",
+                "inkling-2-mini-q6k",
+                "cerno-27b",
+                "qwen4-35b-a3b",
+                "deepseek-v4.1-flash-1214"
             ]
         );
     }
@@ -1373,7 +1775,7 @@ mod tests {
         assert_eq!(h18_backend_tier_for(Tier::VeryLight, true, big), Tier::VeryLight);
         assert_eq!(h18_backend_tier_for(Tier::Light, true, big), Tier::Light);
         assert_eq!(h18_backend_tier_for(Tier::Default, true, big), Tier::Default);
-        for t in [Tier::High, Tier::VeryHigh, Tier::Ultra, Tier::VeryUltra, Tier::Max] {
+        for t in [Tier::High, Tier::VeryHigh, Tier::Ultra, Tier::VeryUltra, Tier::Max, Tier::VeryMax] {
             assert_eq!(h18_backend_tier_for(t, true, big), Tier::Default);
             assert_eq!(h18_backend_tier_for(t, true, None), Tier::Default);
             assert_eq!(h18_backend_tier_for(t, true, Some(24_560)), Tier::Default);
@@ -1386,6 +1788,56 @@ mod tests {
         assert_eq!(h18_backend_tier_for(Tier::Default, true, Some(AMD_H18_T2_MIN_VRAM_MB)), Tier::Default);
         assert_eq!(h18_backend_tier_for(Tier::Light, true, Some(8_000)), Tier::Light);
         assert_eq!(H18_LINEUP[AMD_H18_MAX_TIER as usize].model_id, GEMMA_4_26B_A4B.model_id);
+        // The same cap holds in the H19 lineup: t2 is the same hardware class and lineup tier.
+        assert_eq!(H19_LINEUP[AMD_H18_MAX_TIER as usize].model_id, GEMMA_4_26B_A4B_SMALL.model_id);
+        assert_eq!(lineup_index(AMD_H18_MAX_TIER, crate::pom::h19_activation_daa() - 1), AMD_H18_MAX_TIER as u8);
+    }
+
+    /// The H19 gate marker is named after its gate and differs from the H18 one.
+    #[test]
+    fn h19_gate_marker_names_its_gate() {
+        let a = h19_gate_marker_paths(189_350_000);
+        assert!(!a.is_empty());
+        assert!(a.iter().all(|p| p.to_string_lossy().ends_with(".keryx-h19-gate-189350000.seen")));
+        assert!(a.iter().zip(&h18_gate_marker_paths(189_350_000)).all(|(x, y)| x != y));
+    }
+
+    /// Startup staging around the H19 gate: the clock decides on mainnet, an explicit choice wins.
+    #[test]
+    fn h19_startup_staging_era_selection() {
+        let eta = H19_MAINNET_ETA_UNIX;
+        assert_eq!(eta, 1_798_293_600); // 2026-12-26T14:00:00Z
+        assert_eq!(eta - H18_MAINNET_ETA_UNIX, 21 * 86_400);
+        assert!(!stage_post_h19_at(eta - 1, None, true));
+        assert!(stage_post_h19_at(eta, None, true));
+        assert!(!stage_post_h19_at(eta + 10, None, false));
+        assert!(stage_post_h19_at(eta - 1_000_000, Some("post"), false));
+        assert!(!stage_post_h19_at(eta + 1_000_000, Some(" PRE "), true));
+    }
+
+    /// What a tier keeps on disk around the H19 gate: its H18 model and its H19 model before the
+    /// gate, the H19 model alone once it is staged, and never a pre-H18 model.
+    #[test]
+    fn staged_models_around_the_h19_gate() {
+        if !stage_post_h18() || crate::pom::h19_activation_daa() == u64::MAX {
+            return; // forced pre-gate staging or no gate scheduled in this environment
+        }
+        let (h18, h19) = (crate::pom::h18_activation_daa(), crate::pom::h19_activation_daa());
+        for tier in Tier::DESCENDING {
+            let b = h18_backend_tier(tier);
+            let names = |v: &[&'static ModelSpec]| v.iter().map(|s| s.name).collect::<Vec<_>>();
+            let all = pom_models_all_eras(tier);
+            let h19_model = pom_model_for_tier(h19, b).unwrap();
+            assert!(all.iter().any(|s| s.model_id == h19_model.model_id), "{:?}: {:?}", tier, names(&all));
+            for s in &all {
+                assert!(pom_tier_index(&s.model_id, h18).is_some() || pom_tier_index(&s.model_id, h19).is_some(), "{:?}: {}", tier, s.name);
+            }
+            if stage_post_h19() {
+                assert!(all.iter().all(|s| pom_tier_index(&s.model_id, h19).is_some()), "{:?}: {:?}", tier, names(&all));
+            } else {
+                assert!(all.len() <= 3, "{:?}: {:?}", tier, names(&all));
+            }
+        }
     }
 
     /// The gate marker is named after the gate, so a staging gate never marks the mainnet one.
@@ -1405,10 +1857,16 @@ mod tests {
             return; // forced pre-gate staging or no gate scheduled in this environment
         }
         let h18 = crate::pom::h18_activation_daa();
+        let h19 = crate::pom::h19_activation_daa();
         for tier in [Tier::VeryLight, Tier::Light, Tier::Default, Tier::High, Tier::VeryHigh] {
             let all = pom_models_all_eras(tier);
-            assert_eq!(all.len(), 1, "{:?}: {:?}", tier, all.iter().map(|s| s.name).collect::<Vec<_>>());
-            assert!(pom_tier_index(&all[0].model_id, h18).is_some(), "{:?}: {}", tier, all[0].name);
+            // The tier's H18 model and, once that gate is scheduled, its H19 model (one entry where
+            // both are the same model); nothing of the lineups before H18. (AMD/OpenCL: also the
+            // models of the tier the backend mines in its place, see `h18_backend_tier`.)
+            assert!((1..=3).contains(&all.len()), "{:?}: {:?}", tier, all.iter().map(|s| s.name).collect::<Vec<_>>());
+            for s in &all {
+                assert!(pom_tier_index(&s.model_id, h18).is_some() || pom_tier_index(&s.model_id, h19).is_some(), "{:?}: {}", tier, s.name);
+            }
         }
     }
 
@@ -1423,13 +1881,11 @@ mod tests {
         assert_eq!(staging_daa(), crate::pom::pom_v3_activation_daa());
         assert_eq!(Tier::High.pom_spec().model_id, QWEN3_6_27B.model_id);
         let high: Vec<_> = pom_models_all_eras(Tier::High).iter().map(|s| s.name).collect();
-        if h18 {
-            assert_eq!(high, ["qwen3.6-27b", "qwen3.8-27b", "inkling-2-mini"]);
-        } else {
-            assert_eq!(high, ["qwen3.6-27b", "qwen3.8-27b"]);
-        }
-        for tier in [Tier::VeryLight, Tier::Light, Tier::Default, Tier::VeryHigh] {
-            assert_eq!(pom_models_all_eras(tier).len(), 1 + h18 as usize, "{:?}", tier);
+        let h19 = crate::pom::h19_activation_daa() != u64::MAX;
+        match (h18, h19) {
+            (true, true) => assert_eq!(high, ["qwen3.6-27b", "qwen3.8-27b", "inkling-2-mini", "cerno-27b"]),
+            (true, false) => assert_eq!(high, ["qwen3.6-27b", "qwen3.8-27b", "inkling-2-mini"]),
+            _ => assert_eq!(&high[..2], ["qwen3.6-27b", "qwen3.8-27b"]),
         }
     }
 }

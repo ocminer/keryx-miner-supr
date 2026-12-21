@@ -533,8 +533,12 @@ pub const POM_H16_ACTIVATION_DAA: u64 = 147_000_000;
 pub const TESTNET_H16_ACTIVATION_DAA: u64 = 1;
 /// Mainnet H18 gate. MUST equal the node's `H18_ACTIVATION_DAA`.
 pub const H18_ACTIVATION_DAA: u64 = 171_205_000;
-/// Testnet H18 gate. MUST equal the node's `TESTNET_H18_ACTIVATION_DAA`.
-pub const TESTNET_H18_ACTIVATION_DAA: u64 = 3_000;
+/// Testnet H18 gate. MUST equal the node's `TESTNET_H18_ACTIVATION_DAA` (from genesis since H19).
+pub const TESTNET_H18_ACTIVATION_DAA: u64 = 1;
+/// Mainnet H19 ("First Contact") gate. MUST equal the node's `H19_ACTIVATION_DAA`.
+pub const H19_ACTIVATION_DAA: u64 = 189_350_000;
+/// Testnet H19 gate. MUST equal the node's `TESTNET_H19_ACTIVATION_DAA`.
+pub const TESTNET_H19_ACTIVATION_DAA: u64 = 3_000;
 
 /// Node `pad_margin_activation`: switch to the H16 context-pad sizes using each
 /// job's DAA, not wall time or a one-way process-wide activation flag. An explicit
@@ -551,6 +555,21 @@ pub fn pad_margin_activation_daa() -> u64 {
 pub fn h18_activation_daa() -> u64 {
     static G: OnceLock<u64> = OnceLock::new();
     *G.get_or_init(|| gate("KERYX_H18_ACTIVATION_DAA", H18_ACTIVATION_DAA, TESTNET_H18_ACTIVATION_DAA))
+}
+
+/// H19 lineup gate: nine tiers and their per-tier rules (`models::H19_LINEUP`). MUST equal the
+/// node's `h19_activation`; `u64::MAX` until it is scheduled. Like every gate of this table it
+/// follows `KERYX_TESTNET` and an explicit `KERYX_H19_ACTIVATION_DAA` (staging only).
+pub fn h19_activation_daa() -> u64 {
+    static G: OnceLock<u64> = OnceLock::new();
+    *G.get_or_init(|| gate("KERYX_H19_ACTIVATION_DAA", H19_ACTIVATION_DAA, TESTNET_H19_ACTIVATION_DAA))
+}
+
+/// True when the miner runs with testnet gate values (`KERYX_TESTNET`, set by `--testnet`).
+/// Upstream's name for [`testnet_gates`].
+#[inline]
+pub fn is_testnet() -> bool {
+    testnet_gates()
 }
 
 /// Block-task gate: headers carry `task_root`. MUST equal the node's `block_task_activation`.
@@ -2011,7 +2030,17 @@ mod tests {
         assert_eq!((TESTNET_REWARD_ROUTING_ACTIVATION_DAA, TESTNET_H15_ACTIVATION_DAA), (0, 1));
         assert_eq!(TESTNET_H16_ACTIVATION_DAA, 1);
         assert!(TESTNET_H16_ACTIVATION_DAA >= TESTNET_H15_ACTIVATION_DAA);
-        assert_eq!(TESTNET_H18_ACTIVATION_DAA, 3_000);
+        assert_eq!(TESTNET_H18_ACTIVATION_DAA, 1);
+        assert_eq!(TESTNET_H19_ACTIVATION_DAA, 3_000);
+    }
+
+    /// H19 gate — mirror of the node's `H19_ACTIVATION_DAA`; no env override in the test process.
+    #[test]
+    fn h19_gate_matches_the_node() {
+        assert_eq!(H19_ACTIVATION_DAA, 189_350_000);
+        assert_eq!(h19_activation_daa(), H19_ACTIVATION_DAA);
+        assert!(H19_ACTIVATION_DAA > H18_ACTIVATION_DAA);
+        assert!(!is_testnet());
     }
 
     /// H18 gate — mirror of the node's `H18_ACTIVATION_DAA`; no env override in the test process.

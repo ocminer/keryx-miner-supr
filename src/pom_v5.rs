@@ -23,9 +23,14 @@ pub const POM_V5_PAD_TILES_H16: [u64; 5] = [434_176, 3_008_512, 4_599_808, 6_266
 /// Context pad tiles of each H18 tier. Mirror of the node's `POM_V5_PAD_TILES_H18`.
 pub const POM_V5_PAD_TILES_H18: &[u64] = &[2_345_984, 1_465_344, 1_019_904, 4_113_408, 1_979_392, 11_763_712, 2_916_352, 9_437_184];
 
+/// Context pad tiles of each H19 tier. Mirror of the node's `POM_V5_PAD_TILES_H19`.
+pub const POM_V5_PAD_TILES_H19: &[u64] = &[2_156_544, 1_374_208, 1_427_456, 6_846_464, 7_682_048, 4_292_608, 11_763_712, 2_916_352, 9_437_184];
+
 /// Consensus pad size for the job's own DAA score; an unknown tier has no pad.
 pub fn pom_v5_pad_tiles(tier: u8, daa: u64) -> u64 {
-    let table: &[u64] = if daa >= crate::pom::h18_activation_daa() {
+    let table: &[u64] = if daa >= crate::pom::h19_activation_daa() {
+        POM_V5_PAD_TILES_H19
+    } else if daa >= crate::pom::h18_activation_daa() {
         POM_V5_PAD_TILES_H18
     } else if daa >= crate::pom::pad_margin_activation_daa() {
         &POM_V5_PAD_TILES_H16
@@ -273,6 +278,17 @@ mod tests {
             assert_eq!(pom_v5_pad_tiles(tier as u8, h18 - 1), before);
         }
         assert_eq!(pom_v5_pad_tiles(8, h18), 0);
+        // H19: nine tiers, switching on the job's own DAA like the tables before it.
+        let h19 = crate::pom::h19_activation_daa();
+        assert!(h19 > h18);
+        assert_eq!(POM_V5_PAD_TILES_H19, [2_156_544, 1_374_208, 1_427_456, 6_846_464, 7_682_048, 4_292_608, 11_763_712, 2_916_352, 9_437_184]);
+        for tier in 0..POM_V5_PAD_TILES_H19.len() {
+            assert_eq!(pom_v5_pad_tiles(tier as u8, h19), POM_V5_PAD_TILES_H19[tier]);
+            assert_eq!(pom_v5_pad_tiles(tier as u8, u64::MAX), POM_V5_PAD_TILES_H19[tier]);
+            let before = POM_V5_PAD_TILES_H18.get(tier).copied().unwrap_or(0);
+            assert_eq!(pom_v5_pad_tiles(tier as u8, h19 - 1), before);
+        }
+        assert_eq!(pom_v5_pad_tiles(9, h19), 0);
         // Reorgs and interleaved old/new jobs must use their own DAA. Crossing
         // the gate once must never latch the H16 table for a pre-gate job.
         for daa in [gate - 1, gate, gate.saturating_add(1), gate - 1, gate] {
