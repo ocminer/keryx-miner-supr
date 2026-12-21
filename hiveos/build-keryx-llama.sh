@@ -15,12 +15,21 @@
 # ggml CPU path with NO runtime dispatch — pre-AVX rig CPUs (Celeron/Pentium, pre-Sandy-Bridge
 # Xeon) SIGILL on it (v0.7.2 fix); the miner auto-selects the -noavx file on such CPUs.
 #
-# llama.cpp PINNED to b12835 — the SAME pin as build-llama-server.sh and the byte-identity
+# llama.cpp PINNED to b13263 — the SAME pin as build-llama-server.sh and the byte-identity
 # proof in tools/llama_zerodup_spike. Bump all together, then re-verify the spike.
+#
+# Optional environment (defaults keep the old behaviour):
+#   KERYX_LLAMA_SRC   host directory of the llama.cpp checkout (default /tmp/llama-src-<TAG>; cloned
+#                     when missing). The patch series is applied there, see the stamp below.
+#   BKL_BUILD_DIR     host directory for the CMake build tree (default: inside the container, gone
+#                     with it). A given directory is bound to pin, patch series, line and variant by
+#                     a stamp and emptied when any of them changed: never a stale object file.
+#   KERYX_CMAKE_ROOT  extracted portable CMake >= 3.18 tree (default: downloaded into the container).
+#   NVCC_APPEND_FLAGS passed through to nvcc (e.g. "-t 8" compiles the architectures in parallel).
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LINE="$1"; JOBS="${2:-16}"; VARIANT="${3:-avx}"
-TAG=b12835
+TAG=b13263
 case "$VARIANT" in
   avx)   OUTNAME=libkeryx-llama.so;       SIMD_FLAGS="" ;;
   noavx) OUTNAME=libkeryx-llama-noavx.so; SIMD_FLAGS="-DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_BMI2=OFF -DGGML_AVX_VNNI=OFF" ;;
@@ -37,12 +46,14 @@ case "$LINE" in
 esac
 OUT="${BKL_OUT:-$REPO/hiveos/dist-$LINE}"   # BKL_OUT: stage elsewhere (avoids racing a concurrent line build's dist rm -rf)
 mkdir -p "$OUT"
-SRC=/tmp/llama-src-$TAG
+SRC="${KERYX_LLAMA_SRC:-/tmp/llama-src-$TAG}"
 if [ ! -d "$SRC" ]; then
   git clone --quiet --depth 1 --branch "$TAG" https://github.com/ggml-org/llama.cpp "$SRC"
 fi
 # H15 canonical trace: apply tools/keryx-llama/patches/*.patch (q8canon leaves in ggml-cuda) to the
-# pristine b10015 tree, from a clean checkout whenever the patch set changed (stamp file).
+# pristine pinned tree, from a clean checkout whenever the patch set changed (stamp file).
+[ "$(git -C "$SRC" describe --tags --exact-match 2>/dev/null || true)" = "$TAG" ] || {
+  echo "ERROR: $SRC is not a checkout of llama.cpp tag $TAG (old pin? remove it or set KERYX_LLAMA_SRC)" >&2; exit 1; }
 PATCH_DIR="$REPO/tools/keryx-llama/patches"
 STAMP="$SRC/.keryx-patches"
 WANT=$(cd "$PATCH_DIR" && for f in *.patch; do printf '%s %s\n' "$f" "$(sha256sum "$f" | cut -c1-16)"; done)
@@ -53,10 +64,31 @@ if [ "$(cat "$STAMP" 2>/dev/null)" != "$WANT" ]; then
   echo ">> applied $(ls "$PATCH_DIR"/*.patch | wc -l) llama.cpp patch(es) to $SRC"
 fi
 
+EXTRAMOUNT=()
+BSTAMP=""
+if [ -n "${BKL_BUILD_DIR:-}" ]; then
+  # A kept build tree is only valid for the inputs it was made from; the container (root, like the
+  # files it wrote there) empties it when the stamp differs.
+  BSTAMP="$TAG|$LINE|$VARIANT|$ARCHS|$(printf '%s' "$WANT" | sha256sum | cut -c1-16)"
+  mkdir -p "$BKL_BUILD_DIR"
+  EXTRAMOUNT+=(-v "$BKL_BUILD_DIR":/tmp/llama-pic-build)
+fi
+if [ -n "${KERYX_CMAKE_ROOT:-}" ]; then
+  [ -x "$KERYX_CMAKE_ROOT/bin/cmake" ] || { echo "ERROR: no bin/cmake in KERYX_CMAKE_ROOT=$KERYX_CMAKE_ROOT" >&2; exit 1; }
+  EXTRAMOUNT+=(-v "$KERYX_CMAKE_ROOT":/tmp/cmk:ro)
+fi
+
 docker run --rm --network host \
-  -v "$SRC":/llama -v "$REPO":/repo:ro -v "$OUT":/out "${CUDAMOUNT[@]}" \
+  -v "$SRC":/llama -v "$REPO":/repo:ro -v "$OUT":/out "${CUDAMOUNT[@]}" "${EXTRAMOUNT[@]}" \
   -e KCUDA="$KCUDA" -e ARCHS="$ARCHS" -e JOBS="$JOBS" -e SIMD_FLAGS="$SIMD_FLAGS" -e OUTNAME="$OUTNAME" \
+  -e NVCC_APPEND_FLAGS="${NVCC_APPEND_FLAGS:-}" -e BSTAMP="$BSTAMP" \
   keryx-build:offline bash -euo pipefail -c '
+    [ -n "$NVCC_APPEND_FLAGS" ] || unset NVCC_APPEND_FLAGS
+    git config --global --add safe.directory /llama
+    if [ -n "$BSTAMP" ] && [ "$(cat /tmp/llama-pic-build/.keryx-build-inputs 2>/dev/null)" != "$BSTAMP" ]; then
+      find /tmp/llama-pic-build -mindepth 1 -delete
+      printf "%s\n" "$BSTAMP" > /tmp/llama-pic-build/.keryx-build-inputs
+    fi
     if [ ! -x /tmp/cmk/bin/cmake ]; then
       curl -4 -sL https://github.com/Kitware/CMake/releases/download/v3.28.6/cmake-3.28.6-linux-x86_64.tar.gz \
         | tar xz -C /tmp && mv /tmp/cmake-3.28.6-linux-x86_64 /tmp/cmk

@@ -9,11 +9,12 @@
 #   pascal: /tmp/cuda124 (12.4), arch 61                    (GTX 10-series; no P100)
 # Output: hiveos/dist-<line>/llama-server  (package-line.sh bundles it when present)
 #
-# llama.cpp is PINNED to release tag b12835 (2026-07). Bump deliberately, then re-run all lines.
+# llama.cpp is PINNED to release tag b13263 (2026-12, the engine's pin: build-keryx-llama.sh).
+# Bump deliberately, then re-run all lines. KERYX_LLAMA_SRC overrides the checkout directory.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LINE="$1"; JOBS="${2:-16}"
-TAG=b12835
+TAG=b13263
 case "$LINE" in
   modern) ARCHS="75;80;86;89;90;100;120"; CUDAMOUNT=(); KCUDA=/usr/local/cuda ;;
   legacy) ARCHS="61;70;75;80;86;89;90"; CUDAMOUNT=(-v /tmp/cuda124:/opt/cuda:ro); KCUDA=/opt/cuda ;;
@@ -22,7 +23,7 @@ case "$LINE" in
 esac
 OUT="$REPO/hiveos/dist-$LINE"
 mkdir -p "$OUT"
-SRC=/tmp/llama-src-$TAG
+SRC="${KERYX_LLAMA_SRC:-/tmp/llama-src-$TAG}"
 if [ ! -d "$SRC" ]; then
   git clone --quiet --depth 1 --branch "$TAG" https://github.com/ggml-org/llama.cpp "$SRC"
 fi

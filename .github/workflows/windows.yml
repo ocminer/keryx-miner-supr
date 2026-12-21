@@ -528,7 +528,7 @@ jobs:
         if: steps.cuda_engine_cache.outputs.hit != 'true'
         shell: pwsh
         run: |
-          $tag = "b12835"
+          $tag = "b13263"
           if (-not (Test-Path "llama-src")) {
             # LF checkout: the canonical-trace patch (tools/keryx-llama/patches) is applied at CMake
             # configure time and will not apply onto an autocrlf (CRLF) working tree.
@@ -590,7 +590,11 @@ jobs:
             "keryx_llama_trace_configure", "keryx_llama_trace_leaf_count", "keryx_llama_trace_read",
             "keryx_llama_trace_tokens", "keryx_llama_replay", "keryx_llama_replay_multi",
             "keryx_llama_generate_traced", "keryx_llama_seq_configure", "keryx_llama_seq_roots",
-            "keryx_llama_seq_replay")
+            "keryx_llama_seq_replay",
+            # ABI 5 (H18): decision models
+            "keryx_llama_tokenize", "keryx_llama_decision_rows", "keryx_llama_last_logits",
+            # ABI 6 (H19): sized and range captures in one replay
+            "keryx_llama_replay_all", "keryx_llama_replay_all_sized", "keryx_llama_replay_all_ranged")
           foreach ($dll in @("keryx-llama.dll", "keryx-llama-noavx.dll")) {
             if (-not (Test-Path $dll)) { throw "$dll missing" }
             $exports = (& dumpbin /NOLOGO /EXPORTS $dll | Out-String)

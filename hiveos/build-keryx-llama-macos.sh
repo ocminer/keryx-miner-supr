@@ -6,15 +6,15 @@
 #   OUT_DIR — where to drop libkeryx-llama.dylib (default: <repo>/hiveos/dist-macos-arm64)
 #   JOBS    — parallel build jobs (default: sysctl -n hw.ncpu)
 #
-# llama.cpp PINNED to b12835 — the SAME pin the CUDA line + tools/llama_zerodup_spike use.
+# llama.cpp PINNED to b13263 — the SAME pin the CUDA line + tools/llama_zerodup_spike use.
 # Bump all together, then re-verify byte-exactness.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${1:-$REPO/hiveos/dist-macos-arm64}"
 JOBS="${2:-$(sysctl -n hw.ncpu)}"
-TAG=b12835
+TAG=b13263
 SRC=/tmp/llama-src-$TAG
-BUILD=/tmp/llama-metal-build
+BUILD=/tmp/llama-metal-build-$TAG   # per pin: static libs of another pin are never linked
 
 command -v cmake >/dev/null || { echo "cmake missing — brew install cmake"; exit 1; }
 
