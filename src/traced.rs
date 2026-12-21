@@ -119,8 +119,7 @@ pub const ENGINE_ABI: u32 = 0x564b0004;
 /// other's traces only with the same engine arithmetic, so a replaying rig must match it.
 /// H19: the series is the b13263 one: upstream's 0001–0023, then this fork's dp4a k-quant patch,
 /// which the engine side renumbers 0024 (it was 0019 on b12835 and collides with upstream's 0019).
-/// Keep this list in step with the directory. NOTE FOR THE MERGE with the engine branch: the last
-/// entry's file name must follow its rename to `0024-dp4a-kquant-tile-scales.patch`.
+/// Keep this list in step with the directory.
 #[cfg(not(feature = "pom-opencl"))]
 pub fn patch_set_hash() -> [u8; 32] {
     let mut h = blake3::Hasher::new();
@@ -148,8 +147,7 @@ pub fn patch_set_hash() -> [u8; 32] {
         &include_bytes!("../tools/keryx-llama/patches/0021-traced-row-lists-on-the-mma-attention-kernel.patch")[..],
         &include_bytes!("../tools/keryx-llama/patches/0022-deepseek41-last-layer-of-a-batch-without-outputs.patch")[..],
         &include_bytes!("../tools/keryx-llama/patches/0023-sized-and-range-captures.patch")[..],
-        // 0024 after the engine branch is merged (see the note above).
-        &include_bytes!("../tools/keryx-llama/patches/0019-dp4a-kquant-tile-scales.patch")[..],
+        &include_bytes!("../tools/keryx-llama/patches/0024-dp4a-kquant-tile-scales.patch")[..],
     ] {
         h.update(&(p.len() as u64).to_le_bytes());
         h.update(p);
