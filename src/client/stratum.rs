@@ -1,5 +1,5 @@
 use futures::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::{Display, Formatter};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
@@ -478,6 +478,67 @@ pub struct ShareStats {
 
 static SHARE_STATS: OnceLock<Arc<ShareStats>> = OnceLock::new();
 
+/// Lines waiting to go out to the pool: shares, answers, openings (upstream first-contact ffa6bab).
+const SEND_QUEUE_LEN: usize = 64;
+/// Latest jobs a share may still be sent for (upstream first-contact ffa6bab).
+const RECENT_JOBS_KEPT: usize = 128;
+/// Encoded proofs refused in a row for no known reason before the next plainer encoding is used
+/// (upstream first-contact ffa6bab: base64 falls back to hex only after 3 such refusals).
+const UNEXPLAINED_REFUSALS_BEFORE_FALLBACK: u32 = 3;
+
+/// A trace record upload, run once the pool's verdict on its answer is known (upstream
+/// first-contact ffa6bab: accepted -> upload, rejected -> drop, no verdict -> upload after the
+/// connection's silence limit).
+type RecordUpload = Box<dyn FnOnce() + Send>;
+
+/// Most record uploads held for a verdict at once; past it the held ones are sent.
+const MAX_HELD_RECORD_UPLOADS: usize = 64;
+
+/// Record uploads held until the pool answers their `mining.ai_response`, by response id: when
+/// the answer was sent, its request and the upload. Process-wide, so an answer whose connection
+/// dropped before the verdict still gets its record sent by the next connection's sweep.
+static RECORD_UPLOADS: std::sync::Mutex<Option<HashMap<u32, (std::time::Instant, String, RecordUpload)>>> = std::sync::Mutex::new(None);
+
+/// Holds `upload` for the verdict on response `id`.
+fn hold_record_upload(id: u32, task_id: &str, upload: RecordUpload) {
+    let overflow: Vec<(String, RecordUpload)> = {
+        let mut guard = RECORD_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        let held = guard.get_or_insert_with(HashMap::new);
+        let overflow = if held.len() >= MAX_HELD_RECORD_UPLOADS { held.drain().map(|(_, (_, t, u))| (t, u)).collect() } else { Vec::new() };
+        held.insert(id, (std::time::Instant::now(), task_id.to_string(), upload));
+        overflow
+    };
+    for (task_id, upload) in overflow {
+        spawn_record_upload(&task_id, upload);
+    }
+}
+
+/// Takes the upload held for response `id`, with its request.
+fn take_record_upload(id: u32) -> Option<(String, RecordUpload)> {
+    RECORD_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|held| held.remove(&id)).map(|(_, task, up)| (task, up))
+}
+
+/// Sends the records whose answer got no verdict within `limit`.
+fn release_unanswered_record_uploads(limit: Duration) {
+    let due: Vec<(String, RecordUpload)> = {
+        let mut guard = RECORD_UPLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(held) = guard.as_mut() else { return };
+        let ids: Vec<u32> = held.iter().filter(|(_, (since, ..))| since.elapsed() >= limit).map(|(id, _)| *id).collect();
+        ids.into_iter().filter_map(|id| held.remove(&id)).map(|(_, task, up)| (task, up)).collect()
+    };
+    for (task_id, upload) in due {
+        info!("AI request {:.16}: no verdict on the answer within {} s — sending its trace record", task_id, limit.as_secs());
+        spawn_record_upload(&task_id, upload);
+    }
+}
+
+/// Runs `upload` on its own thread.
+fn spawn_record_upload(task_id: &str, upload: RecordUpload) {
+    if let Err(e) = std::thread::Builder::new().name("trace-upload".into()).spawn(upload) {
+        warn!("AI request {:.16}: trace record not sent ({})", task_id, e);
+    }
+}
+
 /// Subscribe-result entry by which a pool announces a proof encoding it accepts.
 const PROOF_ENCODING_KEY: &str = "keryx.proof_encoding";
 const PROOF_ENCODING_B64: &str = "b64";
@@ -685,6 +746,29 @@ pub struct ProofEncoding {
 /// reconnect loop.
 static ZSTD_REFUSED_BY: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 static B64_REFUSED_BY: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Unexplained refusals in a row per (pool, encoding). Process-wide like the lists above: a pool
+/// that drops the connection with each refusal still reaches the limit.
+static UNEXPLAINED_REFUSALS: std::sync::Mutex<Vec<((String, ProofEnc), u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Counts an unexplained refusal of `enc` by `pool`; the count so far.
+fn note_unexplained_refusal(pool: &str, enc: ProofEnc) -> u32 {
+    let mut v = UNEXPLAINED_REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
+    match v.iter_mut().find(|((p, e), _)| p == pool && *e == enc) {
+        Some((_, n)) => {
+            *n += 1;
+            *n
+        }
+        None => {
+            v.push(((pool.to_string(), enc), 1));
+            1
+        }
+    }
+}
+
+/// An accepted share of `enc` (or a fallback from it) ends its run of unexplained refusals.
+fn clear_unexplained_refusals(pool: &str, enc: ProofEnc) {
+    UNEXPLAINED_REFUSALS.lock().unwrap_or_else(|e| e.into_inner()).retain(|((p, e), _)| !(p == pool && *e == enc));
+}
 
 impl ProofEncoding {
     fn for_pool(pool: &str) -> Self {
@@ -761,8 +845,9 @@ impl ProofEncoding {
 
     /// The pool accepted the share sent as `msg_id`.
     fn accepted(&self, msg_id: u32) {
-        if self.answered(msg_id).is_some() {
+        if let Some(enc) = self.answered(msg_id) {
             self.soft_fails.store(0, Ordering::SeqCst);
+            clear_unexplained_refusals(&self.pool, enc);
         }
     }
 
@@ -773,11 +858,20 @@ impl ProofEncoding {
     /// Stale, duplicate and low-difficulty verdicts are ordinary share results that every pool
     /// returns now and then, so one of them does not cost the encoding; only a run of
     /// `PROOF_ENCODING_SOFT_FAIL_LIMIT` without a single accepted share does.
+    ///
+    /// A refusal for no known reason (`ErrorCode::Unknown`, or a bare non-true result) does not
+    /// cost the encoding either until `UNEXPLAINED_REFUSALS_BEFORE_FALLBACK` of them came in a row
+    /// with nothing accepted in between (upstream first-contact ffa6bab): pools answer that way
+    /// for more than a proof they cannot read. Any other error code is a refusal at once, as before.
     fn rejected(&self, enc: ProofEnc, code: &ErrorCode, error: &str) -> bool {
         let ordinary = matches!(code, ErrorCode::JobNotFound | ErrorCode::DuplicateShare | ErrorCode::LowDifficultyShare);
         if ordinary && self.soft_fails.fetch_add(1, Ordering::SeqCst) + 1 < PROOF_ENCODING_SOFT_FAIL_LIMIT {
             return false;
         }
+        if !ordinary && matches!(code, ErrorCode::Unknown) && note_unexplained_refusal(&self.pool, enc) < UNEXPLAINED_REFUSALS_BEFORE_FALLBACK {
+            return false;
+        }
+        clear_unexplained_refusals(&self.pool, enc);
         self.soft_fails.store(0, Ordering::SeqCst);
         match enc {
             ProofEnc::Zstd => {
@@ -803,6 +897,24 @@ impl ProofEncoding {
         }
         true
     }
+}
+
+/// Records a job id from the pool, keeping the newest `RECENT_JOBS_KEPT`.
+fn note_recent_job(recent: &std::sync::Mutex<VecDeque<String>>, job_id: &str) {
+    let mut jobs = recent.lock().unwrap_or_else(|e| e.into_inner());
+    if jobs.back().is_some_and(|j| j == job_id) {
+        return;
+    }
+    jobs.push_back(job_id.to_string());
+    while jobs.len() > RECENT_JOBS_KEPT {
+        jobs.pop_front();
+    }
+}
+
+/// Whether a share for `job_id` may still be sent: always before the first job is recorded.
+fn job_is_recent(recent: &std::sync::Mutex<VecDeque<String>>, job_id: &str) -> bool {
+    let jobs = recent.lock().unwrap_or_else(|e| e.into_inner());
+    jobs.is_empty() || jobs.iter().any(|j| j == job_id)
 }
 
 /// Live share counters for the stats API (None until a client initializes them).
@@ -1041,6 +1153,9 @@ pub struct StratumHandler {
 
     shares_stats: Arc<ShareStats>,
     proof_encoding: Arc<ProofEncoding>,
+    /// Latest job ids from the pool, newest last: a share is sent only for one of them
+    /// (upstream first-contact ffa6bab).
+    recent_jobs: Arc<std::sync::Mutex<VecDeque<String>>>,
     block_channel: Sender<BlockSeed>,
     block_handle: BlockHandle,
     /// Signalled when the pool connection's WRITE side dies (the socket-sink
@@ -1243,6 +1358,9 @@ impl Client for StratumHandler {
                     }
                 }
                 _ = job_watch.tick() => {
+                    // Records of answers the pool gave no verdict on (upstream: after the
+                    // keepalive timeout; here the connection's silence limit).
+                    release_unanswered_record_uploads(idle_timeout);
                     let now_ctr = job_ctr.load(Ordering::SeqCst);
                     if now_ctr != last_ctr {
                         last_ctr = now_ctr;
@@ -1409,7 +1527,7 @@ impl StratumHandler {
             None => Box::new(socket),
         };
         let client = Framed::new(socket, NewLineJsonCodec::new());
-        let (send_channel, recv) = mpsc::channel::<StratumLine>(3);
+        let (send_channel, recv) = mpsc::channel::<StratumLine>(SEND_QUEUE_LEN);
         let (sink, stream) = client.split();
         // Connection-death signal: when the socket-sink forwarder below ends
         // (the socket write half errored), or a submit can't be forwarded, fire
@@ -1432,6 +1550,7 @@ impl StratumHandler {
         // H6 pool path: the POOL builds the coinbase and therefore signs the V2 AiResponse with its
         // OWN escrow key — the miner transmits the UNSIGNED answer (reqId + response_length) and no
         // longer holds a responder signer here. (Solo/grpc self-signing lives in grpc.rs.)
+        let recent_jobs = Arc::new(std::sync::Mutex::new(VecDeque::new()));
         let (block_channel, block_handle) = Self::create_block_channel(
             send_channel.clone(),
             miner_address.clone(),
@@ -1441,6 +1560,7 @@ impl StratumHandler {
             Arc::clone(&current_task_slot),
             Arc::clone(&inference_cache),
             conn_dead.clone(),
+            Arc::clone(&recent_jobs),
         );
         Ok(Box::new(Self {
             log_handler: task::spawn(Self::log_shares(share_state.clone())),
@@ -1475,6 +1595,7 @@ impl StratumHandler {
             last_declare_at: None,
             runtime_generation,
             subscribe_id: None,
+            recent_jobs,
             subscribe_answered: false,
             notify_zstd_asked: false,
             notify_zstd_bad: 0,
@@ -1491,6 +1612,7 @@ impl StratumHandler {
         current_task_slot: Arc<Mutex<Option<CurrentTask>>>,
         inference_cache: InferenceCache,
         conn_dead: Arc<Notify>,
+        recent_jobs: Arc<std::sync::Mutex<VecDeque<String>>>,
     ) -> (Sender<BlockSeed>, BlockHandle) {
         let (send, recv) = mpsc::channel::<BlockSeed>(1);
 
@@ -1503,6 +1625,12 @@ impl StratumHandler {
                     }
                     BlockSeed::FullBlock(_) => unreachable!(),
                 };
+                // Upstream first-contact ffa6bab: a share is sent only for one of the latest jobs;
+                // one the pool has long moved on from would only come back as stale.
+                if !job_is_recent(&recent_jobs, &job_id) {
+                    log::debug!("Share for job {} not sent: the pool has moved on", job_id);
+                    continue;
+                }
                 let is_block_candidate = is_pool_block_candidate(pow_value, network_target);
                 let msg_id = last_stratum_id.fetch_add(1, Ordering::SeqCst);
                 // Store the finding GPU alongside the job id so the accept/reject response (matched by
@@ -1767,9 +1895,22 @@ impl StratumHandler {
         // checks it first too).
         if let (Some(rid), StratumLinePayload::StratumResult { result }) = (msg.id, &msg.payload) {
             if self.ai_response_ids.remove(&rid) {
+                // Upstream first-contact ffa6bab: the trace record of an answer is sent once the
+                // pool took the answer, and not at all for an answer it refused.
+                let held = take_record_upload(rid);
                 match (&msg.error, result) {
-                    (None, StratumResult::Plain(Some(true))) => info!("AI response accepted by the pool"),
-                    (err, _) => warn!("AI response not accepted by the pool: {:?}", err),
+                    (None, StratumResult::Plain(Some(true))) => {
+                        info!("AI response accepted by the pool");
+                        if let Some((task_id, upload)) = held {
+                            spawn_record_upload(&task_id, upload);
+                        }
+                    }
+                    (err, _) => {
+                        warn!("AI response not accepted by the pool: {:?}", err);
+                        if let Some((task_id, _)) = held {
+                            info!("AI request {:.16}: trace record not sent (answer rejected)", task_id);
+                        }
+                    }
                 }
                 return Ok(());
             }
@@ -1886,6 +2027,7 @@ impl StratumHandler {
                     StratumLinePayload::StratumCommand(command) => {
                         if let StratumCommand::MiningNotify(ref notify) = command {
                             share_timing::note_job(notify.job_id());
+                            note_recent_job(&self.recent_jobs, notify.job_id());
                         }
                         match command {
                         StratumCommand::SetExtranonce(SetExtranonce::SetExtranoncePlain((
@@ -2756,6 +2898,9 @@ impl StratumHandler {
                 request_hash: request.request_hash_bytes(),
                 chain: t.chain,
                 attention: t.attention,
+                // Upstream first-contact passes no read cap on the pool path either: the pool
+                // forwards the prompt it wants read (it holds the request's announced tokens).
+                read_cap: None,
             });
             let result = tokio::task::spawn_blocking(move || {
                 // Keeps the stall supervisor away while this request is answered.
@@ -2799,6 +2944,8 @@ impl StratumHandler {
             };
             // A traced answer: the commitment + the plaintext body the pool seals; the trace is kept
             // (memory + disk) for the pool's `mining.ai_opening` when the node audits the response.
+            let mut record_upload: Option<RecordUpload> = None;
+            let created_daa = LAST_DAA_SCORE.load(std::sync::atomic::Ordering::Relaxed);
             let traced_parts = trace.map(|tr| {
                 let tr = std::sync::Arc::new(tr);
                 let commitment = tr.commitment().to_bytes();
@@ -2835,10 +2982,11 @@ impl StratumHandler {
                     };
                     let rh = request.request_hash.clone();
                     let tr2 = std::sync::Arc::clone(&tr);
-                    tokio::task::spawn_blocking(move || match traces::upload(&url, &rh, &header, &tr2) {
+                    // Held until the pool's verdict on this answer (`mining.ai_response` id `id`).
+                    record_upload = Some(Box::new(move || match traces::upload(&url, &rh, &header, &tr2) {
                         Ok(r) => info!("AI request {:.16}: trace record uploaded ({})", rh, r),
                         Err(e) => warn!("AI request {:.16}: trace record upload FAILED: {}", rh, e),
-                    });
+                    }) as RecordUpload);
                 }
                 traces::keep(
                     &request.request_hash,
@@ -2848,6 +2996,7 @@ impl StratumHandler {
                     request.max_tokens as u32,
                     gpu,
                     tr,
+                    created_daa,
                 );
                 (commitment, body)
             });
@@ -2857,6 +3006,10 @@ impl StratumHandler {
             };
             match line {
                 Ok(line) => {
+                    // Before the send: the verdict may arrive as soon as the line is out.
+                    if let Some(upload) = record_upload.take() {
+                        hold_record_upload(id, &request.task_id, upload);
+                    }
                     if send_channel.send(line).await.is_ok() {
                         keryx_miner::runtime_stats::record_inference_prepared();
                         runtime_attempt.served(text.split_whitespace().count());
@@ -2864,6 +3017,11 @@ impl StratumHandler {
                     } else {
                         runtime_attempt.failed();
                         warn!("AI request {:.16}: connection closed before the answer was sent", request.task_id);
+                        // This client keeps no answer for a resend: the pool never saw it, so its
+                        // record has nothing to open.
+                        if take_record_upload(id).is_some() {
+                            info!("AI request {:.16}: trace record not sent (answer never reached the pool)", request.task_id);
+                        }
                     }
                 }
                 Err(error) => {
@@ -2964,6 +3122,8 @@ impl StratumHandler {
                             response_txid: op.response_txid,
                             request_hash: k.request_hash,
                             phase,
+                            // The DAA the answer was created at (upstream's pool client: `created_daa`).
+                            accepted_daa: k.created_daa,
                         };
                         let scope = (yields < MAX_OPENING_YIELDS).then(|| keryx_miner::inference_coord::opening_yield_scope(&k.model_id));
                         let out = keryx_miner::slm::try_open_trace_on(lease.gpu(), &k.model_id, job).ok();
@@ -3896,6 +4056,10 @@ mod proof_encoding_tests {
         let proof = vec![1u8, 2, 3];
         assert!(enc.encode(7, &proof).starts_with(PROOF_B64_PREFIX));
         assert_eq!(enc.answered(7), Some(ProofEnc::B64));
+        // Upstream first-contact: an unexplained refusal costs base64 only at the third in a row.
+        assert!(!enc.rejected(ProofEnc::B64, &ErrorCode::Unknown, "pom proof not hex"));
+        assert!(!enc.rejected(ProofEnc::B64, &ErrorCode::Unknown, "pom proof not hex"));
+        assert!(enc.encode(70, &proof).starts_with(PROOF_B64_PREFIX));
         assert!(enc.rejected(ProofEnc::B64, &ErrorCode::Unknown, "pom proof not hex"));
         assert_eq!(enc.encode(8, &proof), "010203");
         assert!(enc.answered(8).is_none());
@@ -4171,6 +4335,9 @@ mod zstd_tests {
         enc.absorb_subscribe(&offer);
         assert!(enc.encode(1, &proof).starts_with(PROOF_ZSTD_PREFIX));
         let how = enc.answered(1).unwrap();
+        for _ in 0..UNEXPLAINED_REFUSALS_BEFORE_FALLBACK - 1 {
+            assert!(!enc.rejected(how, &ErrorCode::Unknown, "unsupported proof encoding"));
+        }
         assert!(enc.rejected(how, &ErrorCode::Unknown, "unsupported proof encoding"));
         assert!(enc.encode(2, &proof).starts_with(PROOF_B64_PREFIX));
         // a reconnect to the same pool that offers zstd again stays on base64
@@ -4189,8 +4356,82 @@ mod zstd_tests {
         let only = ProofEncoding::for_pool("test-pool-zstd-only:1");
         only.absorb_subscribe(&subs(&[(PROOF_ENCODING_KEY, PROOF_ENCODING_ZSTD)]));
         assert!(only.encode(6, &proof).starts_with(PROOF_ZSTD_PREFIX));
+        assert!(!only.rejected(ProofEnc::Zstd, &ErrorCode::Unknown, "x"));
+        assert!(!only.rejected(ProofEnc::Zstd, &ErrorCode::Unknown, "x"));
         assert!(only.rejected(ProofEnc::Zstd, &ErrorCode::Unknown, "x"));
         assert_eq!(only.encode(7, &proof), hex::encode(&proof));
+    }
+
+    /// Upstream first-contact ffa6bab: unexplained refusals cost an encoding only three in a row;
+    /// an accepted share in between starts the count again, and the count survives a reconnect.
+    #[test]
+    fn unexplained_refusals_cost_an_encoding_only_three_in_a_row() {
+        let pool = "test-pool-unexplained:1";
+        let offer = subs(&[(PROOF_ENCODING_KEY, PROOF_ENCODING_B64)]);
+        let proof = vec![7u8; 64];
+        let enc = ProofEncoding::for_pool(pool);
+        enc.absorb_subscribe(&offer);
+        assert!(!enc.rejected(ProofEnc::B64, &ErrorCode::Unknown, "x"));
+        assert!(!enc.rejected(ProofEnc::B64, &ErrorCode::Unknown, "x"));
+        // accepted: the run ends
+        assert!(enc.encode(1, &proof).starts_with(PROOF_B64_PREFIX));
+        enc.accepted(1);
+        assert!(!enc.rejected(ProofEnc::B64, &ErrorCode::Unknown, "x"));
+        assert!(!enc.rejected(ProofEnc::B64, &ErrorCode::Unknown, "x"));
+        // a reconnect keeps the count: the third refusal in a row falls back
+        let again = ProofEncoding::for_pool(pool);
+        again.absorb_subscribe(&offer);
+        assert!(again.encode(2, &proof).starts_with(PROOF_B64_PREFIX));
+        assert!(again.rejected(ProofEnc::B64, &ErrorCode::Unknown, "x"));
+        assert_eq!(again.encode(3, &proof), hex::encode(&proof));
+    }
+
+    /// Upstream first-contact ffa6bab: shares go out only for the newest jobs.
+    #[test]
+    fn shares_are_sent_only_for_recent_jobs() {
+        let recent = std::sync::Mutex::new(VecDeque::new());
+        // before the first job nothing is held back
+        assert!(job_is_recent(&recent, "any"));
+        for i in 0..RECENT_JOBS_KEPT + 5 {
+            note_recent_job(&recent, &format!("job_{i}"));
+        }
+        note_recent_job(&recent, &format!("job_{}", RECENT_JOBS_KEPT + 4)); // the same job again
+        assert_eq!(recent.lock().unwrap().len(), RECENT_JOBS_KEPT);
+        assert!(!job_is_recent(&recent, "job_0") && !job_is_recent(&recent, "job_4"));
+        assert!(job_is_recent(&recent, "job_5") && job_is_recent(&recent, &format!("job_{}", RECENT_JOBS_KEPT + 4)));
+        assert_eq!(SEND_QUEUE_LEN, 64);
+    }
+
+    /// Upstream first-contact ffa6bab: a trace record waits for the verdict on its answer.
+    #[test]
+    fn record_uploads_wait_for_the_verdict() {
+        use std::sync::atomic::AtomicUsize;
+        static RAN: AtomicUsize = AtomicUsize::new(0);
+        let up = || Box::new(|| { RAN.fetch_add(1, Ordering::SeqCst); }) as RecordUpload;
+        let (a, b, c) = (0xfff0_0001u32, 0xfff0_0002u32, 0xfff0_0003u32);
+        hold_record_upload(a, "task-a", up());
+        hold_record_upload(b, "task-b", up());
+        hold_record_upload(c, "task-c", up());
+        // accepted: the caller runs the upload it takes
+        let (task, upload) = take_record_upload(a).expect("held");
+        assert_eq!(task, "task-a");
+        upload();
+        assert_eq!(RAN.load(Ordering::SeqCst), 1);
+        // rejected: taken and dropped
+        assert!(take_record_upload(b).is_some());
+        assert!(take_record_upload(b).is_none());
+        // no verdict: not due before the limit, sent after it
+        release_unanswered_record_uploads(Duration::from_secs(3600));
+        assert!(RECORD_UPLOADS.lock().unwrap().as_ref().unwrap().contains_key(&c));
+        release_unanswered_record_uploads(Duration::ZERO);
+        assert!(take_record_upload(c).is_none());
+        for _ in 0..200 {
+            if RAN.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(RAN.load(Ordering::SeqCst), 2);
     }
 
     #[test]

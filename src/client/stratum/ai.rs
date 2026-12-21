@@ -256,6 +256,14 @@ impl AiOpening {
     }
 }
 
+/// Slowest upload rate a record send must allow for, in bytes per second (upstream first-contact).
+const UPLOAD_FLOOR_BYTES_PER_SEC: u64 = 32 * 1024;
+
+/// Time allowed to send a record of `len` bytes (upstream first-contact, verbatim).
+pub(super) fn upload_timeout(len: usize) -> std::time::Duration {
+    std::time::Duration::from_secs(300 + len as u64 / UPLOAD_FLOOR_BYTES_PER_SEC)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,6 +353,12 @@ mod tests {
     }
 
     #[test]
+    fn upload_timeout_grows_with_the_record() {
+        assert_eq!(upload_timeout(0).as_secs(), 300);
+        assert_eq!(upload_timeout(32 << 20).as_secs(), 300 + 1024);
+    }
+
+    #[test]
     fn parse_inflates_a_compressed_private_prompt() {
         let text = "Entrée 41 — le code est ORCHIDÉE-7319. ".repeat(500);
         let packed = compressed(text.as_bytes());
@@ -376,9 +390,12 @@ mod tests {
     #[test]
     fn parse_caps_the_raw_and_the_inflated_prompt() {
         assert!(AiRequest::parse(fields_bytes(&vec![b'a'; MAX_PAYLOAD_BYTES + 1])).is_err(), "raw length checked");
-        let bomb = compressed(&vec![b'a'; MAX_PAYLOAD_BYTES + 4096]);
+        // First-contact: the decoder inflates up to 2 MiB (1 MiB before).
+        let cap = crate::client::grpc::MAX_DECOMPRESSED_PROMPT_LEN as usize;
+        assert_eq!(cap, 2 << 20);
+        let bomb = compressed(&vec![b'a'; cap + 4096]);
         assert!(bomb.len() < MAX_PAYLOAD_BYTES);
-        assert_eq!(AiRequest::parse(fields_bytes(&bomb)).unwrap().prompt.len(), 1 << 20, "inflated output cut at 1 MiB");
+        assert_eq!(AiRequest::parse(fields_bytes(&bomb)).unwrap().prompt.len(), cap, "inflated output cut at the decoder cap");
     }
 
     #[test]
@@ -426,15 +443,16 @@ mod tests {
     #[test]
     fn upstream_byte_cap_precedes_lossy_utf8_expansion() {
         let ext = serde_json::json!({"trace": {"tier": 0}});
-        let packed = compressed(&vec![0xFF; MAX_PAYLOAD_BYTES + 4096]);
+        let cap = crate::client::grpc::MAX_DECOMPRESSED_PROMPT_LEN as usize;
+        let packed = compressed(&vec![0xFF; cap + 4096]);
         let req = AiRequest::parse_ext(fields_bytes(&packed), Some(&ext)).unwrap();
-        assert_eq!(req.prompt, "\u{FFFD}".repeat(MAX_PAYLOAD_BYTES));
+        assert_eq!(req.prompt, "\u{FFFD}".repeat(cap));
         assert!(keryx_miner::slm::validate_private_inference_request(&req.prompt, 128, 0).is_ok());
         // A valid multibyte prompt may end in a partial codepoint at the upstream byte cap.
-        let text = format!("xxx{}", "🙂".repeat(MAX_PAYLOAD_BYTES / 4));
+        let text = format!("xxx{}", "🙂".repeat(cap / 4));
         let packed = compressed(text.as_bytes());
         let req = AiRequest::parse_ext(fields_bytes(&packed), Some(&ext)).unwrap();
-        assert_eq!(req.prompt.len(), MAX_PAYLOAD_BYTES + 2);
+        assert_eq!(req.prompt.len(), cap + 2);
         assert!(req.prompt.ends_with('\u{FFFD}'));
         assert!(keryx_miner::slm::validate_private_inference_request(&req.prompt, 128, 0).is_ok());
     }

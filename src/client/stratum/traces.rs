@@ -22,6 +22,17 @@ pub(super) struct Kept {
     pub trace: Arc<ResponseTrace>,
     /// Unix seconds of the answer.
     pub at: u64,
+    /// Chain DAA when the answer was created (H19: decides the opening rule, as upstream's pool
+    /// client does with its `created_daa`); 0 for a trace stored by a version before 0.19.0.
+    pub created_daa: u64,
+}
+
+/// Prefix of the created-DAA note kept in the store's `anchor_hash` field, which the pool store
+/// does not otherwise use (no change of the on-disk format).
+const CREATED_DAA_NOTE: &str = "daa:";
+
+fn created_daa_of(note: &Option<String>) -> u64 {
+    note.as_deref().and_then(|n| n.strip_prefix(CREATED_DAA_NOTE)).and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
 fn now() -> u64 {
@@ -47,7 +58,15 @@ fn kept() -> &'static Mutex<HashMap<String, Kept>> {
             }
             m.insert(
                 t.response_txid.clone(),
-                Kept { model_id: t.model_id, tier: t.tier, request_hash: t.request_hash, gpu: None, trace: Arc::new(t.trace), at: t.submitted_daa },
+                Kept {
+                    model_id: t.model_id,
+                    tier: t.tier,
+                    request_hash: t.request_hash,
+                    gpu: None,
+                    created_daa: created_daa_of(&t.anchor_hash),
+                    trace: Arc::new(t.trace),
+                    at: t.submitted_daa,
+                },
             );
         }
         if !m.is_empty() {
@@ -63,7 +82,8 @@ pub(super) fn warm() {
 }
 
 /// Keeps the trace of a pool-dispatched answer (memory + disk) for later openings.
-pub(super) fn keep(request_hash_hex: &str, request_hash: [u8; 32], model_id: [u8; 32], tier: u8, max_tokens: u32, gpu: usize, trace: Arc<ResponseTrace>) {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn keep(request_hash_hex: &str, request_hash: [u8; 32], model_id: [u8; 32], tier: u8, max_tokens: u32, gpu: usize, trace: Arc<ResponseTrace>, created_daa: u64) {
     let at = now();
     let key = request_hash_hex.to_ascii_lowercase();
     store().save_queued(StoredTraceOwned {
@@ -78,7 +98,7 @@ pub(super) fn keep(request_hash_hex: &str, request_hash: [u8; 32], model_id: [u8
         opening: None,
         trace: Arc::clone(&trace),
         attn: None,
-        anchor_hash: None,
+        anchor_hash: Some(format!("{CREATED_DAA_NOTE}{created_daa}")),
         gen_secs: None,
     });
     let mut m = kept().lock().unwrap_or_else(|p| p.into_inner());
@@ -89,7 +109,7 @@ pub(super) fn keep(request_hash_hex: &str, request_hash: [u8; 32], model_id: [u8
         }
         live
     });
-    m.insert(key, Kept { model_id, tier, request_hash, gpu: Some(gpu), trace, at });
+    m.insert(key, Kept { model_id, tier, request_hash, gpu: Some(gpu), trace, at, created_daa });
 }
 
 /// The kept trace of the answer to `request_hash_hex`.
@@ -103,7 +123,8 @@ pub(super) fn get(request_hash_hex: &str) -> Option<Kept> {
 pub(super) fn upload(url: &str, request_hash_hex: &str, header: &keryx_miner::traced::RecordHeader, trace: &ResponseTrace) -> Result<String, String> {
     let blob = keryx_miner::traced::encode_record(header, trace);
     let target = format!("{}/{}", url.trim_end_matches('/'), request_hash_hex.to_ascii_lowercase());
-    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout(Duration::from_secs(300)).build();
+    // Upstream first-contact ffa6bab: the time allowed grows with the record.
+    let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(15)).timeout(super::ai::upload_timeout(blob.len())).build();
     let mut last = String::new();
     for attempt in 1..=4u32 {
         match agent.post(&target).set("Content-Type", "application/octet-stream").send_bytes(&blob) {
@@ -153,7 +174,10 @@ pub(super) fn fetch_foreign(url: &str, request_hash_hex: &str) -> Result<Kept, S
             { true }
         })
         .ok_or_else(|| format!("no card of model '{}' serves this tier here", h.gpu_model))?;
-    let kept = Kept { model_id: h.model_id, tier: h.tier, request_hash: h.request_hash, gpu: Some(gpu), trace: Arc::new(trace), at: now() };
-    keep(request_hash_hex, h.request_hash, h.model_id, h.tier, h.max_tokens, gpu, Arc::clone(&kept.trace));
+    // A foreign record carries no DAA: the DAA at the fetch stands in for the answer's (it was
+    // answered at most one audit span earlier).
+    let created_daa = keryx_miner::inference_coord::chain_daa();
+    let kept = Kept { model_id: h.model_id, tier: h.tier, request_hash: h.request_hash, gpu: Some(gpu), trace: Arc::new(trace), at: now(), created_daa };
+    keep(request_hash_hex, h.request_hash, h.model_id, h.tier, h.max_tokens, gpu, Arc::clone(&kept.trace), created_daa);
     Ok(kept)
 }
