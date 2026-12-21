@@ -252,6 +252,19 @@ pub fn yieldable_opening_active(model_id: &[u8; 32]) -> bool {
     list_has(&YIELDING_OPENINGS, model_id)
 }
 
+/// Highest DAA a client has reported for a job (0 before the first one).
+static CHAIN_DAA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Records the DAA of a job (pool or node). Never moves back.
+pub fn note_chain_daa(daa: u64) {
+    CHAIN_DAA.fetch_max(daa, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// Highest DAA a client has reported; 0 before the first job.
+pub fn chain_daa() -> u64 {
+    CHAIN_DAA.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Called before every engine pass of a replay: an error while a request for the model of this
 /// thread's yieldable opening is waiting, `Ok` otherwise (always `Ok` outside such an opening).
 pub fn opening_yield_point() -> Result<(), String> {

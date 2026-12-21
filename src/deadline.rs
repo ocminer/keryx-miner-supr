@@ -22,6 +22,35 @@ const PROMPT_SECS: f64 = 0.002;
 /// `SERVICE_WINDOW_RATE_V3` (lineup before H18) and `SERVICE_WINDOW_RATE_H18`.
 const RATE_V3: [u64; 5] = [90, 180, 85, 70, 35];
 const RATE_H18: [u64; 8] = [90, 208, 85, 70, 70, 35, 35, 35];
+/// `SERVICE_WINDOW_RATE_H19` (mirror of `trace::SERVICE_RATE_H19`, checked by a test there).
+const RATE_H19: [u64; 9] = [90, 208, 85, 70, 70, 70, 70, 70, 70];
+/// Prompt allowance from the H19 gate, in seconds per prompt token (5 DAA per 100 tokens,
+/// `trace::service_work_daa`).
+const PROMPT_SECS_H19: f64 = 0.005;
+
+/// The lineup whose window rules judge an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lineup {
+    /// Before H18.
+    V3,
+    H18,
+    H19,
+}
+
+/// Lineup tier and lineup of `model` for the window rules at `chain_daa` (the highest DAA seen;
+/// 0 = unknown): the lineup of that DAA when the model is of it, else the newest lineup holding it.
+pub fn tier_and_lineup(model: &[u8; 32], chain_daa: u64) -> Option<(u8, Lineup)> {
+    use crate::models::{pom_tier_index, H18_LINEUP, H19_LINEUP};
+    let pos = |l: &[&crate::models::ModelSpec]| l.iter().position(|m| m.model_id == *model).map(|t| t as u8);
+    let (h18, h19) = (pos(H18_LINEUP), pos(H19_LINEUP));
+    let past_h19 = chain_daa >= crate::pom::h19_activation_daa();
+    match (h18, h19) {
+        (Some(t), _) if !past_h19 && chain_daa != 0 => Some((t, Lineup::H18)),
+        (_, Some(t)) => Some((t, Lineup::H19)),
+        (Some(t), None) => Some((t, Lineup::H18)),
+        (None, None) => pom_tier_index(model, crate::pom::h18_activation_daa().saturating_sub(1)).map(|t| (t, Lineup::V3)),
+    }
+}
 /// Seconds of the window that are not the rig's: the pool notices the request, and needs time to
 /// build, submit and get the response into a block.
 const DEFAULT_MARGIN_SECS: f64 = 10.0;
@@ -52,10 +81,19 @@ pub fn timing_runs() -> bool {
     enforced() || (cfg!(feature = "pom-opencl") && !cfg!(feature = "pom-cuda"))
 }
 
-/// Seconds per generated token the window grants `tier`.
-pub fn generation_allowance_secs(tier: u8, h18: bool) -> f64 {
-    let rates: &[u64] = if h18 { &RATE_H18 } else { &RATE_V3 };
+/// Seconds per generated token the window grants `tier` of `lineup`.
+pub fn generation_allowance_secs(tier: u8, lineup: Lineup) -> f64 {
+    let rates: &[u64] = match lineup {
+        Lineup::H19 => &RATE_H19,
+        Lineup::H18 => &RATE_H18,
+        Lineup::V3 => &RATE_V3,
+    };
     rates[(tier as usize).min(rates.len() - 1)] as f64 / 1000.0
+}
+
+/// Seconds per prompt token the window grants under `lineup`.
+pub fn prompt_allowance_secs(lineup: Lineup) -> f64 {
+    if lineup == Lineup::H19 { PROMPT_SECS_H19 } else { PROMPT_SECS }
 }
 
 /// Measured speed of one card with one model: a traced run of `n` prompt positions and `g`
@@ -140,20 +178,22 @@ pub fn rates(gpu: usize, model: &[u8; 32]) -> Option<Rates> {
 /// with up to `max_tokens` generated tokens for `tier`. The window grows with the answer's own
 /// shape, so the prompt and each generated token are compared with their own allowance and only
 /// the base, less `margin` and the card's fixed cost, absorbs what the card is slower by.
-pub fn slack_secs(r: Rates, tier: u8, h18: bool, n_prompt: u32, max_tokens: u32, margin: f64) -> f64 {
-    let over_prompt = (r.prompt - PROMPT_SECS).max(0.0) * n_prompt as f64;
-    let over_generated = (r.generated.unwrap_or(r.prompt) - generation_allowance_secs(tier, h18)).max(0.0) * max_tokens as f64;
+pub fn slack_secs(r: Rates, tier: u8, lineup: Lineup, n_prompt: u32, max_tokens: u32, margin: f64) -> f64 {
+    let over_prompt = (r.prompt - prompt_allowance_secs(lineup)).max(0.0) * n_prompt as f64;
+    let over_generated = (r.generated.unwrap_or(r.prompt) - generation_allowance_secs(tier, lineup)).max(0.0) * max_tokens as f64;
     BASE_SECS - margin - r.fixed - over_prompt - over_generated
 }
 
 /// Why `gpu` must refuse a request of this shape for `model`, or `None` when it can be in time
 /// (or its speed is not known yet).
-pub fn refusal(gpu: usize, model: &[u8; 32], tier: u8, h18: bool, n_prompt: u32, max_tokens: u32) -> Option<String> {
+pub fn refusal(gpu: usize, model: &[u8; 32], n_prompt: u32, max_tokens: u32) -> Option<String> {
     if !enforced() {
         return None;
     }
     let r = rates(gpu, model)?;
-    let slack = slack_secs(r, tier, h18, n_prompt, max_tokens, margin_secs());
+    // The LINEUP tier of the model (not its trace slot) under the lineup the chain is in.
+    let (tier, lineup) = tier_and_lineup(model, crate::inference_coord::chain_daa())?;
+    let slack = slack_secs(r, tier, lineup, n_prompt, max_tokens, margin_secs());
     (slack < 0.0).then(|| {
         format!(
             "{} prompt positions and up to {} tokens need about {:.0} s more than the answer window allows on this card ({:.0} prompt positions/s{})",
@@ -180,32 +220,32 @@ mod tests {
 
     #[test]
     fn a_fast_card_is_in_time_for_the_largest_request() {
-        assert!(slack_secs(fast(), 2, true, 32_768, 2048, 10.0) > 0.0);
-        assert!(slack_secs(fast(), 0, true, 62, 0, 10.0) > 4.8);
+        assert!(slack_secs(fast(), 2, Lineup::H18, 32_768, 2048, 10.0) > 0.0);
+        assert!(slack_secs(fast(), 0, Lineup::H18, 62, 0, 10.0) > 4.8);
     }
 
     #[test]
     fn a_slow_card_refuses_long_prompts_and_keeps_short_ones() {
         // 5 s to spare, 6.6 ms lost per prompt position: about 750 positions.
-        assert!(slack_secs(slow(), 2, true, 700, 256, 10.0) > 0.0);
-        assert!(slack_secs(slow(), 2, true, 800, 256, 10.0) < 0.0);
-        assert!(slack_secs(slow(), 2, true, 13_553, 96, 10.0) < -80.0);
+        assert!(slack_secs(slow(), 2, Lineup::H18, 700, 256, 10.0) > 0.0);
+        assert!(slack_secs(slow(), 2, Lineup::H18, 800, 256, 10.0) < 0.0);
+        assert!(slack_secs(slow(), 2, Lineup::H18, 13_553, 96, 10.0) < -80.0);
         // Generation at 20 tokens/s is inside every allowance (0.085 s per token on t2).
-        assert_eq!(slack_secs(slow(), 2, true, 100, 0, 10.0), slack_secs(slow(), 2, true, 100, 2048, 10.0));
+        assert_eq!(slack_secs(slow(), 2, Lineup::H18, 100, 0, 10.0), slack_secs(slow(), 2, Lineup::H18, 100, 2048, 10.0));
         // A card generating at 5 tokens/s loses 0.115 s per token on t2: 44 tokens use the 5 s up.
         let crawl = Rates { generated: Some(0.2), ..slow() };
-        assert!(slack_secs(crawl, 2, true, 0, 40, 10.0) > 0.0);
-        assert!(slack_secs(crawl, 2, true, 0, 48, 10.0) < 0.0);
+        assert!(slack_secs(crawl, 2, Lineup::H18, 0, 40, 10.0) > 0.0);
+        assert!(slack_secs(crawl, 2, Lineup::H18, 0, 48, 10.0) < 0.0);
         // The fixed cost of a run comes off the same 5 s.
-        assert!(slack_secs(Rates { fixed: 2.0, ..slow() }, 2, true, 500, 0, 10.0) < 0.0);
+        assert!(slack_secs(Rates { fixed: 2.0, ..slow() }, 2, Lineup::H18, 500, 0, 10.0) < 0.0);
     }
 
     #[test]
     fn allowances_are_the_nodes() {
-        assert_eq!(generation_allowance_secs(1, true), 0.208);
-        assert_eq!(generation_allowance_secs(1, false), 0.18);
-        assert_eq!(generation_allowance_secs(7, true), 0.035);
-        assert_eq!(generation_allowance_secs(9, false), 0.035);
+        assert_eq!(generation_allowance_secs(1, Lineup::H18), 0.208);
+        assert_eq!(generation_allowance_secs(1, Lineup::V3), 0.18);
+        assert_eq!(generation_allowance_secs(7, Lineup::H18), 0.035);
+        assert_eq!(generation_allowance_secs(9, Lineup::V3), 0.035);
     }
 
     #[test]
@@ -239,9 +279,42 @@ mod tests {
 
     #[test]
     fn an_unknown_card_is_not_refused() {
-        assert_eq!(refusal(usize::MAX - 5, &[9u8; 32], 2, true, 30_000, 2048), None);
-        calibrate(usize::MAX - 5, &[9u8; 32], slow());
-        assert!(refusal(usize::MAX - 5, &[9u8; 32], 2, true, 30_000, 2048).is_some());
-        assert!(refusal(usize::MAX - 5, &[9u8; 32], 2, true, 300, 2048).is_none());
+        // A lineup model: the check needs its tier (H19 t2 here).
+        let model = crate::models::GEMMA_4_26B_A4B_SMALL.model_id;
+        assert_eq!(refusal(usize::MAX - 5, &model, 30_000, 2048), None);
+        calibrate(usize::MAX - 5, &model, slow());
+        assert!(refusal(usize::MAX - 5, &model, 30_000, 2048).is_some());
+        assert!(refusal(usize::MAX - 5, &model, 300, 2048).is_none());
+        // A model of no lineup has no window rule to be judged by.
+        calibrate(usize::MAX - 6, &[9u8; 32], slow());
+        assert_eq!(refusal(usize::MAX - 6, &[9u8; 32], 30_000, 2048), None);
+    }
+
+    /// The window rules follow the lineup: H19 grants 5 ms per prompt token and 70 ms per
+    /// generated token on the datacenter tiers; a model both lineups hold is judged by the lineup
+    /// the chain is in, by its tier there.
+    #[test]
+    fn h19_window_rules() {
+        use crate::models::{DEEPSEEK_V4_1_FLASH, GEMMA_4_26B_A4B, KEV_4B, LING_3_2_AIR, QWEN3_8_27B, QWEN4_35B_A3B};
+        assert_eq!(generation_allowance_secs(5, Lineup::H19), 0.07);
+        assert_eq!(generation_allowance_secs(8, Lineup::H19), 0.07);
+        assert_eq!(generation_allowance_secs(1, Lineup::H19), 0.208);
+        assert_eq!((prompt_allowance_secs(Lineup::H19), prompt_allowance_secs(Lineup::H18)), (0.005, 0.002));
+        for t in 0..9u8 {
+            // generation allowance of 100 tokens, in DAA: the node's table through `trace`.
+            let daa = crate::pom::h19_activation_daa();
+            assert_eq!(crate::trace::service_work_daa(t, 0, 100, daa), RATE_H19[t as usize]);
+            assert_eq!(crate::trace::service_work_daa(t, 100, 0, daa), 5);
+        }
+        let (h18, h19) = (crate::pom::h18_activation_daa(), crate::pom::h19_activation_daa());
+        assert_eq!(tier_and_lineup(&LING_3_2_AIR.model_id, h19 - 1), Some((5, Lineup::H18)));
+        assert_eq!(tier_and_lineup(&LING_3_2_AIR.model_id, h19), Some((6, Lineup::H19)));
+        assert_eq!(tier_and_lineup(&LING_3_2_AIR.model_id, 0), Some((6, Lineup::H19)));
+        assert_eq!(tier_and_lineup(&KEV_4B.model_id, h18), Some((0, Lineup::H18)));
+        assert_eq!(tier_and_lineup(&QWEN4_35B_A3B.model_id, h19 - 1), Some((5, Lineup::H19)));
+        assert_eq!(tier_and_lineup(&GEMMA_4_26B_A4B.model_id, h19), Some((2, Lineup::H18)));
+        assert_eq!(tier_and_lineup(&DEEPSEEK_V4_1_FLASH.model_id, h19 + 1), Some((7, Lineup::H18)));
+        assert_eq!(tier_and_lineup(&QWEN3_8_27B.model_id, h19), Some((3, Lineup::V3)));
+        assert_eq!(tier_and_lineup(&[9u8; 32], h19), None);
     }
 }

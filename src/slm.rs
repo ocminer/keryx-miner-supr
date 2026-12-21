@@ -53,15 +53,19 @@ macro_rules! classic_eprintln {
 ///
 /// Prompt bytes: before H14 an AiRequest payload was capped at 4 KiB and so was this limit. From the
 /// private-inference activation on, a sealed request may carry up to 64 KiB, and a compressed prompt
-/// inflates up to `MAX_DECOMPRESSED_PROMPT_LEN` (1 MiB, grpc.rs). A fixed 4 KiB limit refused every
+/// inflates up to `MAX_DECOMPRESSED_PROMPT_LEN` (2 MiB since H19, grpc.rs). A fixed 4 KiB limit refused every
 /// valid larger private prompt (pool field report 2026-10-09: real misses). Whether a prompt can be
 /// served is a property of the CARD (its model context), so the byte limit is now only the 1 MiB
 /// sanity bound for text RPCs. Private traced requests additionally allow the bounded expansion
 /// of upstream's lossy UTF-8 conversion; their engine applies the upstream context retry.
 pub const MAX_INFERENCE_PROMPT_BYTES: usize = 1 << 20;
+/// Bytes a compressed private prompt inflates to at most: upstream's decoder cap
+/// (`MAX_DECOMPRESSED_PROMPT_LEN`, 2 MiB since first-contact; 1 MiB before). The decoders of both
+/// clients (`client::grpc::private_prompt_bytes`) cut at this size.
+pub const MAX_PRIVATE_PROMPT_DECODED_BYTES: usize = 2 << 20;
 /// Upstream caps DEFLATE bytes BEFORE lossy UTF-8: each invalid byte can become U+FFFD (3 bytes).
 /// This is a post-decoder allocation bound, not a larger wire or decompression limit.
-pub const MAX_PRIVATE_PROMPT_UTF8_BYTES: usize = 3 * MAX_INFERENCE_PROMPT_BYTES;
+pub const MAX_PRIVATE_PROMPT_UTF8_BYTES: usize = 3 * MAX_PRIVATE_PROMPT_DECODED_BYTES;
 /// Prompts above this never reach the deprecated candle engines (their rotary tables stop at 4096
 /// tokens); it is the pre-H14 limit, so their behavior is unchanged.
 pub const LEGACY_ENGINE_PROMPT_BYTES: usize = 4 * 1024;
@@ -605,7 +609,7 @@ fn ensure_companion(spec: &ModelSpec, gguf: &std::path::Path) -> Result<()> {
         }
     }
     let (body, table) = (gguf.to_str().ok_or_else(|| anyhow!("non-UTF-8 model path"))?, path.to_str().ok_or_else(|| anyhow!("non-UTF-8 table path"))?);
-    let root = crate::trace_dsv41::register_engram(body, table, spec.model_id).map_err(|e| anyhow!("n-gram tables of '{}': {e}", spec.name))?;
+    let root = crate::trace_dsv41::register_engram(body, table, spec.model_id, c.token_map_arch).map_err(|e| anyhow!("n-gram tables of '{}': {e}", spec.name))?;
     if root != c.root {
         return Err(anyhow!("n-gram tables of '{}' at {} do not match their pinned root", spec.name, path.display()));
     }
@@ -897,7 +901,8 @@ fn load_engine(spec: &'static ModelSpec, device: Device) -> Result<SlmEngine> {
         | ModelFormat::GgufGlm5Next
         | ModelFormat::GgufDeepseek41
         | ModelFormat::GgufInkling2Loop
-        | ModelFormat::GgufBailingMoe3 => {
+        | ModelFormat::GgufBailingMoe3
+        | ModelFormat::GgufQwen4Exp => {
             anyhow::bail!(
                 "model '{}' ({}) is an H4 arch served only by the in-process llama.cpp engine \
                  (libkeryx-llama.so) — candle has no loader for it. Ensure the .so is present/loads.",
@@ -1026,7 +1031,7 @@ fn hit_stop_string(tokenizer: &Tokenizer, generated: &[u32], stops: &[&str]) -> 
 /// (upstream H18 63a4753, verbatim). Applied to every llama.cpp answer, traced or not.
 pub(crate) fn strip_turn_end(name: &str, mut text: String) -> String {
     let marker = match name {
-        "inkling-2-mini" => "<|end_message|>",
+        "inkling-2-mini" | "inkling-2-mini-q6k" => "<|end_message|>",
         _ => return text,
     };
     let kept = text.trim_end().strip_suffix(marker).map(str::len);
@@ -1042,11 +1047,13 @@ pub fn decision_prompt_text(plain: &[u8]) -> String {
     hex::encode(plain)
 }
 
-/// Tier of `model_id` in the lineup it belongs to, whatever the era: its H18 tier when it is an
-/// H18 model, else its tier just below the H18 gate. `pom_tier_index(.., u64::MAX)` alone only
-/// knows the H18 lineup since the H18 merge, which would leave every pre-gate model without a tier.
+/// Tier of `model_id` in the lineup it belongs to, whatever the era: its H19 tier when it is an
+/// H19 model, else its H18 tier (the models H19 replaced), else its tier just below the H18 gate.
+/// `pom_tier_index(.., u64::MAX)` alone only knows the newest lineup, which would leave every
+/// model of an earlier one without a tier.
 fn lineup_tier(model_id: &[u8; 32]) -> Option<u8> {
     crate::models::pom_tier_index(model_id, u64::MAX)
+        .or_else(|| crate::models::pom_tier_index(model_id, crate::pom::h19_activation_daa().saturating_sub(1)))
         .or_else(|| crate::models::pom_tier_index(model_id, crate::pom::h18_activation_daa().saturating_sub(1)))
 }
 
@@ -2022,6 +2029,9 @@ static SEEN_PRE_H: AtomicBool = AtomicBool::new(false);
 /// PoW never stops; `ai:cap` follows `loaded_model_ids()` as the v2 files land.
 /// Idempotent and cheap to call on every block template.
 pub fn advance_lineup_if_due(daa: u64) {
+    // Every job of either client passes here with its DAA: the era the chain is in (H19 rules of
+    // the trace self-checks follow it, see `traced::chain_era_daa`).
+    crate::inference_coord::note_chain_daa(daa);
     if daa < crate::models::opoi_v2_activation_daa() {
         SEEN_PRE_H.store(true, AtomicOrdering::SeqCst);
         return;
@@ -2134,7 +2144,8 @@ pub fn prefetch_models(specs: &'static [&'static ModelSpec]) -> Result<()> {
             | ModelFormat::GgufGlm5Next
             | ModelFormat::GgufDeepseek41
             | ModelFormat::GgufInkling2Loop
-            | ModelFormat::GgufBailingMoe3 => ensure_gguf(spec).map(|_| ()),
+            | ModelFormat::GgufBailingMoe3
+            | ModelFormat::GgufQwen4Exp => ensure_gguf(spec).map(|_| ()),
         };
         match result {
             Ok(()) => log::debug!("SlmEngine: '{}' files ready.", spec.name),
@@ -2466,6 +2477,7 @@ fn llama_only_format(spec: &ModelSpec) -> bool {
             | ModelFormat::GgufDeepseek41
             | ModelFormat::GgufInkling2Loop
             | ModelFormat::GgufBailingMoe3
+            | ModelFormat::GgufQwen4Exp
     )
 }
 
@@ -3414,6 +3426,9 @@ pub struct OpenJob<'a> {
     pub response_txid: [u8; 32],
     pub request_hash: [u8; 32],
     pub phase: Option<(Vec<u64>, Vec<u8>)>,
+    /// DAA the response was accepted at (H19: decides the opening rule, upstream `open_trace`).
+    /// A pool-dispatched answer passes the DAA it was created at, as upstream's pool client does.
+    pub accepted_daa: u64,
 }
 
 /// Runs `f` on the in-process CUDA engine of the leased card `gpu` with `model_id` resident and the
@@ -3621,7 +3636,7 @@ pub fn try_open_trace_on(gpu: usize, model_id: &[u8; 32], job: OpenJob<'_>) -> s
             return Err(InferenceError::Failed);
         };
         let out = with_traced_engine(gpu, model_id, |spec, gguf| match &job.phase {
-            None => crate::traced::open_trace(spec, gguf, gpu, slot, job.trace, &job.seed, job.response_txid, &job.request_hash),
+            None => crate::traced::open_trace(spec, gguf, gpu, slot, job.trace, &job.seed, job.response_txid, &job.request_hash, job.accepted_daa),
             Some((path, prev)) => {
                 crate::traced::open_attention_phase(spec, gguf, gpu, slot, job.trace, &job.seed, job.response_txid, path, prev)
             }
@@ -4278,6 +4293,11 @@ mod inference_admission_tests {
         }
         assert_eq!(MAX_INFERENCE_PROMPT_BYTES, 1 << 20);
         assert!(MAX_INFERENCE_PROMPT_BYTES >= keryx_inference::MAX_AI_REQUEST_PRIVATE_PAYLOAD_LEN);
+        // H19: a request payload may be 128 KiB, and a private prompt inflates up to 2 MiB.
+        assert!(MAX_INFERENCE_PROMPT_BYTES >= keryx_inference::MAX_AI_REQUEST_PAYLOAD_LEN_H19);
+        for n in [keryx_inference::MAX_AI_REQUEST_PAYLOAD_LEN_H19, MAX_PRIVATE_PROMPT_DECODED_BYTES] {
+            assert!(validate_private_inference_request(&"x".repeat(n), 512, 0).is_ok(), "{n} bytes refused");
+        }
         assert_eq!(LEGACY_ENGINE_PROMPT_BYTES, 4096);
     }
 
@@ -4292,8 +4312,9 @@ mod inference_admission_tests {
 
     #[test]
     fn private_prompt_admission_allows_bounded_lossy_utf8_not_larger_wire_inputs() {
-        let text = "\u{FFFD}".repeat(MAX_INFERENCE_PROMPT_BYTES);
+        let text = "\u{FFFD}".repeat(MAX_PRIVATE_PROMPT_DECODED_BYTES);
         assert_eq!(text.len(), MAX_PRIVATE_PROMPT_UTF8_BYTES);
+        assert_eq!(MAX_PRIVATE_PROMPT_DECODED_BYTES, 2 << 20);
         assert!(validate_private_inference_request(&text, 128, 0).is_ok());
         assert!(validate_inference_request(&text, 128, 0).is_err(), "plain text RPC cap unchanged");
         assert!(validate_private_inference_request(&(text + "x"), 128, 0).is_err());
@@ -4448,6 +4469,7 @@ mod h18_tests {
         assert_eq!(strip_turn_end("inkling-2-mini", "Salut !<|end_message|>".into()), "Salut !");
         assert_eq!(strip_turn_end("inkling-2-mini", "a <|end_message|> b".into()), "a <|end_message|> b");
         assert_eq!(strip_turn_end("gemma-4-26b-a4b", "x<|end_message|>".into()), "x<|end_message|>");
+        assert_eq!(strip_turn_end("inkling-2-mini-q6k", "Salut !<|end_message|>".into()), "Salut !");
     }
 
     #[test]
@@ -4457,12 +4479,23 @@ mod h18_tests {
         assert!(validate_private_inference_request(&decision_prompt_text(&[0, 0xff]), 1, 0).is_ok());
     }
 
-    /// Every lineup model has a tier whatever the era, and every H18 tier a trace slot.
+    /// Every lineup model has a tier whatever the era, and every H18 / H19 tier a trace slot.
     #[test]
     fn lineup_models_keep_a_tier_and_h18_tiers_a_slot() {
-        for (tier, m) in crate::models::H18_LINEUP.iter().enumerate() {
+        for (tier, m) in crate::models::H19_LINEUP.iter().enumerate() {
             assert_eq!(lineup_tier(&m.model_id), Some(tier as u8), "{}", m.name);
             assert!(crate::trace::slot(&m.model_id, tier as u8).is_some(), "{}", m.name);
+        }
+        for (tier, m) in crate::models::H18_LINEUP.iter().enumerate() {
+            // A model H19 keeps answers with its H19 tier; one it replaced keeps its H18 tier.
+            let kept = crate::models::H19_LINEUP.iter().position(|h| h.model_id == m.model_id);
+            assert_eq!(lineup_tier(&m.model_id), Some(kept.unwrap_or(tier) as u8), "{}", m.name);
+            assert!(crate::trace::slot(&m.model_id, tier as u8).is_some(), "{}", m.name);
+        }
+        for m in crate::models::REGISTRY {
+            // Qwen3.6-27B left the lineup at the H14 gate and has no tier in any lineup since.
+            let retired = m.model_id == crate::models::QWEN3_6_27B.model_id;
+            assert_eq!(lineup_tier(&m.model_id).is_none(), retired, "{}", m.name);
         }
     }
 }

@@ -418,6 +418,36 @@ pub fn trace_labels(gguf: &str, gpu: usize, tokens: &[i32], labels: &[u32]) -> R
     Ok(TracedLabels { ubatch, leaves, seq, logits })
 }
 
+// H19 (upstream first-contact "open an audit in a single replay"): the Vulkan trace engine has no
+// single-pass replay entry point (`keryx_llama_replay_all*` are CUDA-shim symbols). `traced` asks
+// first and then opens piece by piece, as before; these keep the backend interface the same.
+pub use crate::trace::{LeafRange, RangeRows};
+
+/// Whether the engine replays leaf captures and sequence spans in one pass: never, on Vulkan.
+pub fn has_replay_all(_gguf: &str, _gpu: usize) -> bool {
+    false
+}
+
+/// Whether the engine captures leaf ranges in a single-pass replay: never, on Vulkan.
+pub fn has_range_capture(_gguf: &str, _gpu: usize) -> bool {
+    false
+}
+
+/// Single-pass replay: not available on the Vulkan engine (see [`has_replay_all`]).
+#[allow(clippy::too_many_arguments)]
+pub fn replay_all(
+    _gguf: &str,
+    _gpu: usize,
+    _tokens: &[i32],
+    _n_prompt: u32,
+    _caps: &[(u32, u32, usize)],
+    _spans: &[(u32, u64, u64)],
+    _max_chunks: u32,
+    _ranges: &[LeafRange],
+) -> Result<(Vec<Vec<u8>>, Vec<SeqCapture>, Vec<RangeRows>), String> {
+    Err("the Vulkan engine has no single-pass replay".to_string())
+}
+
 pub fn replay_multi(gguf: &str, gpu: usize, tokens: &[i32], n_prompt: u32, caps: &[(u32, u32)], slot_bytes: usize) -> Result<Vec<Vec<u8>>, String> {
     let _selection = select_gpu(gpu);
     if caps.is_empty() || caps.len() > REPLAY_MAX_CAPTURES || slot_bytes == 0 || slot_bytes > CAPTURE_CAP || slot_bytes % 4 != 0 || n_prompt == 0 || n_prompt as usize > tokens.len() || tokens.len() > c_int::MAX as usize { return Err("invalid Vulkan replay request".into()); }

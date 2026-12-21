@@ -30,6 +30,60 @@ pub struct SeqCapture {
 /// Most leaf captures one replay may return (the shim's `keryx_llama_replay_multi` cap).
 pub const REPLAY_MAX_CAPTURES: usize = 32;
 
+/// Leaf `leaf` at every position of `[lo, hi)`, at most `size` bytes a row (upstream first-contact
+/// `llama_engine::LeafRange`). Lives here (not in `llama_engine`, which re-exports it) so every
+/// engine backend and engine-less builds share it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeafRange {
+    pub leaf: u32,
+    pub lo: u32,
+    pub hi: u32,
+    pub size: usize,
+}
+
+impl LeafRange {
+    pub(crate) fn stride(&self) -> usize {
+        self.size.max(4).div_ceil(4) * 4
+    }
+
+    /// Bytes the rows of the range take.
+    pub fn bytes(&self) -> usize {
+        (self.hi - self.lo) as usize * self.stride()
+    }
+}
+
+/// The rows a [`LeafRange`] captured (upstream first-contact `llama_engine::RangeRows`).
+#[derive(Clone, Debug)]
+pub struct RangeRows {
+    pub range: LeafRange,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) lens: Vec<u32>,
+}
+
+impl RangeRows {
+    /// The row of position `pos`, when the range holds it.
+    pub fn row(&self, pos: u32) -> Option<&[u8]> {
+        let r = &self.range;
+        if pos < r.lo || pos >= r.hi {
+            return None;
+        }
+        let i = (pos - r.lo) as usize;
+        let len = *self.lens.get(i)? as usize;
+        (len > 0).then(|| &self.bytes[i * r.stride()..i * r.stride() + len.min(r.stride())])
+    }
+}
+
+/// Most ranges one single-pass replay takes.
+pub const REPLAY_ALL_MAX_RANGES: usize = 16;
+/// Most range bytes one single-pass replay arms.
+pub const REPLAY_ALL_RANGE_BYTES: usize = 512 << 20;
+/// Most captures one single-pass replay takes.
+pub const REPLAY_ALL_MAX_CAPTURES: usize = 65_536;
+/// Largest captured leaf an engine hands back.
+pub const CAPTURE_CAP: usize = 4 << 20;
+/// Most capture slot bytes one single-pass replay arms.
+pub const REPLAY_ALL_ARM_BYTES: usize = REPLAY_MAX_CAPTURES * CAPTURE_CAP;
+
 pub const TRACE_DRAW_DOMAIN: &[u8] = b"KeryxTraceDrawV1";
 pub const OPENING_SIG_DOMAIN: &[u8] = b"KeryxTraceOpeningV1";
 /// DAA between a response's acceptance and the chain block that seeds its draw.

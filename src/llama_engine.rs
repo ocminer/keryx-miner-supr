@@ -112,10 +112,72 @@ type SeqReplayFn = unsafe extern "C" fn(
     usize,
     *mut u32,
 ) -> c_int;
+// H19 (upstream first-contact, engine ABI unchanged at upstream 16): one replay for leaf captures,
+// sequence spans and leaf ranges. Both symbols are OPTIONAL: an engine without them opens an audit
+// piece by piece as before. Signatures verbatim from upstream `llama_engine.rs`.
+type ReplayAllFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    c_int,
+    c_int,
+    *const u32,
+    *const u32,
+    u32,
+    u32,
+    *mut u8,
+    usize,
+    *mut u32,
+    *const u32,
+    *const u64,
+    *const u64,
+    u32,
+    u32,
+    *mut u8,
+    usize,
+    *mut u64,
+    *mut u8,
+    usize,
+    *mut u32,
+) -> c_int;
+
+type ReplayAllRangedFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const i32,
+    c_int,
+    c_int,
+    *const u32,
+    *const u32,
+    u32,
+    *const u32,
+    *mut u8,
+    usize,
+    *mut u32,
+    *const u32,
+    *const u64,
+    *const u64,
+    u32,
+    u32,
+    *mut u8,
+    usize,
+    *mut u64,
+    *mut u8,
+    usize,
+    *mut u32,
+    *const u32,
+    *const u32,
+    *const u32,
+    *const u32,
+    u32,
+    *mut u8,
+    usize,
+    *mut u32,
+    usize,
+) -> c_int;
+
 /// Context kept for the block task while the PoM v5 context pad is resident (32 task tokens).
 const TASK_CONTEXT_TOKENS: c_int = 64;
 /// Largest captured leaf the engine hands back.
-const CAPTURE_CAP: usize = 4 << 20;
+const CAPTURE_CAP: usize = crate::trace::CAPTURE_CAP;
 
 /// Install a process-lifetime bridge over llama.cpp/ggml's native stderr logger. Older shipped
 /// sidecars already export these stable llama API symbols, so the host fix also protects them
@@ -177,6 +239,8 @@ struct Engine {
     seq_configure: SeqConfigureFn,
     seq_roots: SeqRootsFn,
     seq_replay: SeqReplayFn,
+    replay_all: Option<ReplayAllFn>,
+    replay_all_ranged: Option<ReplayAllRangedFn>,
     /// Sequence leaves per traced response, 0 until armed, and the layout they were armed with.
     seq_leaves: usize,
     seq_layout: [u8; 32],
@@ -368,8 +432,11 @@ fn load_engine(gguf: &str, gpu: usize) -> Option<Engine> {
         let n_ctx_fn = sym::<NCtxFn>(lib, b"keryx_llama_n_ctx\0");
         let mut model: *mut c_void = std::ptr::null_mut();
         if let Some(load2) = load2 {
+            // H19 (upstream 7cab9bd): the context floor of the model's H19 tier once that gate is
+            // scheduled (`models::ctx_window`).
             let (floor, cap) = crate::models::spec_for_gguf(gguf)
-                .map_or((4096, 4096), |m| (m.ctx_floor as c_int, m.ctx_cap as c_int));
+                .map(crate::models::ctx_window)
+                .map_or((4096, 4096), |(f, c)| (f as c_int, c as c_int));
             let ladder = crate::models::context_ladder(cap, floor);
             let reserve: c_int = std::env::var("KERYX_LLAMA_WALK_RESERVE_MB")
                 .ok()
@@ -461,6 +528,8 @@ fn load_engine(gguf: &str, gpu: usize) -> Option<Engine> {
             seq_configure,
             seq_roots,
             seq_replay,
+            replay_all: sym::<ReplayAllFn>(lib, b"keryx_llama_replay_all\0"),
+            replay_all_ranged: sym::<ReplayAllRangedFn>(lib, b"keryx_llama_replay_all_ranged\0"),
             seq_leaves: 0,
             seq_layout: [0u8; 32],
             decision_rows,
@@ -1027,7 +1096,7 @@ fn ensure_full_context(e: &mut Engine, gpu: usize, need: usize) -> Result<(), St
     // The PoM v5 pad sits in the space the full KV cache needs — give it back first.
     #[cfg(feature = "pom-cuda")]
     crate::pom_gpu::release_pad(gpu as u32);
-    let floor = crate::models::spec_for_gguf(&e.gguf).map_or(e.n_ctx, |m| (m.ctx_floor as c_int).min(e.n_ctx));
+    let floor = crate::models::spec_for_gguf(&e.gguf).map_or(e.n_ctx, |m| (crate::models::ctx_window(m).0 as c_int).min(e.n_ctx));
     let minimum = floor.max(need.min(c_int::MAX as usize) as c_int).min(e.n_ctx);
     let start = if minimum > e.ctx_fit { e.n_ctx } else { e.ctx_fit.max(minimum) };
     let mut got = -1;
@@ -1530,6 +1599,177 @@ pub fn seq_replay(gguf: &str, gpu: usize, tokens: &[i32], n_prompt: u32, spans: 
         co += n;
     }
     Ok(out)
+}
+
+// ── H19: single-pass replay (upstream first-contact `replay_all`, verbatim but for this fork's
+// per-GPU slot) ──────────────────────────────────────────────────────────────────────────────────
+pub use crate::trace::{LeafRange, RangeRows, REPLAY_ALL_ARM_BYTES, REPLAY_ALL_MAX_CAPTURES, REPLAY_ALL_MAX_RANGES, REPLAY_ALL_RANGE_BYTES};
+
+/// Whether the engine hosting `gguf` on `gpu` replays both kinds of capture in one pass.
+pub fn has_replay_all(gguf: &str, gpu: usize) -> bool {
+    slot_for(gpu).inner.lock().ok().and_then(|g| g.as_ref().map(|e| e.gguf == gguf && e.replay_all.is_some())).unwrap_or(false)
+}
+
+/// Whether the engine hosting `gguf` on `gpu` captures leaf ranges in a single-pass replay.
+pub fn has_range_capture(gguf: &str, gpu: usize) -> bool {
+    slot_for(gpu).inner.lock().ok().and_then(|g| g.as_ref().map(|e| e.gguf == gguf && e.replay_all_ranged.is_some())).unwrap_or(false)
+}
+
+/// One replay for leaf captures `caps` (position, leaf, most bytes, as [`replay_multi`]), sequence
+/// spans `spans` (as [`seq_replay`]) and leaf ranges `ranges`.
+#[allow(clippy::too_many_arguments)]
+pub fn replay_all(
+    gguf: &str,
+    gpu: usize,
+    tokens: &[i32],
+    n_prompt: u32,
+    caps: &[(u32, u32, usize)],
+    spans: &[(u32, u64, u64)],
+    max_chunks: u32,
+    ranges: &[LeafRange],
+) -> Result<(Vec<Vec<u8>>, Vec<SeqCapture>, Vec<RangeRows>), String> {
+    let mut sizes: Vec<usize> = caps.iter().map(|c| c.2.max(4).div_ceil(4) * 4).collect();
+    if caps.len() > REPLAY_ALL_MAX_CAPTURES || sizes.iter().any(|&s| s > CAPTURE_CAP) {
+        return Err("invalid replay request".to_string());
+    }
+    let slot = slot_for(gpu);
+    let mut g = slot.inner.lock().map_err(|_| "engine slot poisoned".to_string())?;
+    let e = g.as_mut().filter(|e| e.gguf == gguf && e.trace_leaves > 0).ok_or_else(|| "no traced engine hosts this model".to_string())?;
+    let sized = e.replay_all_ranged;
+    let uniform = e.replay_all;
+    if ranges.len() > REPLAY_ALL_MAX_RANGES || ranges.iter().map(|r| r.bytes()).sum::<usize>() > REPLAY_ALL_RANGE_BYTES || ranges.iter().any(|r| r.lo >= r.hi || r.hi as usize > tokens.len() || r.stride() > CAPTURE_CAP) {
+        return Err("invalid replay request".to_string());
+    }
+    if !ranges.is_empty() && sized.is_none() {
+        return Err("the engine has no range capture".to_string());
+    }
+    if sized.is_none() {
+        uniform.ok_or("the engine has no single-pass replay")?;
+        let max = sizes.iter().copied().max().unwrap_or(0);
+        sizes.iter_mut().for_each(|s| *s = max);
+    }
+    if sizes.iter().sum::<usize>() > REPLAY_ALL_ARM_BYTES {
+        return Err("invalid replay request".to_string());
+    }
+    if !spans.is_empty() && e.seq_leaves == 0 {
+        return Err("no sequenced engine hosts this model".to_string());
+    }
+    ensure_full_context(e, gpu, tokens.len())?;
+    let e = &*e;
+    let pos: Vec<u32> = caps.iter().map(|c| c.0).collect();
+    let leaf: Vec<u32> = caps.iter().map(|c| c.1).collect();
+    let mut out = vec![0u8; sizes.iter().sum()];
+    let mut lens = vec![0u32; caps.len()];
+    let size32: Vec<u32> = sizes.iter().map(|&s| s as u32).collect();
+    let r_leaf: Vec<u32> = ranges.iter().map(|r| r.leaf).collect();
+    let r_lo: Vec<u32> = ranges.iter().map(|r| r.lo).collect();
+    let r_hi: Vec<u32> = ranges.iter().map(|r| r.hi).collect();
+    let r_size: Vec<u32> = ranges.iter().map(|r| r.stride() as u32).collect();
+    let mut r_out = vec![0u8; ranges.iter().map(|r| r.bytes()).sum()];
+    let mut r_lens = vec![0u32; ranges.iter().map(|r| (r.hi - r.lo) as usize).sum()];
+    let stream: Vec<u32> = spans.iter().map(|s| s.0).collect();
+    let lo: Vec<u64> = spans.iter().map(|s| s.1).collect();
+    let hi: Vec<u64> = spans.iter().map(|s| s.2).collect();
+    let total: usize = spans.iter().map(|s| (s.2 - s.1) as usize).sum();
+    let mut bytes = vec![0u8; total];
+    let mut span_lens = vec![0u64; spans.len()];
+    let mut cvs = vec![[0u8; 32]; spans.len() * max_chunks as usize];
+    let mut n_cvs = vec![0u32; spans.len()];
+    let rc = unsafe {
+        match sized {
+            Some(f) => f(
+                e.model,
+                tokens.as_ptr(),
+                tokens.len() as c_int,
+                n_prompt as c_int,
+                pos.as_ptr(),
+                leaf.as_ptr(),
+                caps.len() as u32,
+                size32.as_ptr(),
+                out.as_mut_ptr(),
+                out.len(),
+                lens.as_mut_ptr(),
+                stream.as_ptr(),
+                lo.as_ptr(),
+                hi.as_ptr(),
+                spans.len() as u32,
+                max_chunks,
+                bytes.as_mut_ptr(),
+                bytes.len(),
+                span_lens.as_mut_ptr(),
+                cvs.as_mut_ptr() as *mut u8,
+                cvs.len() * 32,
+                n_cvs.as_mut_ptr(),
+                r_leaf.as_ptr(),
+                r_lo.as_ptr(),
+                r_hi.as_ptr(),
+                r_size.as_ptr(),
+                ranges.len() as u32,
+                r_out.as_mut_ptr(),
+                r_out.len(),
+                r_lens.as_mut_ptr(),
+                r_lens.len(),
+            ),
+            None => uniform.ok_or("the engine has no single-pass replay")?(
+                e.model,
+                tokens.as_ptr(),
+                tokens.len() as c_int,
+                n_prompt as c_int,
+                pos.as_ptr(),
+                leaf.as_ptr(),
+                caps.len() as u32,
+                size32.first().copied().unwrap_or(4),
+                out.as_mut_ptr(),
+                out.len(),
+                lens.as_mut_ptr(),
+                stream.as_ptr(),
+                lo.as_ptr(),
+                hi.as_ptr(),
+                spans.len() as u32,
+                max_chunks,
+                bytes.as_mut_ptr(),
+                bytes.len(),
+                span_lens.as_mut_ptr(),
+                cvs.as_mut_ptr() as *mut u8,
+                cvs.len() * 32,
+                n_cvs.as_mut_ptr(),
+            ),
+        }
+    };
+    if rc != 0 {
+        return Err(engine_error(e, &format!("single-pass replay failed ({rc})")));
+    }
+    let leaves = if caps.is_empty() {
+        Vec::new()
+    } else {
+        let mut at = 0usize;
+        sizes
+            .iter()
+            .zip(&lens)
+            .map(|(&n, &l)| {
+                let c = &out[at..at + n];
+                at += n;
+                c[..(l as usize).min(n)].to_vec()
+            })
+            .collect()
+    };
+    let (mut bo, mut co) = (0usize, 0usize);
+    let mut seq = Vec::with_capacity(spans.len());
+    for k in 0..spans.len() {
+        let (len, n) = (span_lens[k] as usize, n_cvs[k] as usize);
+        seq.push(SeqCapture { bytes: bytes[bo..bo + len].to_vec(), cvs: cvs[co..co + n].to_vec() });
+        bo += len;
+        co += n;
+    }
+    let (mut ro, mut lo_row) = (0usize, 0usize);
+    let mut rows = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        let (nb, nr) = (r.bytes(), (r.hi - r.lo) as usize);
+        rows.push(RangeRows { range: *r, bytes: r_out[ro..ro + nb].to_vec(), lens: r_lens[lo_row..lo_row + nr].to_vec() });
+        ro += nb;
+        lo_row += nr;
+    }
+    Ok((leaves, seq, rows))
 }
 
 /// Replays a traced sequence up to the last requested position and returns the bytes of each

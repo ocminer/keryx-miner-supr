@@ -3,14 +3,17 @@
 //! must first receive PromptTooLong from a traced engine on its leased card.
 
 /// Context tokens the node reserves beyond the prompt and the answer budget.
-const CONTEXT_OVERHEAD_TOKENS: usize = 512;
+pub(crate) const CONTEXT_OVERHEAD_TOKENS: usize = 512;
+/// Context positions the engine keeps free past a traced prompt (upstream first-contact).
+#[cfg_attr(not(any(feature = "pom-cuda", feature = "pom-opencl")), allow(dead_code))]
+pub(crate) const CONTEXT_MARGIN_TOKENS: u32 = 16;
 
 fn prompt_budget(ctx_floor: u32, max_tokens: usize) -> usize {
     (ctx_floor as usize).saturating_sub(max_tokens.saturating_add(CONTEXT_OVERHEAD_TOKENS))
 }
 
 /// Upstream's exact UTF-8 head/tail cut, including its five-byte separator.
-fn head_tail_cut(prompt: &str, cap: usize) -> Option<String> {
+pub(crate) fn head_tail_cut(prompt: &str, cap: usize) -> Option<String> {
     const SEP: &str = "\n…\n";
     if prompt.len() <= cap {
         return None;
