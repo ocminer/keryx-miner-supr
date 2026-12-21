@@ -204,7 +204,12 @@ unsafe fn install_native_log_bridge(lib: &Library) -> bool {
 // attention/RoPE kernels (patches 0002-0005). A 3 library cannot answer an H15 private request.
 // 5 = H18 (upstream ABI 16, llama.cpp b12835): decision rows / label logits / tokenizer are
 // REQUIRED, keryx_llama_set_full_last is optional. A 4 library cannot trace the H18 lineup.
-pub(crate) const ABI: c_int = 5;
+// 6 = H19 (upstream ABI still 16, llama.cpp b13263, patches 0001-0023 + our 0024): the engine of
+// the First Contact lineup. Upstream looks the new single-pass replay entry points up softly and
+// keeps its number; ours is bumped (engine side, PORT-LLAMA.md) so that a b12835 engine of a
+// v0.18.5 package can never load under an H19 miner and answer with H18 trace leaves. The lookups
+// of `keryx_llama_replay_all` / `_ranged` stay soft here all the same.
+pub(crate) const ABI: c_int = 6;
 
 struct Engine {
     model: *mut c_void,
