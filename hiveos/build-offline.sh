@@ -9,13 +9,13 @@
 #   HOST_CUDA_DIR: host CUDA toolkit mounted at /opt/cuda. Optional for modern (but if
 #   supplied it must be 12.9); required and exactly 12.4 for legacy/Pascal.
 # Offline inference-build prerequisites (override these defaults with environment variables):
-#   KERYX_LLAMA_SRC=/tmp/llama-src-b12835
-#     Clean, exact checkout of https://github.com/ggml-org/llama.cpp tag b12835.
+#   KERYX_LLAMA_SRC=/tmp/llama-src-b13263
+#     Clean, exact checkout of https://github.com/ggml-org/llama.cpp tag b13263.
 #   KERYX_CMAKE_ROOT=/tmp/cmake-3.28.6-linux-x86_64
 #     Extracted portable Kitware CMake tree; bin/cmake must be version >= 3.18.
 #   KERYX_LLAMA_JOBS=16
 # One-time online preparation example:
-#   git clone --depth 1 --branch b12835 https://github.com/ggml-org/llama.cpp /tmp/llama-src-b12835
+#   git clone --depth 1 --branch b13263 https://github.com/ggml-org/llama.cpp /tmp/llama-src-b13263
 #   curl -fsSLO https://github.com/Kitware/CMake/releases/download/v3.28.6/cmake-3.28.6-linux-x86_64.tar.gz
 #   tar -xzf cmake-3.28.6-linux-x86_64.tar.gz -C /tmp
 # Per-line arch overrides (env): BOFF_POM_CUDA_ARCH (walk image) and
@@ -41,13 +41,13 @@ OUT="$REPO/hiveos/$OUTDIR"
 # Resolve a symlinked scratch dir: docker refuses a symlink as a bind-mount source.
 SCRATCH=$(readlink -f "${KERYX_CARGO_CACHE:-${HOME}/.cargo}")
 TGT="target-offline-$SUF"
-LLAMA_TAG=b12835
+LLAMA_TAG=b13263
 LLAMA_SRC="${KERYX_LLAMA_SRC:-/tmp/llama-src-$LLAMA_TAG}"
 CMAKE_ROOT="${KERYX_CMAKE_ROOT:-/tmp/cmake-3.28.6-linux-x86_64}"
 LLAMA_JOBS="${KERYX_LLAMA_JOBS:-16}"
 
 # H15 canonical trace: the engine (tools/keryx-llama/keryx_llama.cpp) links against q8canon leaves that
-# only exist once tools/keryx-llama/patches/*.patch is applied to the pristine b12835 tree. /llama is
+# only exist once tools/keryx-llama/patches/*.patch is applied to the pristine b13263 tree. /llama is
 # mounted read-only in the container, so apply on the host first (same stamp logic as
 # build-keryx-llama.sh; re-applied from a clean checkout whenever the patch set changes).
 PATCH_DIR="$REPO/tools/keryx-llama/patches"
@@ -177,6 +177,9 @@ if [ ! -d "$SCRATCH/registry" ]; then echo ">> copying crate cache to scratch...
 rm -rf "$OUT"; mkdir -p "$OUT/lib"
 BUILD_TMP="${KERYX_BUILD_TMP:-${TMPDIR:-/tmp}/keryx-offline-$SUF}"
 mkdir -p "$BUILD_TMP"
+# $BUILD_TMP outlives the container, and with it the engines' CMake trees. Name them after the
+# pin and the patch series so that objects of another pin or series are never linked.
+LLAMA_KEY="$LLAMA_TAG-$( { cat -- "$PATCH_DIR"/*.patch 2>/dev/null || true; } | sha256sum | cut -c1-12)"
 GIT_META="$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)"
 echo ">> offline build in $IMAGE (suffix=$SUF) $(date +%H:%M:%S)"
 docker run --rm --network none \
@@ -188,7 +191,7 @@ docker run --rm --network none \
   -e KCUDA="$KCUDA" -e POMARCH="$POMARCH" -e CCAP="$CCAP" \
   -e KERYX_LINE="$SUF" -e EXPECTED_CUDA_RELEASE="$EXPECTED_CUDA_RELEASE" \
   -e KERYX_TARGET_DIR="$TGT" -e KERYX_OUTDIR="$OUTDIR" \
-  -e LLAMA_ARCHS="$LLAMA_ARCHS" -e LLAMA_JOBS="$LLAMA_JOBS" \
+  -e LLAMA_ARCHS="$LLAMA_ARCHS" -e LLAMA_JOBS="$LLAMA_JOBS" -e LLAMA_KEY="$LLAMA_KEY" \
   "$IMAGE" bash -euo pipefail -c '
     git config --global --add safe.directory /src
     export CUDA_HOME=$KCUDA CUDA_PATH=$KCUDA CUDA_COMPUTE_CAP=$CCAP
@@ -255,7 +258,7 @@ docker run --rm --network none \
     build_llama_engine() {
       variant="$1"
       outname="$2"
-      build_dir="/tmp/keryx-llama-$variant"
+      build_dir="/tmp/keryx-llama-$variant-$LLAMA_KEY"
       simd_flags=()
       if [ "$variant" = noavx ]; then
         simd_flags=(

@@ -38,8 +38,8 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: |
-            /tmp/llama-src-b12835
-            /tmp/llama-metal-build
+            /tmp/llama-src-b13263
+            /tmp/llama-metal-build-b13263
           key: ${{ runner.os }}-metal-llama-${{ hashFiles('hiveos/build-keryx-llama-macos.sh', 'tools/keryx-llama/keryx_llama.cpp') }}
 
       # In-process llama.cpp (Metal) engine — libkeryx-llama.dylib. Bundled next to the miner
