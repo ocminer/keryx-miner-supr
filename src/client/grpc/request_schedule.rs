@@ -14,6 +14,9 @@ pub(super) struct Schedule {
     pub queued_at: HashMap<AiRequestKey, Instant>,
     pub checks: HashMap<AiRequestKey, (bool, u64, Instant)>,
     pub siblings: HashMap<u32, Vec<[u8; 32]>>,
+    /// Queued requests whose draw has not named this rig's identity yet (upstream first-contact
+    /// 42851c3, `request_undrawn`).
+    pub undrawn: HashSet<AiRequestKey>,
 }
 
 pub(super) fn sibling_rank(request: &[u8; 32], own: &[u8; 32], siblings: &[[u8; 32]]) -> usize {
@@ -32,6 +35,7 @@ impl Schedule {
     pub fn remove(&mut self, key: &AiRequestKey) {
         self.queued_at.remove(key);
         self.checks.remove(key);
+        self.undrawn.remove(key);
     }
 
     pub fn closed(&self, key: &AiRequestKey, daa: u64) -> bool {
@@ -84,15 +88,23 @@ impl Schedule {
         let awaited: HashMap<String, u64> =
             response.awaited_requests.iter().map(|r| (r.request_hash.to_ascii_lowercase(), r.window_end_daa)).collect();
         let closed: HashSet<String> = response.closed_requests.iter().map(|h| h.to_ascii_lowercase()).collect();
+        let undrawn: HashSet<String> = response.undrawn_requests.iter().map(|h| h.to_ascii_lowercase()).collect();
         for (key, request) in polled {
             if !self.queued_at.contains_key(&key) {
                 continue; // Finished/evicted since the poll: never recreate stale metadata.
             }
             let request = hex::encode(request);
+            // A request the ledger does not know yet stays queued; one not drawn yet waits
+            // (upstream first-contact 42851c3).
             if let Some(end) = awaited.get(&request) {
+                self.undrawn.remove(&key);
                 self.checks.insert(key, (true, *end, now));
             } else if closed.contains(&request) {
+                self.undrawn.remove(&key);
                 self.checks.insert(key, (false, 0, now));
+            } else if undrawn.contains(&request) {
+                self.checks.remove(&key);
+                self.undrawn.insert(key);
             }
             // Unknown is neither open nor closed: keep it until the ledger knows the request.
         }

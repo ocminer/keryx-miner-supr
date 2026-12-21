@@ -43,6 +43,15 @@ const AI_REQUEST_QUEUE_CAPACITY: usize = 256;
 /// Successful request identities are retained as a bounded replay filter. This is deliberately
 /// larger than the live queue, so an in-flight/queued identity never needs to be evicted.
 const AI_SEEN_CAPACITY: usize = 4096;
+/// Seconds between two asks for the prompt of a request sent in parts, and before a lost answer
+/// frees the next one (upstream first-contact 0c3088a).
+const PROMPT_FETCH_SECS: u64 = 2;
+/// Queued requests waiting for their draw are held up to this many times the queue size
+/// (upstream first-contact 42851c3).
+const UNDRAWN_QUEUE_FACTOR: usize = 4;
+/// Wait before sending again a response a reorg left unaccepted, for the new chain to take it
+/// (upstream first-contact a400dcd).
+const REORG_RESPONSE_RESEND_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use log::{error, info, warn};
@@ -72,6 +81,9 @@ enum PrivateRequest {
     /// answered with a plaintext error body — a silent recipient is strikable, and a body that is
     /// not an envelope is the node-documented way to say "could not open".
     Unreadable,
+    /// Names this miner; its sealed prompt is sent in parts and is fetched from the node
+    /// (H19 split envelope, upstream first-contact 0c3088a).
+    Parts(Box<keryx_inference::AiRequestPayload>),
 }
 
 impl std::fmt::Debug for PrivateRequest {
@@ -79,6 +91,7 @@ impl std::fmt::Debug for PrivateRequest {
         match self {
             PrivateRequest::Opened(_) => f.write_str("Opened(<response key>)"),
             PrivateRequest::Unreadable => f.write_str("Unreadable"),
+            PrivateRequest::Parts(_) => f.write_str("Parts(<sealed prompt sent in parts>)"),
         }
     }
 }
@@ -88,10 +101,24 @@ const UNREADABLE_PRIVATE_REQUEST_ANSWER: &str = "keryx: private request could no
 
 /// Leading bytes of a private prompt compressed with raw DEFLATE (upstream v0.5.6 a9f509f).
 const COMPRESSED_PROMPT_MAGIC: [u8; 4] = [0x00, b'K', b'Z', 0x01];
-const MAX_DECOMPRESSED_PROMPT_LEN: u64 = 1 << 20;
+/// Upstream first-contact: 2 MiB (was 1 MiB).
+pub(crate) const MAX_DECOMPRESSED_PROMPT_LEN: u64 = keryx_miner::slm::MAX_PRIVATE_PROMPT_DECODED_BYTES as u64;
+const _: () = assert!(MAX_DECOMPRESSED_PROMPT_LEN == 2 << 20);
+
+/// `plain` deflated behind [`COMPRESSED_PROMPT_MAGIC`] when that is shorter; readers inflate an
+/// answer the way the miner inflates a prompt. VERBATIM upstream first-contact.
+pub(crate) fn compress_answer(plain: Vec<u8>) -> Vec<u8> {
+    use std::io::Write;
+    let mut out = COMPRESSED_PROMPT_MAGIC.to_vec();
+    let mut enc = flate2::write::DeflateEncoder::new(&mut out, flate2::Compression::best());
+    if enc.write_all(&plain).and_then(|_| enc.finish().map(|_| ())).is_err() {
+        return plain;
+    }
+    if out.len() < plain.len() { out } else { plain }
+}
 
 /// Plaintext of an opened private prompt: inflated when it carries the compression magic, cut at
-/// the 1 MiB cap. A stream that fails to inflate yields its partial output, else the raw bytes
+/// the cap. A stream that fails to inflate yields its partial output, else the raw bytes
 /// (upstream v0.6.x). Shared by the solo (gRPC) and pool (stratum) paths.
 pub(crate) fn decode_private_prompt(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&private_prompt_bytes(bytes)).into_owned()
@@ -145,6 +172,9 @@ struct QueuedAiRequest {
     max_tokens: usize,
     /// H14 private request: how the answer must be sealed.
     private: Option<PrivateRequest>,
+    /// Most prompt tokens to read of a sealed request (upstream first-contact `request_read_caps`):
+    /// the count it announces, else `SEALED_BYTE_TOKENS` per sealed byte. Applied from the H19 gate.
+    read_cap: Option<u32>,
 }
 
 /// A finished inference: the text, the trace an H15 private answer commits, the card and time.
@@ -181,6 +211,13 @@ impl BoundedAiRequestQueue {
     fn new(capacity: usize) -> Self {
         assert!(capacity > 0);
         Self { capacity, entries: VecDeque::with_capacity(capacity) }
+    }
+
+    /// The oldest entry `counted` holds, removed: the eviction of a queue whose counted load is
+    /// over its size (requests waiting for their draw do not count, upstream first-contact).
+    fn evict_oldest(&mut self, counted: impl Fn(&QueuedAiRequest) -> bool) -> Option<QueuedAiRequest> {
+        let at = self.entries.iter().position(counted)?;
+        self.entries.remove(at)
     }
 
     fn push_back(&mut self, request: QueuedAiRequest) -> Option<QueuedAiRequest> {
@@ -391,6 +428,14 @@ pub struct KeryxdHandler {
     awaited_poll_sent: std::time::Instant,
     force_awaited_poll: bool,
     last_providers_poll: std::time::Instant,
+    /// The prompt fetch in flight: request and when it was asked; one at a time, since the node's
+    /// answer does not name its request (upstream first-contact 0c3088a).
+    prompt_fetch: Option<(AiRequestKey, std::time::Instant)>,
+    /// When each request sent in parts last had its prompt asked for.
+    prompt_fetched_at: HashMap<AiRequestKey, std::time::Instant>,
+    /// Responses in `response_resend` because a reorg dropped their accepting block
+    /// (upstream first-contact a400dcd).
+    reorg_resend: HashSet<String>,
 
     /// Request identities (`request_hash`) this escrow key has already answered on-chain. Such a
     /// request is never served again: the node rejects the duplicate and the inference would be
@@ -467,10 +512,15 @@ impl Client for KeryxdHandler {
                 _ = tick.tick() => None,
             };
             match maybe_msg {
-                Some(Some(m)) => match m.payload {
-                    Some(payload) => self.handle_message(payload, miner).await?,
-                    None => warn!("keryxd message payload is empty"),
-                },
+                Some(Some(m)) => {
+                    match m.payload {
+                        Some(payload) => self.handle_message(payload, miner).await?,
+                        None => warn!("keryxd message payload is empty"),
+                    }
+                    // Upstream first-contact a400dcd: a response whose trace is on disk leaves at
+                    // once, not at the next 200 ms tick.
+                    self.release_persisted_responses().await?;
+                }
                 Some(None) => break, // stream closed by node
                 None => {
                     // Completion edges, never mere pending state, trigger a refresh. At most one
@@ -604,7 +654,9 @@ impl KeryxdHandler {
                 .unwrap_or_else(|| Arc::new(AtomicU16::new((thread_rng().next_u64() % 10_000u64) as u16))),
             block_channel,
             block_handle,
-            ai_request_queue: BoundedAiRequestQueue::new(AI_REQUEST_QUEUE_CAPACITY),
+            // Hard cap: requests waiting for their draw are held beyond the queue size, up to
+            // `UNDRAWN_QUEUE_FACTOR` times it (`enqueue_ai_request` keeps the counted load in size).
+            ai_request_queue: BoundedAiRequestQueue::new(UNDRAWN_QUEUE_FACTOR * AI_REQUEST_QUEUE_CAPACITY),
             ai_seen_keys: BoundedAiSeen::new(AI_SEEN_CAPACITY),
             ai_request_txids: HashMap::new(),
             inference_rx: None,
@@ -632,6 +684,9 @@ impl KeryxdHandler {
             awaited_poll_sent: std::time::Instant::now(),
             force_awaited_poll: false,
             last_providers_poll: std::time::Instant::now() - std::time::Duration::from_secs(60),
+            prompt_fetch: None,
+            prompt_fetched_at: HashMap::new(),
+            reorg_resend: HashSet::new(),
             ai_answered_by_me: HashSet::new(),
             template_deferred_for_models: false,
             challenge_inference: None,
@@ -671,6 +726,7 @@ impl KeryxdHandler {
         // Poll again after reconnect; stale sibling/closed checks cannot decide new-chain work.
         self.request_schedule.checks.clear();
         self.request_schedule.siblings.clear();
+        self.request_schedule.undrawn.clear();
         self.force_awaited_poll = true;
         keryx_miner::runtime_stats::set_connection_inference_queue(
             self.runtime_generation, self.ai_request_queue.len(), AI_REQUEST_QUEUE_CAPACITY);
@@ -795,6 +851,7 @@ impl KeryxdHandler {
     /// remove the replay marker so a later block/template observation can queue the request again.
     fn finish_ai_request(&mut self, key: AiRequestKey, keep_seen: bool) -> Option<(String, u64)> {
         self.request_schedule.remove(&key);
+        self.prompt_fetched_at.remove(&key);
         let escrow = self.ai_request_txids.remove(&key);
         if !keep_seen {
             self.ai_seen_keys.remove(&key);
@@ -832,7 +889,17 @@ impl KeryxdHandler {
         self.drop_unawaited_requests();
         self.request_schedule.queued_at.insert(key, std::time::Instant::now());
         self.force_awaited_poll = true;
-        if let Some(evicted) = self.ai_request_queue.push_back(request) {
+        // Upstream first-contact 42851c3: a request waiting for its draw does not count against
+        // the queue size (up to `UNDRAWN_QUEUE_FACTOR` times it, the queue's hard cap).
+        let mut evicted: Vec<QueuedAiRequest> = self.ai_request_queue.push_back(request).into_iter().collect();
+        while self.queue_load() > AI_REQUEST_QUEUE_CAPACITY {
+            let undrawn = &self.request_schedule.undrawn;
+            match self.ai_request_queue.evict_oldest(|q| !undrawn.contains(&q.key)) {
+                Some(q) => evicted.push(q),
+                None => break,
+            }
+        }
+        for evicted in evicted {
             warn!(
                 "OPoI: AiRequest queue full ({}); evicting oldest queued id={}",
                 AI_REQUEST_QUEUE_CAPACITY,
@@ -841,6 +908,7 @@ impl KeryxdHandler {
             keryx_miner::runtime_stats::record_inference_busy_request(
                 keryx_miner::runtime_stats::InferenceKind::SoloRequest,
             );
+            self.prompt_fetched_at.remove(&evicted.key);
             self.finish_ai_request(evicted.key, false);
         }
         keryx_miner::runtime_stats::set_connection_inference_queue(
@@ -906,8 +974,9 @@ impl KeryxdHandler {
         let era_daa = if block_daa > 0 { block_daa } else { self.last_known_daa };
         let private_era = keryx_miner::pom::is_h14_era(era_daa);
         for tx in txs {
-            // (raw, model_id, prompt, prompt_len, max_tokens, inference_reward, private state)
-            let extracted: Option<(Vec<u8>, [u8; 32], String, u32, usize, u64, Option<PrivateRequest>)> =
+            // (raw, model_id, prompt, prompt_len, max_tokens, inference_reward, private state, read cap)
+            #[allow(clippy::type_complexity)]
+            let extracted: Option<(Vec<u8>, [u8; 32], String, u32, usize, u64, Option<PrivateRequest>, Option<u32>)> =
                 if tx.subnetwork_id == keryx_inference::SUBNETWORK_ID_AI_REQUEST_HEX {
                     // Binary AiRequestPayload (dedicated AI subnetwork).
                     hex::decode(&tx.payload).ok().and_then(|raw| {
@@ -929,7 +998,8 @@ impl KeryxdHandler {
                             };
                             (prompt, req.prompt.len() as u32, None)
                         };
-                        Some((raw, req.model_id, prompt, prompt_len, req.max_tokens as usize, req.inference_reward, private))
+                        let read_cap = Self::read_cap(&req);
+                        Some((raw, req.model_id, prompt, prompt_len, req.max_tokens as usize, req.inference_reward, private, read_cap))
                     })
                 } else if !tx.inputs.is_empty() && !private_era {
                     // KRX:AI:1: JSON format — model routed by "m" field, skipped if not loaded.
@@ -938,26 +1008,30 @@ impl KeryxdHandler {
                         Self::parse_krx_ai_payload(&raw).and_then(|(model_name, prompt, max_tokens)| {
                             let model_id = keryx_miner::models::find(&model_name)?.model_id;
                             let prompt_len = prompt.len() as u32;
-                            Some((raw, model_id, prompt, prompt_len, max_tokens, 0u64, None))
+                            Some((raw, model_id, prompt, prompt_len, max_tokens, 0u64, None, None))
                         })
                     })
                 } else {
                     None // coinbase — skip
                 };
 
-            if let Some((raw, model_id, prompt, prompt_len, max_tokens, inference_reward, private)) = extracted {
+            if let Some((raw, model_id, prompt, prompt_len, max_tokens, inference_reward, private, read_cap)) = extracted {
                 // An unreadable private request runs no inference (its answer is the fixed error
-                // body), so the prompt limits do not apply to it.
-                if private != Some(PrivateRequest::Unreadable) {
+                // body), so the prompt limits do not apply to it. A request sent in parts has no
+                // prompt yet: it is checked when its prompt is assembled (`apply_request_prompt`).
+                if private != Some(PrivateRequest::Unreadable) && !matches!(private, Some(PrivateRequest::Parts(_))) {
                     // H18: a decision model is asked with max_tokens == 0 (upstream sets no token
                     // floor here); the fork's admission check keeps its other limits.
                     let budget =
                         if keryx_miner::models::is_decision_model(&model_id) { max_tokens.max(1) } else { max_tokens };
-                    if let Err(reason) = keryx_miner::slm::validate_inference_request(
-                        &prompt,
-                        budget,
-                        keryx_miner::slm::DEFAULT_INFERENCE_DEADLINE_MS,
-                    ) {
+                    // A private prompt is checked against the bound of the private decoder
+                    // (first-contact: 2 MiB inflated), a plaintext one against the text bound.
+                    let checked = if private.is_some() {
+                        keryx_miner::slm::validate_private_inference_request(&prompt, budget, keryx_miner::slm::DEFAULT_INFERENCE_DEADLINE_MS)
+                    } else {
+                        keryx_miner::slm::validate_inference_request(&prompt, budget, keryx_miner::slm::DEFAULT_INFERENCE_DEADLINE_MS)
+                    };
+                    if let Err(reason) = checked {
                         log::warn!("OPoI: rejecting invalid AiRequest: {}", reason);
                         continue;
                     }
@@ -1008,6 +1082,7 @@ impl KeryxdHandler {
                     prompt_len,
                     max_tokens,
                     private,
+                    read_cap,
                 });
                 if queued {
                     info!("OPoI: queued AiRequest id={}", log_id);
@@ -1047,16 +1122,19 @@ impl KeryxdHandler {
             log::debug!("OPoI: skipping private AiRequest — no escrow key configured");
             return None;
         };
+        // H19 split envelope (upstream first-contact 0c3088a): the sealed prompt travels in parts
+        // and is fetched from the node once this rig is drawn (`poll_request_prompts`).
+        if keryx_inference::PrivateRequestEnvelope::is_split(&req.prompt) {
+            let envelope = keryx_inference::PrivateRequestEnvelope::parse(&req.prompt).ok()?;
+            let own = keryx_inference::escrow_pubkey_of(secret).ok()?;
+            if envelope.recipient_index(&own).is_none() {
+                log::debug!("OPoI: skipping private AiRequest — this escrow key is not a recipient");
+                return None;
+            }
+            return Some((String::new(), envelope.sealed_len() as u32, Some(PrivateRequest::Parts(Box::new(req.clone())))));
+        }
         match keryx_inference::open_request(req, secret) {
-            Ok(opened) => Some((
-                if keryx_miner::models::is_decision_model(&req.model_id) {
-                    keryx_miner::slm::decision_prompt_text(&private_prompt_bytes(&opened.prompt))
-                } else {
-                    decode_private_prompt(&opened.prompt)
-                },
-                opened.prompt.len().min(u32::MAX as usize) as u32,
-                Some(PrivateRequest::Opened(opened.response_key.clone())),
-            )),
+            Ok(opened) => Some(Self::opened_prompt(&req.model_id, &opened)),
             Err(keryx_inference::PrivateError::NotARecipient) => {
                 log::debug!("OPoI: skipping private AiRequest — this escrow key is not a recipient");
                 None
@@ -1066,6 +1144,86 @@ impl KeryxdHandler {
                 Some((String::new(), 0, Some(PrivateRequest::Unreadable)))
             }
         }
+    }
+
+    /// Most prompt tokens a responder reads of a sealed request: the announced count, else
+    /// `SEALED_BYTE_TOKENS` per sealed byte. `None` for a plaintext request. VERBATIM upstream
+    /// first-contact.
+    fn read_cap(req: &keryx_inference::AiRequestPayload) -> Option<u32> {
+        let envelope = keryx_inference::PrivateRequestEnvelope::parse(&req.prompt).ok()?;
+        Some(envelope.prompt_tokens.unwrap_or_else(|| (envelope.sealed_len() as u32).saturating_mul(keryx_miner::trace::SEALED_BYTE_TOKENS)))
+    }
+
+    /// Prompt, plaintext length and private state of an opened request (upstream first-contact
+    /// `opened_prompt`).
+    fn opened_prompt(model_id: &[u8; 32], opened: &keryx_inference::OpenedRequest) -> (String, u32, Option<PrivateRequest>) {
+        let prompt = if keryx_miner::models::is_decision_model(model_id) {
+            keryx_miner::slm::decision_prompt_text(&private_prompt_bytes(&opened.prompt))
+        } else {
+            decode_private_prompt(&opened.prompt)
+        };
+        (prompt, opened.prompt.len().min(u32::MAX as usize) as u32, Some(PrivateRequest::Opened(opened.response_key.clone())))
+    }
+
+    /// Asks the node for the sealed prompt of the first queued request sent in parts that this
+    /// rig must answer, at most every `PROMPT_FETCH_SECS` per request (upstream first-contact
+    /// `poll_request_prompts`).
+    async fn poll_request_prompts(&mut self) -> Result<(), Error> {
+        if self.prompt_fetch.as_ref().is_some_and(|(_, at)| at.elapsed().as_secs() < PROMPT_FETCH_SECS) {
+            return Ok(());
+        }
+        self.prompt_fetch = None;
+        let now = std::time::Instant::now();
+        let next = self.ai_request_queue.iter().find(|q| {
+            matches!(q.private, Some(PrivateRequest::Parts(_)))
+                && !self.draw_pending(&q.key)
+                && self.prompt_fetched_at.get(&q.key).is_none_or(|at| now.saturating_duration_since(*at).as_secs() >= PROMPT_FETCH_SECS)
+        });
+        let Some(q) = next else { return Ok(()) };
+        let (key, request_hash) = (q.key, hex::encode(q.request_hash));
+        self.prompt_fetched_at.insert(key, now);
+        self.prompt_fetch = Some((key, now));
+        self.client_send(crate::proto::GetRequestPromptRequestMessage { request_hash }).await?;
+        Ok(())
+    }
+
+    /// Opens the request whose prompt the node just sent, once every part is in (upstream
+    /// first-contact `apply_request_prompt`).
+    fn apply_request_prompt(&mut self, resp: &crate::proto::GetRequestPromptResponseMessage) {
+        let Some((key, _)) = self.prompt_fetch.take() else { return };
+        let Some(entry) = self.ai_request_queue.entries.iter_mut().find(|q| q.key == key) else { return };
+        let log_id = Self::request_log_id(&entry.request_hash);
+        if resp.sealed_prompt.is_empty() {
+            log::debug!("Inference: request id={} has {} of {} prompt parts", log_id, resp.parts_accepted, resp.parts_total);
+            return;
+        }
+        let Some(secret) = self.escrow_watcher.as_ref().map(|w| w.secret_bytes()) else { return };
+        let Some(PrivateRequest::Parts(req)) = &entry.private else { return };
+        let (prompt, prompt_len, private) = match keryx_inference::open_request_parts(req, &resp.sealed_prompt, &secret) {
+            Ok(opened) => Self::opened_prompt(&req.model_id, &opened),
+            Err(e) => {
+                warn!("Inference: request id={} sent in parts cannot be opened ({}) — answering with an error body", log_id, e);
+                (String::new(), 0, Some(PrivateRequest::Unreadable))
+            }
+        };
+        info!("Inference: request id={} prompt assembled from {} parts ({} bytes sealed)", log_id, resp.parts_total, resp.sealed_prompt.len());
+        // The fork's admission limits, applied to the assembled prompt like to any other: a
+        // prompt they refuse cannot be run and is answered with the error body (a silent
+        // recipient is strikable).
+        let private = if private != Some(PrivateRequest::Unreadable) {
+            let budget = if keryx_miner::models::is_decision_model(&entry.model_id) { entry.max_tokens.max(1) } else { entry.max_tokens };
+            match keryx_miner::slm::validate_private_inference_request(&prompt, budget, keryx_miner::slm::DEFAULT_INFERENCE_DEADLINE_MS) {
+                Ok(_) => private,
+                Err(reason) => {
+                    warn!("Inference: request id={} sent in parts is not servable ({}) — answering with an error body", log_id, reason);
+                    Some(PrivateRequest::Unreadable)
+                }
+            }
+        } else {
+            private
+        };
+        (entry.prompt, entry.prompt_len, entry.private) = (prompt, prompt_len, private);
+        self.prompt_fetched_at.remove(&key);
     }
 
     /// Compute the Kaspa transaction ID for a non-coinbase RpcTransaction.
@@ -1161,7 +1319,10 @@ impl KeryxdHandler {
                 self.ai_request_queue.len(),
                 AI_REQUEST_QUEUE_CAPACITY,
             );
-            let QueuedAiRequest { key, request_hash, model_id, prompt, prompt_len, max_tokens, private } = request;
+            let QueuedAiRequest { key, request_hash, model_id, prompt, prompt_len, max_tokens, private, read_cap } = request;
+            self.request_schedule.undrawn.remove(&key);
+            // From H19 a responder reads no more of the prompt than the request announces.
+            let read_cap = read_cap.filter(|_| self.last_known_daa >= keryx_miner::pom::h19_activation_daa());
             let log_id = Self::request_log_id(&request_hash);
             if self.ai_answered_by_me.contains(&request_hash) {
                 info!("OPoI: request id={} already answered by this miner — skipped", log_id);
@@ -1213,6 +1374,7 @@ impl KeryxdHandler {
                     request_hash,
                     chain,
                     attention: chain && keryx_miner::trace::attention_active(self.last_known_daa),
+                    read_cap,
                 }
             });
             info!("OPoI: spawning SLM inference (max_tokens={}{})", max_tokens, if traced.is_some() { ", traced" } else { "" });
@@ -1301,6 +1463,7 @@ impl KeryxdHandler {
             return true;
         };
         let Answered { text: result, decision, trace, gpu, gen_secs } = answered;
+        let is_decision = decision.is_some();
         // H18: a decision model answers with bytes of its own; every other answer is the text.
         let answer: Vec<u8> = decision.unwrap_or_else(|| result.clone().into_bytes());
         let trace = match (trace, tier) {
@@ -1341,12 +1504,18 @@ impl KeryxdHandler {
                         }
                         None => answer.clone(),
                     };
+                    // Upstream first-contact: from H19 the plaintext of a text answer is deflated
+                    // behind the prompt marker when that is shorter (a decision answer never).
+                    let plain = if !is_decision && self.last_known_daa >= keryx_miner::pom::h19_activation_daa() { compress_answer(plain) } else { plain };
                     keryx_inference::seal_response(response_key, &request_hash, &plain)
                 }
-                PrivateRequest::Unreadable => result.clone().into_bytes(),
+                PrivateRequest::Unreadable | PrivateRequest::Parts(_) => result.clone().into_bytes(),
             };
-            let cap = if keryx_miner::trace::chain_active(self.last_known_daa) {
+            // Upstream first-contact: the H19 body cap from its gate, the H15 one before it.
+            let cap = if self.last_known_daa >= keryx_miner::pom::h19_activation_daa() {
                 keryx_inference::MAX_AI_RESPONSE_PRIVATE_BODY_LEN
+            } else if keryx_miner::trace::chain_active(self.last_known_daa) {
+                keryx_inference::MAX_AI_RESPONSE_PRIVATE_BODY_LEN_H15
             } else {
                 keryx_inference::MAX_AI_RESPONSE_PRIVATE_BODY_LEN_H14
             };
@@ -1521,14 +1690,41 @@ impl KeryxdHandler {
     /// finality and production suspensions, matched by payout-address identity.
     fn report_service_strikes(&mut self, resp: &crate::proto::GetServiceStrikesResponseMessage) {
         let Some(me) = self.service_identity.as_deref() else { return };
-        let strike = resp.strikes.iter().find(|s| s.miner.eq_ignore_ascii_case(me));
-        let suspension = resp.suspended.iter().find(|s| s.miner.eq_ignore_ascii_case(me));
+        // Upstream first-contact f6faabe: from First Contact a streak and a new suspension are
+        // recorded per tier, under their own key (`escrow::strike_key_hex`).
+        let per_tier = self.last_known_daa >= keryx_miner::pom::h19_activation_daa();
+        let keys: Vec<(u8, String)> = if per_tier {
+            (0..keryx_miner::models::H19_TIER_COUNT as u8).filter_map(|t| crate::escrow::strike_key_hex(me, t).map(|k| (t, k))).collect()
+        } else {
+            Vec::new()
+        };
+        let tier_of = |m: &str| keys.iter().find(|(_, k)| m.eq_ignore_ascii_case(k)).map(|(t, _)| *t);
+        let on = |t: Option<u8>| t.map(|t| format!(" on tier {t}")).unwrap_or_default();
+        let strikes: Vec<(Option<u8>, &crate::proto::ServiceStrikeMessage)> = resp
+            .strikes
+            .iter()
+            .filter_map(|s| match tier_of(&s.miner) {
+                Some(t) => Some((Some(t), s)),
+                None => (!per_tier && s.miner.eq_ignore_ascii_case(me)).then_some((None, s)),
+            })
+            .collect();
+        let suspensions: Vec<(Option<u8>, u64)> = resp
+            .suspended
+            .iter()
+            .filter_map(|s| match tier_of(&s.miner) {
+                Some(t) => Some((Some(t), s.until_daa_score)),
+                None => s.miner.eq_ignore_ascii_case(me).then_some((None, s.until_daa_score)),
+            })
+            .collect();
         let burns: Vec<_> = resp.pending_burns.iter().filter(|b| b.miner.eq_ignore_ascii_case(me)).collect();
-        let consecutive_misses = strike.map_or(0, |entry| entry.consecutive_misses as u64);
-        let last_strike_daa = strike.map(|entry| entry.last_strike_daa_score);
+        // Dashboard figures (ours): the worst streak of any tier, its last strike, the suspension
+        // that ends last.
+        let worst = strikes.iter().map(|(_, s)| *s).max_by_key(|s| s.consecutive_misses);
+        let consecutive_misses = worst.map_or(0, |entry| entry.consecutive_misses as u64);
+        let last_strike_daa = strikes.iter().map(|(_, s)| s.last_strike_daa_score).max();
         let burned_claims: u64 = burns.iter().map(|entry| entry.burned_claims as u64).sum();
         let burned_sompi: u64 = burns.iter().map(|entry| entry.burned_sompi).sum();
-        let suspended_until_daa = suspension.map(|entry| entry.until_daa_score);
+        let suspended_until_daa = suspensions.iter().map(|(_, until)| *until).max();
         keryx_miner::runtime_stats::service_bond_update(
             consecutive_misses,
             last_strike_daa,
@@ -1536,12 +1732,12 @@ impl KeryxdHandler {
             burned_sompi,
             suspended_until_daa,
         );
-        let status = if strike.is_none() && suspension.is_none() && burns.is_empty() {
+        let status = if strikes.is_empty() && suspensions.is_empty() && burns.is_empty() {
             "clear".to_string()
         } else {
             let mut parts = Vec::new();
-            if let Some(s) = strike {
-                parts.push(format!("strike {} (last at daa {})", s.consecutive_misses, s.last_strike_daa_score));
+            for (t, s) in &strikes {
+                parts.push(format!("strike {}{} (last at daa {})", s.consecutive_misses, on(*t), s.last_strike_daa_score));
             }
             if !burns.is_empty() {
                 let claims: u32 = burns.iter().map(|b| b.burned_claims).sum();
@@ -1552,8 +1748,8 @@ impl KeryxdHandler {
                     sompi as f64 / 100_000_000.0
                 ));
             }
-            if let Some(s) = suspension {
-                parts.push(format!("production suspended until daa {}", s.until_daa_score));
+            for (t, until) in &suspensions {
+                parts.push(format!("production suspended{} until daa {}", on(*t), until));
             }
             parts.join("; ")
         };
@@ -1913,6 +2109,13 @@ impl KeryxdHandler {
                     log::debug!("Trace: awaited openings unavailable: {}", e.message);
                 }
                 None => self.apply_awaited_openings(&resp),
+            },
+            Payload::GetRequestPromptResponse(resp) => match resp.error.as_ref() {
+                Some(e) => {
+                    self.prompt_fetch = None;
+                    log::debug!("Inference: request prompt unavailable: {}", e.message)
+                }
+                None => self.apply_request_prompt(&resp),
             },
             Payload::GetServiceProvidersResponse(resp) => {
                 if resp.error.is_none() {
@@ -2315,8 +2518,29 @@ impl KeryxdHandler {
             .zip(own).map_or(0, |(siblings, own)| request_schedule::sibling_rank(&q.request_hash, &own, siblings))
     }
 
+    /// Queued requests that count against the queue size: those not waiting for their draw
+    /// (upstream first-contact `queue_load`).
+    fn queue_load(&self) -> usize {
+        self.ai_request_queue.iter().filter(|q| !self.request_schedule.undrawn.contains(&q.key)).count()
+    }
+
+    /// Whether the node has not yet drawn this rig's identity for the request under the service
+    /// draw (upstream first-contact `draw_pending`, consensus rule from H19: a request is answered
+    /// only by the identities its draw names, so a rig waits for the draw before answering).
+    fn draw_pending(&self, key: &AiRequestKey) -> bool {
+        let node_checks = self.request_schedule.node_checks || (self.node_awaited_openings && self.escrow_pubkey.is_some());
+        node_checks
+            && self.last_known_daa >= keryx_miner::pom::h19_activation_daa()
+            && !self.request_schedule.checks.get(key).is_some_and(|c| c.0)
+    }
+
     fn request_startable(&self, index: usize, now: std::time::Instant) -> bool {
         let Some(q) = self.ai_request_queue.get(index) else { return false };
+        // A request sent in parts waits for its whole prompt, and every request for its draw
+        // (upstream first-contact).
+        if matches!(q.private, Some(PrivateRequest::Parts(_))) || self.draw_pending(&q.key) {
+            return false;
+        }
         self.request_schedule.startable(&q.key, self.request_rank(index), now, self.last_known_daa,
             self.request_work_daa(q), speeds::generation_daa(&q.model_id, q.max_tokens as u32))
     }
@@ -2329,7 +2553,7 @@ impl KeryxdHandler {
     fn own_request(&self) -> Option<usize> {
         let now = std::time::Instant::now();
         (0..self.ai_request_queue.len()).find(|&i| {
-            self.ai_request_queue.get(i).is_some_and(|q| !self.request_schedule.closed(&q.key, self.last_known_daa))
+            self.ai_request_queue.get(i).is_some_and(|q| !self.request_schedule.closed(&q.key, self.last_known_daa) && !self.draw_pending(&q.key))
                 && (self.request_rank(i) == 0 || self.request_startable(i, now))
         })
     }
@@ -2345,6 +2569,9 @@ impl KeryxdHandler {
                 i += 1;
             }
         }
+        let queued: HashSet<AiRequestKey> = self.ai_request_queue.iter().map(|q| q.key).collect();
+        self.request_schedule.undrawn.retain(|k| queued.contains(k));
+        self.prompt_fetched_at.retain(|k, _| queued.contains(k));
         keryx_miner::runtime_stats::set_connection_inference_queue(self.runtime_generation, self.ai_request_queue.len(), AI_REQUEST_QUEUE_CAPACITY);
     }
 
@@ -2355,7 +2582,7 @@ impl KeryxdHandler {
         let work = keryx_miner::trace::OPEN_AUDIT_WORK_PASSES * keryx_miner::trace::service_work_daa(tier, n_prompt, max_tokens, self.last_known_daa);
         let backlog = keryx_miner::trace::OPENING_BACKLOG_CAP_DAA;
         let phase = keryx_miner::trace::TRACE_SEED_DELAY_DAA
-            + keryx_miner::trace::attn_phase_window_daa(tier, max_tokens, n_prompt, n_prompt.saturating_add(max_tokens))
+            + keryx_miner::trace::attn_phase_window_daa(tier, max_tokens, n_prompt, n_prompt.saturating_add(max_tokens), self.last_known_daa)
             + backlog;
         work + backlog + AUDIT_PHASES_RESERVED * phase
     }
@@ -2384,7 +2611,7 @@ impl KeryxdHandler {
                     let n_gen = r.n_pos.saturating_sub(r.n_prompt);
                     let work = speeds::replay_daa(&p.model_id, false, p.gen_secs, n_gen)
                         .unwrap_or_else(|| keryx_miner::trace::work_daa(p.tier, r.n_prompt, n_gen, 3));
-                    let due = p.submitted_daa + keryx_miner::trace::TRACE_SEED_DELAY_DAA + keryx_miner::trace::opening_window_daa(p.tier, p.max_tokens);
+                    let due = p.submitted_daa + keryx_miner::trace::TRACE_SEED_DELAY_DAA + keryx_miner::trace::opening_window_daa(p.tier, p.max_tokens, n_gen, p.submitted_daa);
                     return Some((due, work, false));
                 }
                 let d = p.draw.as_ref().filter(|d| d.audited)?;
@@ -2434,7 +2661,8 @@ impl KeryxdHandler {
         let Some(txid_bytes) = hash32(&txid) else { return };
         let Some(p) = self.pending_traces.get(&txid) else { return };
         let Some(d) = p.draw.as_ref() else { return };
-        let (model_id, tier, trace, request_hash, gpu, seed) = (p.model_id, p.tier, Arc::clone(&p.trace), p.request_hash, p.gpu, d.seed);
+        let (model_id, tier, trace, request_hash, gpu, seed, accepted_daa) =
+            (p.model_id, p.tier, Arc::clone(&p.trace), p.request_hash, p.gpu, d.seed, d.accepted_daa);
         let (tx_done, rx_done) = oneshot::channel::<Option<Vec<u8>>>();
         let phase = path.clone().map(|pp| (pp, prev));
         let log_txid = txid.clone();
@@ -2446,7 +2674,7 @@ impl KeryxdHandler {
             let body = match lease {
                 Some(lease) => {
                     let _pause = crate::miner::begin_network_inference_pause();
-                    let job = keryx_miner::slm::OpenJob { tier, trace: &trace, seed, response_txid: txid_bytes, request_hash, phase };
+                    let job = keryx_miner::slm::OpenJob { tier, trace: &trace, seed, response_txid: txid_bytes, request_hash, phase, accepted_daa };
                     keryx_miner::slm::try_open_trace_on(lease.gpu(), &model_id, job).ok()
                 }
                 None => {
@@ -2714,7 +2942,7 @@ impl KeryxdHandler {
         }
         let now = std::time::Instant::now();
         let daa = self.last_known_daa;
-        let mut resend: Vec<crate::proto::RpcTransaction> = Vec::new();
+        let mut resend: Vec<(u64, crate::proto::RpcTransaction)> = Vec::new();
         self.opening_inflight.retain(|txid, o| {
             if daa > o.deadline_daa + keryx_miner::trace::OPENING_BACKLOG_CAP_DAA {
                 warn!("Trace: opening {} of response {} missed its window", txid, o.response_txid);
@@ -2726,10 +2954,12 @@ impl KeryxdHandler {
             }
             o.attempts += 1;
             o.last = now;
-            resend.push(o.tx.clone());
+            resend.push((o.deadline_daa, o.tx.clone()));
             true
         });
-        for tx in resend {
+        // Upstream first-contact: the opening closest to its deadline first.
+        resend.sort_by_key(|(deadline, _)| *deadline);
+        for (_, tx) in resend {
             self.client_send(KaspadMessage::submit_transaction(tx)).await?;
         }
         Ok(())
@@ -2898,8 +3128,15 @@ impl KeryxdHandler {
     async fn resend_early_responses(&mut self) -> Result<(), Error> {
         let now = std::time::Instant::now();
         let traces = &self.pending_traces;
-        self.response_resend
-            .retain(|(_, txid, sends)| *sends < EARLY_RESPONSE_RESENDS && traces.get(txid).is_some_and(|p| p.response_tx.is_some()));
+        let reorged = &self.reorg_resend;
+        // Upstream first-contact a400dcd: a response sent again after a reorg is left alone once
+        // the new chain accepted it.
+        self.response_resend.retain(|(_, txid, sends)| {
+            *sends < EARLY_RESPONSE_RESENDS
+                && traces.get(txid).is_some_and(|p| p.response_tx.is_some() && !(reorged.contains(txid) && p.accepted_hash.is_some()))
+        });
+        let kept = &self.response_resend;
+        self.reorg_resend.retain(|t| kept.iter().any(|(_, r, _)| r == t));
         let mut due = Vec::new();
         for (at, txid, sends) in self.response_resend.iter_mut().filter(|(at, _, _)| *at <= now) {
             *at = now + std::time::Duration::from_secs(OPENING_SLOW_RETRY_SECS);
@@ -3041,6 +3278,7 @@ impl KeryxdHandler {
         self.chain_log.retain(|e| !removed.contains(e.hash.as_str()));
         let mut reset: Vec<String> = Vec::new();
         let mut rephased: Vec<String> = Vec::new();
+        let mut unaccepted: Vec<String> = Vec::new();
         for (txid, p) in self.pending_traces.iter_mut() {
             if let Some(a) = p.attn.as_mut() {
                 a.late.retain(|_, b| !removed.contains(b.as_str()));
@@ -3049,6 +3287,9 @@ impl KeryxdHandler {
                 p.accepted_hash = None;
                 p.draw = None;
                 reset.push(txid.clone());
+                if p.response_tx.is_some() {
+                    unaccepted.push(txid.clone());
+                }
             } else if p.draw.as_ref().is_some_and(|d| removed.contains(d.seed_hash.as_str())) {
                 p.draw = None;
                 reset.push(txid.clone());
@@ -3067,6 +3308,15 @@ impl KeryxdHandler {
         }
         for txid in rephased {
             self.persist_trace(&txid);
+        }
+        // Upstream first-contact a400dcd: a response whose accepting block left the chain is sent
+        // again unless the new chain takes it.
+        for txid in unaccepted {
+            if !self.response_resend.iter().any(|(_, r, _)| *r == txid) {
+                info!("Trace: chain reorg — response {} no longer accepted, sent again shortly unless the chain takes it back", txid);
+                self.response_resend.push((std::time::Instant::now() + REORG_RESPONSE_RESEND_DELAY, txid.clone(), 0));
+                self.reorg_resend.insert(txid);
+            }
         }
         for txid in reset {
             log::debug!("Trace: chain reorg — the draw of response {} is reset", txid);
@@ -3120,7 +3370,8 @@ impl KeryxdHandler {
                 keryx_miner::trace::attention_active(accepted_daa)
                     && keryx_miner::trace::slot(&p.model_id, p.tier).and_then(keryx_miner::trace::TierManifest::for_attn).is_some();
             let prompt = if attention { keryx_miner::trace::attn_first_prompt_daa(p.trace.record.n_prompt) } else { 0 };
-            let deadline_daa = daa + keryx_miner::trace::opening_window_daa(p.tier, p.max_tokens) + prompt;
+            let generated = p.trace.record.n_pos.saturating_sub(p.trace.record.n_prompt);
+            let deadline_daa = daa + keryx_miner::trace::opening_window_daa(p.tier, p.max_tokens, generated, accepted_daa) + prompt;
             drawn.push((
                 txid.clone(),
                 TraceDraw {
@@ -3196,7 +3447,7 @@ impl KeryxdHandler {
             a.deadline_daa = d.deadline_daa.max(
                 accepted_daa
                     + keryx_miner::trace::TRACE_SEED_DELAY_DAA
-                    + keryx_miner::trace::attn_phase_window_daa(p.tier, p.max_tokens, p.trace.record.n_prompt, p.trace.record.n_pos),
+                    + keryx_miner::trace::attn_phase_window_daa(p.tier, p.max_tokens, p.trace.record.n_prompt, p.trace.record.n_pos, accepted_daa),
             );
             a.opened = false;
             a.failures = 0;
@@ -3466,9 +3717,12 @@ impl KeryxdHandler {
             self.last_providers_poll = std::time::Instant::now();
             self.client_send(crate::proto::GetServiceProvidersRequestMessage { window_daa: 0 }).await?;
         }
+        // Upstream first-contact 42851c3: a request waiting for its draw is polled like one not
+        // checked yet.
         let unchecked = self.request_schedule.node_checks && self.ai_request_queue.iter().any(|q| {
-            !self.request_schedule.checks.contains_key(&q.key)
-                && self.request_schedule.queued_at.get(&q.key).is_some_and(|at| at.elapsed().as_secs() < request_schedule::CHECK_WAIT_SECS)
+            self.request_schedule.undrawn.contains(&q.key)
+                || (!self.request_schedule.checks.contains_key(&q.key)
+                    && self.request_schedule.queued_at.get(&q.key).is_some_and(|at| at.elapsed().as_secs() < request_schedule::CHECK_WAIT_SECS))
         });
         let poll_due = self.last_awaited_poll.elapsed().as_secs() >= if unchecked { 2 } else { AWAITED_POLL_SECS };
         let poll_free = !self.awaited_poll_pending || self.awaited_poll_sent.elapsed().as_secs() >= AWAITED_POLL_SECS;
@@ -3477,6 +3731,7 @@ impl KeryxdHandler {
             self.last_awaited_poll = std::time::Instant::now();
             self.poll_awaited_openings().await?;
         }
+        self.poll_request_prompts().await?;
         self.release_persisted_responses().await?;
         self.resend_early_responses().await?;
         self.retry_pending_ai_responses().await?;
@@ -3583,7 +3838,7 @@ impl KeryxdHandler {
                     info!("OPoI: response {} sent again and admitted", self.response_resend[i].1);
                     self.response_resend.remove(i);
                 }
-                Some(e) if e.contains("not awaited") => {
+                Some(e) if e.contains("not awaited") || e.contains("already accepted") => {
                     log::debug!("OPoI: response {} already credited", self.response_resend[i].1);
                     self.response_resend.remove(i);
                 }
@@ -3842,6 +4097,7 @@ mod grpc_tests {
             prompt_len: 8,
             max_tokens: 64,
             private: None,
+            read_cap: None,
         }
     }
 
