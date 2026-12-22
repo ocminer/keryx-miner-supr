@@ -1543,8 +1543,15 @@ impl KeryxdHandler {
             return false;
         }
         self.drop_unawaited_requests();
-        if self.own_request().is_some() && !self.pending_traces.is_empty() && self.urgent_replay(self.next_request_work()) {
-            log::debug!("Trace: an audit replay is due before the next request — the request waits");
+        if let Some(own) = self.own_request().filter(|_| !self.pending_traces.is_empty() && self.urgent_replay(self.next_request_work())) {
+            // Said once per request at INFO (life-cycle line), then at debug.
+            let waiting = self.ai_request_queue.get(own).map(|q| (q.key, Self::request_log_id(&q.request_hash)));
+            match waiting {
+                Some((key, id)) if self.request_logged_state.insert(key, 4) != Some(4) => {
+                    info!("OPoI: request id={} waits — an audit opening of an earlier answer is due first", id)
+                }
+                _ => log::debug!("Trace: an audit replay is due before the next request — the request waits"),
+            }
             return false;
         }
         while let Some(index) = self.startable_request() {
