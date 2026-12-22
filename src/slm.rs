@@ -2306,6 +2306,70 @@ pub fn not_ready_reason() -> String {
     format!("model files staged ({}); inference self-test pending/running", names.join(", "))
 }
 
+/// What a rig without a serveable model is waiting for, as the no-share supervisor needs it: a
+/// set-up that is still running is not a stuck miner, a set-up that has failed is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetupWait {
+    /// A model is serveable, or the set-up has failed: a standing share counter has no excuse.
+    None,
+    /// A model file is being downloaded.
+    Downloading,
+    /// The model files are there; the load and self-test of the lineup have not finished (a
+    /// start, or the model change of a tier at an era gate).
+    Loading,
+}
+
+/// `SetupWait` from the same facts, in the same order, as `not_ready_reason`.
+fn setup_wait_of(proven_empty: bool, loaded_empty: bool, downloading: bool, failed: bool, traced: bool) -> SetupWait {
+    if !proven_empty {
+        return SetupWait::None;
+    }
+    if loaded_empty {
+        return if downloading { SetupWait::Downloading } else { SetupWait::None };
+    }
+    if failed || !traced {
+        return SetupWait::None;
+    }
+    SetupWait::Loading
+}
+
+/// What the rig is waiting for right now (see `SetupWait`).
+pub fn setup_wait() -> SetupWait {
+    let loaded = loaded_model_ids();
+    let failed = self_test_reasons().read().map(|r| r.keys().any(|(mid, _)| loaded.contains(mid))).unwrap_or(false);
+    setup_wait_of(
+        proven_serveable_model_ids().is_empty(),
+        loaded.is_empty(),
+        is_downloading(),
+        failed,
+        crate::traced::supported(),
+    )
+}
+
+#[cfg(test)]
+mod setup_wait_tests {
+    use super::{setup_wait_of, SetupWait};
+
+    #[test]
+    fn a_ready_model_is_never_a_wait() {
+        assert_eq!(setup_wait_of(false, false, true, false, true), SetupWait::None);
+        assert_eq!(setup_wait_of(false, true, true, true, false), SetupWait::None);
+    }
+
+    #[test]
+    fn no_file_yet_waits_only_while_a_download_runs() {
+        assert_eq!(setup_wait_of(true, true, true, false, true), SetupWait::Downloading);
+        assert_eq!(setup_wait_of(true, true, false, false, true), SetupWait::None);
+    }
+
+    #[test]
+    fn staged_files_wait_for_load_and_self_test_unless_that_failed() {
+        assert_eq!(setup_wait_of(true, false, false, false, true), SetupWait::Loading);
+        assert_eq!(setup_wait_of(true, false, false, true, true), SetupWait::None);
+        assert_eq!(setup_wait_of(true, false, false, false, false), SetupWait::None);
+    }
+}
+
 /// Minimum interval between two identical "no models ready" warnings of one kind.
 const NOT_READY_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 

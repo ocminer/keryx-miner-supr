@@ -65,6 +65,148 @@ fn exit_with_reason(code: i32, msg: &str) -> ! {
     std::process::exit(code)
 }
 
+/// The clock of the no-share supervisor: when did the accepted-share counter last move, and is a
+/// standing counter excused by set-up work.
+struct StallClock {
+    last_acc: u64,
+    last_change: Instant,
+    /// Set by the first accepted share: before it, a standing counter is a start, not a wedge.
+    armed: bool,
+    /// Since when the lineup has been loading without a break.
+    loading_since: Option<Instant>,
+}
+
+impl StallClock {
+    fn new(now: Instant) -> Self {
+        Self { last_acc: 0, last_change: now, armed: false, loading_since: None }
+    }
+
+    /// A request or an opening is being worked on: the limit starts again when that ends.
+    fn work_seen(&mut self, now: Instant) {
+        self.last_change = now;
+    }
+
+    /// One look at the counter. True when it has stood still for `stall` with nothing to excuse
+    /// it. A download excuses it for as long as it runs, a loading lineup for `load_limit`.
+    fn tick(
+        &mut self,
+        now: Instant,
+        acc: u64,
+        setup: keryx_miner::slm::SetupWait,
+        stall: Duration,
+        load_limit: Duration,
+    ) -> bool {
+        use keryx_miner::slm::SetupWait;
+        match setup {
+            SetupWait::Downloading => {
+                self.loading_since = None;
+                self.last_change = now;
+                return false;
+            }
+            SetupWait::Loading => {
+                let since = *self.loading_since.get_or_insert(now);
+                if now.duration_since(since) < load_limit {
+                    self.last_change = now;
+                    return false;
+                }
+            }
+            SetupWait::None => self.loading_since = None,
+        }
+        if acc > self.last_acc {
+            self.last_acc = acc;
+            self.last_change = now;
+            self.armed = true;
+            return false;
+        }
+        self.armed && now.duration_since(self.last_change) >= stall
+    }
+}
+
+#[cfg(test)]
+mod stall_clock_tests {
+    use super::StallClock;
+    use keryx_miner::slm::SetupWait;
+    use std::time::{Duration, Instant};
+
+    const STALL: Duration = Duration::from_secs(600);
+    const LOAD: Duration = Duration::from_secs(7200);
+
+    fn at(t0: Instant, secs: u64) -> Instant {
+        t0 + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn a_start_without_a_share_is_never_stuck() {
+        let t0 = Instant::now();
+        let mut c = StallClock::new(t0);
+        assert!(!c.tick(at(t0, 10_000), 0, SetupWait::None, STALL, LOAD));
+    }
+
+    #[test]
+    fn a_standing_counter_is_stuck_after_the_limit() {
+        let t0 = Instant::now();
+        let mut c = StallClock::new(t0);
+        assert!(!c.tick(at(t0, 30), 5, SetupWait::None, STALL, LOAD));
+        assert!(!c.tick(at(t0, 600), 5, SetupWait::None, STALL, LOAD));
+        assert!(c.tick(at(t0, 630), 5, SetupWait::None, STALL, LOAD));
+    }
+
+    #[test]
+    fn a_model_change_at_a_gate_is_not_stuck_and_the_limit_starts_when_it_ends() {
+        let t0 = Instant::now();
+        let mut c = StallClock::new(t0);
+        assert!(!c.tick(at(t0, 30), 150, SetupWait::None, STALL, LOAD));
+        // 25 minutes of loading the new model, counter standing.
+        for s in (60..=1560).step_by(30) {
+            assert!(!c.tick(at(t0, s), 150, SetupWait::Loading, STALL, LOAD), "at {s} s");
+        }
+        // Loaded, mining again, but no share yet: the full limit from the end of the load.
+        assert!(!c.tick(at(t0, 1590), 150, SetupWait::None, STALL, LOAD));
+        assert!(!c.tick(at(t0, 2100), 150, SetupWait::None, STALL, LOAD));
+        assert!(c.tick(at(t0, 2160), 150, SetupWait::None, STALL, LOAD));
+        // A share in time clears it.
+        let mut c = StallClock::new(t0);
+        assert!(!c.tick(at(t0, 30), 150, SetupWait::None, STALL, LOAD));
+        assert!(!c.tick(at(t0, 1560), 150, SetupWait::Loading, STALL, LOAD));
+        assert!(!c.tick(at(t0, 1700), 151, SetupWait::None, STALL, LOAD));
+        assert!(!c.tick(at(t0, 2290), 151, SetupWait::None, STALL, LOAD));
+    }
+
+    #[test]
+    fn a_load_that_never_ends_is_stuck_after_its_own_limit() {
+        let t0 = Instant::now();
+        let mut c = StallClock::new(t0);
+        assert!(!c.tick(at(t0, 30), 1, SetupWait::None, STALL, LOAD));
+        assert!(!c.tick(at(t0, 60), 1, SetupWait::Loading, STALL, LOAD));
+        assert!(!c.tick(at(t0, 60 + 7170), 1, SetupWait::Loading, STALL, LOAD));
+        assert!(!c.tick(at(t0, 60 + 7200), 1, SetupWait::Loading, STALL, LOAD));
+        assert!(!c.tick(at(t0, 60 + 7200 + 540), 1, SetupWait::Loading, STALL, LOAD));
+        assert!(c.tick(at(t0, 60 + 7170 + 600), 1, SetupWait::Loading, STALL, LOAD));
+    }
+
+    #[test]
+    fn a_second_load_gets_its_own_limit() {
+        let t0 = Instant::now();
+        let mut c = StallClock::new(t0);
+        assert!(!c.tick(at(t0, 30), 1, SetupWait::None, STALL, LOAD));
+        assert!(!c.tick(at(t0, 60), 1, SetupWait::Loading, STALL, LOAD));
+        assert!(!c.tick(at(t0, 7000), 1, SetupWait::Loading, STALL, LOAD));
+        assert!(!c.tick(at(t0, 7030), 2, SetupWait::None, STALL, LOAD));
+        assert!(!c.tick(at(t0, 7060), 2, SetupWait::Loading, STALL, LOAD));
+        assert!(!c.tick(at(t0, 14_000), 2, SetupWait::Loading, STALL, LOAD));
+    }
+
+    #[test]
+    fn a_download_excuses_the_counter_for_as_long_as_it_runs() {
+        let t0 = Instant::now();
+        let mut c = StallClock::new(t0);
+        assert!(!c.tick(at(t0, 30), 1, SetupWait::None, STALL, LOAD));
+        assert!(!c.tick(at(t0, 50_000), 1, SetupWait::Downloading, STALL, LOAD));
+        assert!(!c.tick(at(t0, 50_570), 1, SetupWait::None, STALL, LOAD));
+        assert!(c.tick(at(t0, 50_600), 1, SetupWait::None, STALL, LOAD));
+    }
+}
+
 /// Restarts this miner into the H18 lineup (AMD/OpenCL at the gate). Never returns.
 #[cfg(feature = "pom-opencl")]
 fn restart_into_h18_lineup() -> ! {
@@ -2272,10 +2414,15 @@ async fn run() -> Result<(), Error> {
         // expected steady state, not a wedge. Left armed it would restart a perfectly healthy rig
         // every 10 minutes and interrupt the serving it exists to do.
         let stall_armed = !only_inference_mode;
+        // A lineup that is loading (a tier's model change at an era gate, on a slow disk or a
+        // network folder) may take this long before the load itself counts as stuck.
+        let load_limit_secs: u64 = std::env::var("KERYX_SETUP_STALL_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|&n| n >= 600)
+            .unwrap_or(7200);
         tokio::spawn(async move {
-            let mut last_acc: u64 = 0;
-            let mut last_change = Instant::now();
-            let mut armed = false;
+            let mut clock = StallClock::new(Instant::now());
             let mut tick = tokio::time::interval(Duration::from_secs(30));
             loop {
                 tick.tick().await;
@@ -2294,14 +2441,19 @@ async fn run() -> Result<(), Error> {
                 // prompt or opening can take longer than the stall limit (AMD cards feed a traced
                 // evaluation eight tokens at a time). The limit restarts when that work ends.
                 if keryx_miner::inference_coord::ai_work_active() {
-                    last_change = Instant::now();
+                    clock.work_seen(Instant::now());
                     continue;
                 }
-                if acc > last_acc {
-                    last_acc = acc;
-                    last_change = Instant::now();
-                    armed = true;
-                } else if armed && stall_armed && last_change.elapsed() >= Duration::from_secs(stall_secs) {
+                // A lineup being fetched or loaded (the model change of a tier at an era gate
+                // takes minutes to tens of minutes from a slow disk) is set-up, not a wedge.
+                let stuck = clock.tick(
+                    Instant::now(),
+                    acc,
+                    keryx_miner::slm::setup_wait(),
+                    Duration::from_secs(stall_secs),
+                    Duration::from_secs(load_limit_secs),
+                );
+                if stuck && stall_armed {
                     exit_with_reason(
                         75,
                         &format!(
