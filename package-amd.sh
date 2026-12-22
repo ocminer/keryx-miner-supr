@@ -54,7 +54,7 @@ chmod +x "$DEST/$NAME" "$DEST/run.sh"
 cat > "$DEST/RUN.txt" <<TXT
 keryx-miner-supr — AMD/OpenCL package (v${VERSION})
 
-H16: each selected AMD card mines and serves traced inference through its own
+Each selected AMD card mines and serves traced inference through its own
 bundled Vulkan engine. Only the serving card pauses for a request or audit and
 then resumes; other cards keep mining. Each card must pass its own self-test.
 RX 5600/5700 (RDNA1) uses an experimental compatibility path; physical RDNA1
@@ -70,7 +70,15 @@ Run:
       -a keryx:<your_address>.<worker> \\
       -s stratum+tcp://krx.suprnova.cc:4401 \\
       --very-light
-(--very-light pins H6 tier 0, Qwen3.5-9B; omit it for per-card AUTO tier selection.)
+(--very-light pins tier 0, Kev-4B; omit it for automatic tier selection. All cards
+of one AMD miner load the same model.)
+
+H19 "First Contact" (mainnet DAA 189,350,000, expected 2026-12-26 around 14:00 UTC):
+tiers 0 (--very-light) and 1 (--light) keep their models and are expected to mine
+through the gate. The tier-2 model changes at the gate and tier 2 on AMD is not
+qualified for H19 (not run on an AMD card): pin --light before the gate to stay on
+a tier that keeps its model. This package was not run on an AMD card under H19
+rules. Details: docs/H19.md in the source repository and README.md.
 
 Useful flags:
   --opencl-device 0,1     mine on specific GPU indices (default: all)
@@ -78,7 +86,7 @@ Useful flags:
                           capability-driven value per arch (gfx906 MI50 -> 2048,
                           gfx1102/RDNA3 -> 4096). Override only to tune.
   Each selected card requires its own working Vulkan inference route.
-  Mining-only and CPU-inference substitutes do not qualify an AMD H16 worker.
+  Mining-only and CPU-inference substitutes do not qualify an AMD worker.
 
 Historical pre-H15 PoM v4 pool measurements (tier-0 model): RX 7900 XTX gfx1100
 ~1.781 MH/s with its exact-tested one-state WMMA path; MI50 gfx906 ~0.521 MH/s
