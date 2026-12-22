@@ -8,10 +8,13 @@ ready-made HiveOS tarball.
 - **NVIDIA driver ≥ 570** for RTX 50 (sm_120) / H100 (sm_90). Older GPUs
   (RTX 30/20…) auto-fall-back to the bundled sm_86/sm_75 kernels and work on
   older drivers.
-- **Internet + enough disk for the selected H6 model.** keryx is *Optimistic Proof of Inference*:
+- **Internet + enough disk for the selected model.** keryx is *Optimistic Proof of Inference*:
   **no model = no mining.** On first start the miner auto-downloads the pinned GGUF
-  weights (`--very-light` = Qwen3.5-9B, roughly 6.5 GB) and won't submit shares until they are
-  ready. This is by design — the gate enforces "no inference, no mining".
+  weights of the card's tier and won't submit shares until they are
+  ready. This is by design — the gate enforces "no inference, no mining". Before a lineup change
+  (H19: mainnet DAA 189,350,000, expected 2026-12-26 around 14:00 UTC) the miner also downloads the
+  tier's next model, so the disk needs room for both until the gate. The models live in
+  `/hive/miners/custom/models` on the rig's local disk; keep them there.
 - A keryx wallet address (`keryx:…`).
 
 ## 2. Get the package URL
@@ -50,14 +53,23 @@ instead; the URL is passed to the miner unchanged. Apply the Flight Sheet to you
 ## 4. Extra config arguments — reference
 
 **Model tier** (heavier = more reward; each needs more VRAM + a bigger first-run download):
-- `--very-light` — Qwen3.5-9B (≥ 7 GB) · `--light` — GLM-4-9B (≥ 11 GB) ·
-  *(default)* Gemma-4-12B (≥ 15 GB) · `--high` — Qwen3.6-27B, Qwen3.8-27B from H14 (≥ 22 GB) ·
-  `--very-high` — Kimi-Linear-48B (≥ 28 GB).
+- `--very-light` (t0) — Kev-4B (≥ 7 GB) · `--light` (t1) — GLiDE-9B (≥ 11 GB) ·
+  `--tier t2` — Gemma-4-26B-A4B (≥ 15 GB) · `--high` (t3) — Inkling-2-Mini, Cerno-27B from H19 (≥ 22 GB) ·
+  `--very-high` (t4) — Qwen3.8-27B-TURBO, Inkling-2-Mini Q6_K from H19 (≥ 28 GB).
+- Larger cards: `--tier t5` (48 GB class, ≥ 44 GB), `--tier t6` (80 GB class, ≥ 76 GB),
+  `--tier t7` (96 GB class, ≥ 93 GB), `--tier t8` (141 GB class, ≥ 135 GB). **These numbers changed
+  in v0.19.0:** the 80 / 96 / 141 GB classes were t5 / t6 / t7 before. In the flight sheet write
+  these four as `--tier tN`, not as `--ultra` / `--very-ultra` / `--max` / `--very-max`: the HiveOS
+  launcher adds `--tier auto` when it finds none of `--very-light`, `--light`, `--high`,
+  `--very-high`, `--tier` or `--force-model`, and the miner refuses `--tier auto` together with
+  another tier flag.
+  Full table: [README, Model tiers](../README.md#model-tiers).
 - **`--tier auto`** — **per-card AUTO** (this is also the default with blank extra args): each GPU
   loads the heaviest model its own VRAM can hold, so a mixed rig gets a different model per card = max reward.
 - **`--force-model <csv>`** — force a model per card, in CUDA device order, e.g.
-  `--force-model very-high,light,default` → GPU0=Kimi-48B, GPU1=GLM-9B, GPU2=Gemma-12B. Unlisted cards fall
-  back to AUTO. Bypasses the VRAM-fit check (a card too small will OOM). Names: `very-light,light,default,high,very-high`.
+  `--force-model very-high,light,default` → GPU0=tier 4, GPU1=tier 1, GPU2=tier 2. Unlisted cards fall
+  back to AUTO. Bypasses the VRAM-fit check (a card too small will OOM). Names: `t0`..`t8` or
+  `very-light,light,default,high,very-high,ultra,very-ultra,max,very-max`.
 - ℹ️ **Blank extra args = `--tier auto`** (per-card best-fit — the launcher adds it for you). Pass a single
   tier flag (`--light`, `--very-high`, …) to instead pin **every** card to that one tier.
 - `--cpu-inference` — **deprecated emergency-only override** that forces OPoI inference onto the

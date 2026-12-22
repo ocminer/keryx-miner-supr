@@ -32,5 +32,6 @@ custom-miner package.
 - `units` is `hs` (hashes/sec); current PoM v4 rates are typically reported in MH/s.
 - `busid` is the CUDA device index (stable ordinal). `air` = `[accepted, invalid, rejected]`.
 - Temps/fans are read by the mmpos agent itself (not reported by the miner).
-- keryx is OPoI: it will not mine until the selected H6 GGUF is present and a GPU
-  inference route is proven. `--very-light` selects Qwen3.5-9B; expect a first-run delay.
+- keryx is OPoI: it will not mine until the model of the card's tier is present and a GPU
+  inference route is proven. `--very-light` selects tier 0 (Kev-4B); expect a first-run delay.
+  Tiers, models and the flag changes of v0.19.0: see the main README, "Model tiers".

@@ -1,3 +1,125 @@
+# Keryx Miner Supr v0.19.0 — H19 "First Contact" hard fork
+
+**Mandatory update before the H19 gate.** Matches
+[keryx-node v1.7.0](https://github.com/Keryx-Labs/keryx-node/releases/tag/v1.7.0-PoM)
+and upstream keryx-miner branch `first-contact` at
+[fbf7ff5b](https://github.com/Keryx-Labs/keryx-miner/commit/fbf7ff5b).
+Mainnet gate: DAA **189,350,000**, expected Saturday 2026-12-26 around 14:00
+UTC. Testnet gate: DAA **3,000**; the testnet H18 gate is now DAA 1, as
+upstream. From the gate v0.18.5 and older produce invalid work on every tier,
+and pools may refuse them.
+
+- Nine tiers from the gate, one model per tier:
+
+  | Tier | Flag | Model from H19 | VRAM class |
+  |---|---|---|---:|
+  | t0 | `--very-light` | Kev-4B (Q8_0), decision model, unchanged | 8 GB |
+  | t1 | `--light` | GLiDE-9B (Q8_0), decision model, unchanged | 12 GB |
+  | t2 | `--tier t2` | Gemma-4-26B-A4B (IQ3_M), new quantisation | 16 GB |
+  | t3 | `--high` | Cerno-27B (Q4_K_M), decision model, new | 24 GB |
+  | t4 | `--very-high` | Inkling-2-Mini (Q6_K), new | 32 GB |
+  | t5 | `--ultra` | Qwen4-35B-A3B (Q8_0) and a 21.8 GB table file, new | 48 GB |
+  | t6 | `--very-ultra` | Ling-3.2-air (IQ4_XS), was t5 | 80 GB |
+  | t7 | `--max` | GLM-5.3-Flash (IQ2_XXS), was t6 | 96 GB |
+  | t8 | `--very-max` | DeepSeek-V4.1-Flash-1214 (IQ2_XXS) and a table file, new | 141 GB |
+
+  `--tier auto|t0..t8` and per-card `--force-model t0,…` accept t0..t8 and the
+  new name `very-max`.
+- **The flags of the three largest card classes moved**, and the new names
+  apply as soon as v0.19.0 is installed. A 48 GB class is new as t5 /
+  `--ultra`. The 80 GB class is now `--very-ultra` (t6), the 96 GB class
+  `--max` (t7), the 141 GB class `--very-max` (t8). A rig that keeps its old
+  flag mines the class below its own: `--ultra` on an 80 GB card loads the
+  tier-4 model after the update and Qwen4-35B-A3B at the gate. Rigs on
+  automatic selection need no change. Until the gate the 48 GB class mines
+  the tier-4 model and the larger classes their H18 model.
+- Every tier holds a context of 65,536 tokens from the gate (32,768 before).
+  The context pad changes on tiers 0 to 5, also where the model stays. H19
+  pads, mirror of the node: 2106 / 1342 / 1394 / 6686 / 7502 / 4192 / 11488 / 2848 /
+  9216 MiB for t0..t8.
+- Automatic switch: before the gate the miner mines and serves the H18 lineup
+  as v0.18.5 and downloads its tier's H19 model in the background. Every job
+  is mined by its own DAA. At the gate each NVIDIA card changes model in the
+  running process (old model unloaded, new model read from disk and loaded,
+  self-test, new context pad). Measured time without blocks on our test cards:
+  89 s on tier 2, 110 s on tier 3, 140 s on tier 4, 237 s on tier 5. Tiers 0
+  and 1 keep their model and mine through. A start after the expected gate
+  time stages the H19 lineup directly.
+- Models on disk: both models of a tier are kept until the gate, so the disk
+  needs room for both. The new files are about 12 GB (t2), 16 GB (t3), 23 GB
+  (t4) and 38.2 GB plus the 21.8 GB table (t5). Rigs with a shared, read-only
+  or offline model directory must have the H19 model placed there.
+- **Keep the model directory on a local disk.** The model change at the gate
+  reads the whole new file. From a network folder, on a host with less RAM
+  than the file is large, it takes far longer: one of our test hosts with
+  31 GB of RAM did not finish loading the 23 GB tier-4 model from a network
+  folder within an hour.
+- Fixed: a miner whose model change at a gate took longer than 10 minutes was
+  ended by its own no-share supervisor in the middle of the load (exit code
+  75) and started the load again after the restart. A lineup that is being
+  downloaded or loaded no longer counts as a stuck miner. New
+  `KERYX_SETUP_STALL_SECS` (default 7200) is the time after which a load
+  itself counts as stuck; `KERYX_STALL_RESTART_SECS` (default 600) is
+  unchanged.
+- Decision models: t0, t1 and now t3 answer on-chain decision requests. A
+  decision request is always answered; a prompt too long for the context is
+  fitted to it. t2 and t4..t8 serve chat.
+- H19 request rules as upstream: prompts that arrive split over several
+  messages, answers after the chain's draw, compressed answers within the H19
+  size limit, windows and prices by token counts and acceptance DAA, strikes
+  per tier, one replay per audit opening on NVIDIA cards.
+- Pool mode: shares wait in their own send queue, so the reply to a probe or
+  request, results, openings and declarations leave before queued shares. H19
+  proofs are 300 to 500 kB per share; on a slow uplink a queue of them delayed
+  those replies. The last 128 jobs are kept; the record of an answer is
+  uploaded after the pool's verdict.
+- Solo mode: answers, openings and declarations are sent before queued
+  blocks, a full send queue no longer blocks, and a dead stream to the node is
+  noticed. A found block without a verdict stops counting as pending after
+  30 s. A restored response that lies behind what the node still keeps is
+  given up after three failed attempts. Solo mode also logs the holder-reward
+  standing of the payout address, read every 15 minutes from the public API
+  of Keryx Labs (upstream feature).
+- Engine: the in-process llama.cpp engine of the NVIDIA line moved from tag
+  b12835 to b13263 with the upstream trace patch series
+  (`tools/keryx-llama/patches` 0001–0023) plus this fork's DP4A K-quant patch
+  (0024); engine ABI 6. Install the engine library of this release beside the
+  miner. Traces kept by v0.18.x are not reused: on a pool, upgrade a rig when
+  no audit of its earlier answers is outstanding.
+- New switches: `KERYX_H19_STAGE=pre|post` forces the lineup staged at start.
+  `KERYX_H19_ACTIVATION_DAA` is for isolated staging networks only; never set
+  it on mainnet.
+
+Platform status:
+
+- Linux NVIDIA, modern line: H19 supported; tiers 0 to 5 were run on cards.
+- Linux NVIDIA, legacy line: built from the same source with the new engine;
+  not run on a Pascal or Volta card under H19 rules.
+- Windows NVIDIA: built and tested by CI from the same source; H19 was not run
+  on Windows hardware.
+- AMD (Vulkan/OpenCL line): built and host-tested, **not run on an AMD card
+  under H19 rules**. The AMD engine is the one of v0.18.5. t0 and t1 keep
+  their models and are expected to mine through the gate. **t2 is not
+  qualified:** its model file changes at the gate, the miner restarts itself
+  to load it, and traced inference with the new file was not run on any AMD
+  card. Pin AMD cards to `--light` (t1) before the gate to stay on a tier
+  that keeps its model.
+- macOS: no H19 mining, as before for H15, H16 and H18.
+
+Tested on an RTX 3070 (tier 0) and a CMP 170HX (tiers 1 to 5) on test chains
+run by keryx-node v1.7.0 with the testnet gate. These are functional checks,
+not speed measurements and not mainnet H19 results: pool mode on tiers 0 to 5
+(shares, requests, audit openings); solo mode with a request and its audit on
+tiers 0, 2, 3 and 5; the gate crossed in the running process on tiers 0, 2, 3,
+4 and 5 on a chain with the real proof rules, where the node checked every
+block before and after the gate (tier 4: 297 blocks, tier 5: 368 blocks, no
+validation failure). Tiers 6 to 8 were not run; no card of that size was
+available.
+
+Host tests in the NVIDIA configuration: 205 library, 174 binary and 1
+integration test pass. No hashrate change is claimed.
+Details: [docs/H19.md](docs/H19.md).
+
 # Keryx Miner Supr v0.18.5 — audit openings on pools that send the whole previous opening
 
 **Needed for mining on NODVEXA; recommended for every rig.**

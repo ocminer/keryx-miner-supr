@@ -2,6 +2,24 @@
 
 Suprnova fork of the [keryx-labs/keryx-miner](https://github.com/keryx-labs/keryx-miner) GPU miner.
 
+**v0.19.0 H19 "First Contact" upgrade:** compatible with keryx-node **v1.7.0**; mandatory before
+mainnet DAA **189,350,000** (expected Saturday 2026-12-26 around 14:00 UTC; testnet: **3,000**).
+From the gate v0.18.5 and older produce invalid work on every tier. There are nine tiers from the
+gate: t0 Kev-4B and t1 GLiDE-9B keep their models, t2 is Gemma-4-26B-A4B in a new quantisation
+(IQ3_M), t3 is the new decision model Cerno-27B, t4 Inkling-2-Mini (Q6_K), t5 the new 48 GB class
+with Qwen4-35B-A3B, t6 Ling-3.2-air, t7 GLM-5.3-Flash, t8 DeepSeek-V4.1-Flash-1214. **The flags of
+the three largest card classes moved:** the 80 GB class is now `--very-ultra` (t6), the 96 GB class
+`--max` (t7), the 141 GB class `--very-max` (t8); `--ultra` (t5) is the new 48 GB class. Rigs that
+pin one of these flags must change it when they install v0.19.0; rigs on automatic selection need
+no change. Until the gate the miner mines the H18 lineup and downloads its tier's H19 model in the
+background; at the gate each NVIDIA card changes model in the running process (89 to 237 s without
+shares on tiers 2 to 5 in our runs; tiers 0 and 1 mine through). Keep the model directory on a
+local disk: the change reads the whole new model file. Tested on cards on tiers 0 to 5 (pool mode
+on all six, solo requests on four of them); tiers 6 to 8, AMD cards under H19 rules, Windows and
+macOS hardware and the legacy line on Pascal / Volta cards were not run. AMD: t0 and t1 are expected to mine through the gate,
+t2 is not qualified.
+[H19 lineup, flag changes, switch and validation details](docs/H19.md).
+
 **v0.18.5:** audit openings and qualification work on pools that send the whole previous
 opening with an attention phase (NODVEXA). **v0.18.4:** a pool request that arrives while an audit opening is being replayed is answered
 at once instead of being refused as busy (the opening is rebuilt afterwards), and the NVIDIA modern
@@ -300,6 +318,14 @@ the mining backend on cards that do not host inference; the OpenCL-only path doe
 H15 context-pad jobs. RDNA1 (RX 5600/5700) remains excluded from Vulkan mining because of a
 known buffer-address driver hang. These cards are not qualified for H15 mining by this release.
 
+**AMD and H19.** v0.19.0 was built and host-tested for AMD and was not run on an AMD card under
+H19 rules; the AMD engine is the one of v0.18.5. t0 (Kev-4B) and t1 (GLiDE-9B) keep their models
+and are expected to mine through the H19 gate (mainnet DAA 189,350,000) without a restart. The t2
+model file changes at the gate: the miner restarts itself and loads the new file as at the H18
+gate, but traced inference with that file was not run on any AMD card, so **t2 on AMD is not
+qualified for H19**. Pin AMD cards to `--light` (t1) before the gate to stay on a tier that keeps
+its model. t3 and above are not served on AMD, as before. See [docs/H19.md](docs/H19.md#amd).
+
 **AMD and H18.** AMD cards mine the H18 tiers t0 (Kev-4B, 8 GB class), t1 (GLiDE-9B, 12 GB
 class) and, from v0.18.2, t2 (Gemma-4-26B-A4B, 24 GB cards) and answer their requests and audits. The
 H18 models of t3 and above are not served on AMD yet: a card on such a tier (pinned, forced or
@@ -321,7 +347,7 @@ byte-exact (host↔GPU lockstep + H10 seed tests pass), pool shares are accepted
 against keryxd v1.5.7 produced blocks the node accepted. Measured ~0.457 MH/s at ~249 W on the
 tier-0 model. An 11 GB 1080 Ti fits tier 0 (`qwen3.5-9b`, 8 GB) with room for the walk; it cannot
 hold the larger tiers, so pin it with `--tier very-light` if auto-select picks something too big.
-From the H18 gate tier 0 is Kev-4B (8 GB class); H18 was not run on a 1080 Ti.
+From the H18 gate tier 0 is Kev-4B (8 GB class); neither H18 nor H19 was run on a 1080 Ti.
 P100 (sm_60) is NOT supported — the walk needs `__dp4a` (sm_61+).
 
 ## Run
@@ -366,7 +392,8 @@ until every card is set up. Slow installs and concurrent self-tests defer withou
 model, demoting its tier, or moving inference to another card. A real load/generation failure still
 requires recovery before the model can be advertised.
 
-The Kimi-48B GGUF (tier 4 before H18) is about 28 GiB. A host with less RAM may stream it successfully but will have
+The Kimi-48B GGUF (tier 4 before H18) is about 28 GiB; the H19 tier-4 file is about 23 GB and the
+tier-5 model is 38.2 GB plus a 21.8 GB table file. A host with less RAM may stream it successfully but will have
 slower cold starts and reloads because the file cannot stay cached. Avoid `--resident-tree` on such
 hosts; it adds a much larger RAM requirement. The 30-second CUDA walk-drain guard is a GPU safety
 limit, not a model-loading deadline: an installer that already owns the card now returns busy
@@ -520,38 +547,50 @@ was initialised and never printed.)*
 Heavier tiers earn more (higher tier-reward + higher OPoI inference-reward floor), so each card should
 run the heaviest model its VRAM can hold. The tiers (lightest → heaviest):
 
-The lineup changes at the **H18 gate** (mainnet DAA 171,205,000, expected Saturday 2026-12-05
+The lineup changes at the **H19 gate** (mainnet DAA 189,350,000, expected Saturday 2026-12-26
 around 14:00 UTC). Each job is mined with the lineup of its own DAA:
 
-| Tier | Tier flag      | Model before H18        | Model from H18                 | VRAM class from H18 | Auto-select floor |
-|------|----------------|-------------------------|--------------------------------|---------------------|-------------------|
-| t0   | `--very-light` | Qwen3.5-9B-abliterated  | Kev-4B (Q8_0)                  | 8 GB                | ≥ 7 GB            |
-| t1   | `--light`      | GLM-4-9B-0414           | GLiDE-9B (Q8_0)                | 12 GB               | ≥ 11 GB           |
-| t2   | `--tier t2`    | Gemma-4-12B-abliterated | Gemma-4-26B-A4B (IQ4_XS)       | 16 GB               | ≥ 15 GB           |
-| t3   | `--high`       | Qwen3.8-27B             | Inkling-2-Mini (Q5_K)          | 24 GB               | ≥ 22 GB           |
-| t4   | `--very-high`  | Kimi-Linear-48B         | Qwen3.8-27B-TURBO (Q8_0)       | 32 GB               | ≥ 28 GB           |
-| t5   | `--ultra`      | none                    | Ling-3.2-air (IQ4_XS)          | 80 GB               | ≥ 76 GB           |
-| t6   | `--very-ultra` | none                    | GLM-5.3-Flash (IQ2_XXS)        | 96 GB               | ≥ 93 GB           |
-| t7   | `--max`        | none                    | DeepSeek-V4.1-Flash (IQ2_XXS)  | 141 GB              | ≥ 135 GB          |
+| Tier | Tier flag      | Model until the gate (H18 lineup) | Model from H19                     | VRAM class | Auto-select floor |
+|------|----------------|-----------------------------------|------------------------------------|------------|-------------------|
+| t0   | `--very-light` | Kev-4B (Q8_0)                     | Kev-4B (Q8_0), unchanged           | 8 GB       | ≥ 7 GB            |
+| t1   | `--light`      | GLiDE-9B (Q8_0)                   | GLiDE-9B (Q8_0), unchanged         | 12 GB      | ≥ 11 GB           |
+| t2   | `--tier t2`    | Gemma-4-26B-A4B (IQ4_XS)          | Gemma-4-26B-A4B (IQ3_M)            | 16 GB      | ≥ 15 GB           |
+| t3   | `--high`       | Inkling-2-Mini (Q5_K)             | Cerno-27B (Q4_K_M)                 | 24 GB      | ≥ 22 GB           |
+| t4   | `--very-high`  | Qwen3.8-27B-TURBO (Q8_0)          | Inkling-2-Mini (Q6_K)              | 32 GB      | ≥ 28 GB           |
+| t5   | `--ultra`      | the tier-4 model                  | Qwen4-35B-A3B (Q8_0) + table file  | 48 GB      | ≥ 44 GB           |
+| t6   | `--very-ultra` | Ling-3.2-air (IQ4_XS)             | Ling-3.2-air (IQ4_XS), unchanged   | 80 GB      | ≥ 76 GB           |
+| t7   | `--max`        | GLM-5.3-Flash (IQ2_XXS)           | GLM-5.3-Flash (IQ2_XXS), unchanged | 96 GB      | ≥ 93 GB           |
+| t8   | `--very-max`   | DeepSeek-V4.1-Flash (IQ2_XXS)     | DeepSeek-V4.1-Flash-1214 (IQ2_XXS) + table file | 141 GB | ≥ 135 GB |
 
-Tiers 5–7 carry a model from the H18 gate only. From the gate, tiers 0 and 1 are decision models:
-they answer on-chain decision requests (one score per offered option) instead of generating text.
-Tiers 2–7 serve chat. In the validation runs tier 4 used about 31.4 GB of VRAM, so nothing else
-fits on a 32 GB card running it.
+**Changed in v0.19.0:** `--ultra` / `t5` is a new 48 GB class. The 80 GB class moved from `--ultra`
+to `--very-ultra` (t6), the 96 GB class from `--very-ultra` to `--max` (t7), the 141 GB class from
+`--max` to `--very-max` (t8). The new names apply as soon as v0.19.0 is installed, also before the
+gate. A rig that keeps an old flag mines the class below its own: `--ultra` on an 80 GB card loads
+the tier-4 model after the update and Qwen4-35B-A3B at the gate. Automatic selection is not
+affected.
 
-Before the gate the miner downloads its tier's H18 model in the background and pre-builds its
-possession tree, so both models of the tier are on disk until the gate. This needs a writable model
-directory and network access; a shared, read-only or offline model directory must have the H18
-model placed there before the gate. NVIDIA cards switch over in place at the gate. AMD cards restart
-the miner at the gate and load their H18 model (t0, t1 or t2) from the same directory.
-Details: [docs/H18.md](docs/H18.md).
+Tiers 0, 1 and, from H19, 3 are decision models: they answer on-chain decision requests (one score
+per offered option) instead of generating text. Tiers 2 and 4–8 serve chat. From the gate every
+tier holds a context of 65,536 tokens. In the validation runs tier 5 used about 41 GB of VRAM.
 
-The tier flags are stable, but retired models are no longer mineable. The current models carry
+Before the gate the miner downloads its tier's H19 model in the background and pre-builds its
+possession tree, so both models of the tier are on disk until the gate: plan the disk space for
+both (new files: about 12 GB for t2, 16 GB for t3, 23 GB for t4, 38.2 GB plus a 21.8 GB table file
+for t5). This needs a writable model directory and network access; a shared, read-only or offline
+model directory must have the H19 model placed there before the gate. NVIDIA cards change model in
+the running process at the gate; that reads the whole new file, so keep the model directory on a
+local disk (from a network folder, on a host with less RAM than the file is large, the change can
+take more than an hour instead of two to four minutes). AMD cards on t2 restart the miner at the
+gate; see the AMD notes above.
+Details: [docs/H19.md](docs/H19.md). The previous lineup change is described in
+[docs/H18.md](docs/H18.md).
+
+The tier flags of t0 to t4 are stable, but retired models are no longer mineable. The current models carry
 a GGUF-embedded tokenizer, so only `model.gguf` is downloaded. Normal OPoI inference is GPU-only;
 the CPU route is a deprecated, explicit emergency fallback and is planned for removal.
 
-You can also pin one with `--tier <auto|t0..t7>`; the tier names (`very-light`, `light`, `default`,
-`high`, `very-high`, `ultra`, `very-ultra`, `max`) are accepted as well. Tier 2 has no flag of its
+You can also pin one with `--tier <auto|t0..t8>`; the tier names (`very-light`, `light`, `default`,
+`high`, `very-high`, `ultra`, `very-ultra`, `max`, `very-max`) are accepted as well. Tier 2 has no flag of its
 own: use `--tier t2`.
 
 ### Model directory (`--model-dir`)
@@ -595,8 +634,8 @@ The directory is created if it does not exist, and an `--escrow-key-file` / `--e
 
 With **no tier flag**, the miner runs in **AUTO** mode. The CUDA build queries each GPU's VRAM
 independently and loads the heaviest tier that fits that card. In a mixed NVIDIA rig, for example,
-a 5090 can load tier 4 (Kimi-Linear-48B; Qwen3.8-27B-TURBO from H18) while 8 GB 3070s load tier 0
-(Qwen3.5-9B; Kev-4B from H18) in the same process. The OpenCL
+a 5090 can load tier 4 (Qwen3.8-27B-TURBO; Inkling-2-Mini Q6_K from H19) while 8 GB 3070s load tier 0
+(Kev-4B) in the same process. The OpenCL
 build currently selects one process-wide tier from its primary selected card; split unlike AMD
 cards into separately device-scoped processes when they need different tiers. A single tier flag
 (`--very-high`, `--tier high`, …) pins every card in the process to that tier.
@@ -613,15 +652,15 @@ device order**:
 # the same assignment by tier number
 --force-model t4,t1,t2,t3
 
-# force every card to the light tier (GLM-4-9B; GLiDE-9B from H18)
+# force every card to the light tier (GLiDE-9B)
 --force-model light,light,light,light
 
 # pin only GPU0; every other card falls back to AUTO best-fit
 --force-model very-high
 ```
 
-Entries are `t0`..`t7` or the tier names (`very-light`, `light`, `default`, `high`, `very-high`,
-`ultra`, `very-ultra`, `max`).
+Entries are `t0`..`t8` or the tier names (`very-light`, `light`, `default`, `high`, `very-high`,
+`ultra`, `very-ultra`, `max`, `very-max`).
 `--force-model`:
 - is **positional** — entry *N* applies to CUDA device *N*;
 - **auto-fills** any cards beyond the list with normal per-card AUTO best-fit;
@@ -661,6 +700,10 @@ At startup the miner logs which mode is active: `PoM resident tree: ON` or `PoM 
 | `KERYX_POM_BACKEND` | auto | AMD mining workers: `opencl` or `vulkan`. Auto selects Vulkan on gfx906 and RDNA2/3/4. H15 requires Vulkan; the inference card's sharing policy remains separate. RDNA1 is excluded. |
 | `KERYX_H18_STAGE=pre\|post` | auto | Forces the lineup staged at start: `pre` the current lineup, `post` the H18 lineup. Jobs are still mined by their own DAA. See [docs/H18.md](docs/H18.md). |
 | `KERYX_H18_ACTIVATION_DAA` | unset | H18 gate override for isolated staging networks only. Never set it on mainnet. |
+| `KERYX_H19_STAGE=pre\|post` | auto | Forces the lineup staged at start: `pre` the H18 lineup, `post` the H19 lineup. Jobs are still mined by their own DAA. See [docs/H19.md](docs/H19.md). |
+| `KERYX_H19_ACTIVATION_DAA` | unset | H19 gate override for isolated staging networks only. Never set it on mainnet. |
+| `KERYX_STALL_RESTART_SECS` | `600` | Seconds without an accepted share after which a mining miner exits with code 75 so that its launcher restarts it (minimum 60). Not active with `--only-inference`. A lineup that is being downloaded or loaded does not count. |
+| `KERYX_SETUP_STALL_SECS` | `7200` | How long a lineup may be loading (for example the model change at a gate from a slow disk) before the load itself counts as stuck (minimum 600). New in v0.19.0. |
 | `KERYX_NOTIFY_ZSTD=0` | on | Do not ask pools for zstd-compressed job headers (same as `--no-notify-zstd`). |
 | `KERYX_PROOF_ZSTD=0` | on | Never submit zstd-compressed proofs (same as `--no-proof-zstd`); base64 or hex is used instead. |
 | `KERYX_RESIDENT_TREE=1` | off | Back-compat equivalent of `--resident-tree` (the CLI flag is preferred; `--no-resident-tree` overrides it). |
