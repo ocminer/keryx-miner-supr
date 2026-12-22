@@ -1123,7 +1123,7 @@ pub fn pom_models_all_eras(tier: Tier) -> Vec<&'static ModelSpec> {
             out.push(s);
         }
     };
-    if !stage_post_h14() {
+    if h14_model_wanted(stage_post_h14(), stage_post_h18(), stage_post_h19()) {
         // Pre-gate staging: the post-gate model must already be on disk at the crossing.
         push(tier.pom_spec_at(crate::pom::private_inference_activation_daa()));
     } else if !crate::pom::is_h14_activation_overridden()
@@ -1152,6 +1152,15 @@ pub fn pom_models_all_eras(tier: Tier) -> Vec<&'static ModelSpec> {
         }
     }
     out
+}
+
+/// Whether the model of the H14 gate is staged next to the staged lineup: only while that lineup
+/// is itself older than H14. With a later lineup staged the H14 gate lies behind it, and on a
+/// testnet table (H14 and H18 both at DAA 1, so H14 never counts as passed by the clock) the
+/// "model at the H14 gate" is the tier's H18 model: with `KERYX_H19_STAGE=post` that retired
+/// model was fetched and its possession tree built next to the H19 one.
+fn h14_model_wanted(post_h14: bool, post_h18: bool, post_h19: bool) -> bool {
+    !post_h14 && !post_h18 && !post_h19
 }
 
 /// Pinned PoM possession anchors `(R_T, N chunks)` — mirror of the node's `POM_TIERS_H6` and
@@ -1827,6 +1836,17 @@ mod tests {
         assert!(!stage_post_h19_at(eta + 10, None, false));
         assert!(stage_post_h19_at(eta - 1_000_000, Some("post"), false));
         assert!(!stage_post_h19_at(eta + 1_000_000, Some(" PRE "), true));
+    }
+
+    /// The H14 model is an extra only under a staged pre-H14 lineup, never under a later one.
+    #[test]
+    fn h14_extra_only_under_a_pre_h14_lineup() {
+        assert!(h14_model_wanted(false, false, false));
+        assert!(!h14_model_wanted(true, false, false));
+        // Testnet table: H14 never passes by the clock, H18 is staged from the first block.
+        assert!(!h14_model_wanted(false, true, false));
+        assert!(!h14_model_wanted(false, true, true));
+        assert!(!h14_model_wanted(false, false, true));
     }
 
     /// What a tier keeps on disk around the H19 gate: its H18 model and its H19 model before the
