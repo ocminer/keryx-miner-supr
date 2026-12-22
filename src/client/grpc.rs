@@ -2474,6 +2474,14 @@ const TRACE_UNDRAWN_LIMIT_DAA: u64 = 72_000;
 const CHAIN_RESTORE_INFLIGHT: usize = 8;
 const CHAIN_RESTORE_RETRY_BASE: std::time::Duration = std::time::Duration::from_secs(5);
 const CHAIN_RESTORE_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+/// Failed rebuilds from one block before a response the node no longer awaits is given up.
+const CHAIN_RESTORE_GIVE_UP_AFTER: u32 = 3;
+
+/// Whether a chain rebuild error says that the node will not serve the start block again: it lies
+/// behind the node's retention root (pruned). Text of keryx-node 1.7.0.
+fn chain_restore_error_is_final(error: &str) -> bool {
+    error.contains("does not have retention root on its chain")
+}
 const REPLAY_RETRY_BASE: std::time::Duration = std::time::Duration::from_secs(30);
 const REPLAY_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(600);
 /// Node version that answers `GetAwaitedOpenings`.
@@ -3403,9 +3411,54 @@ impl KeryxdHandler {
     fn on_chain_restore_failed(&mut self, start: String, error: &str) {
         let failures = self.chain_restore_failures.entry(start.clone()).or_insert(0);
         *failures += 1;
-        let delay = CHAIN_RESTORE_RETRY_BASE.saturating_mul(1 << (*failures - 1).min(4)).min(CHAIN_RESTORE_RETRY_MAX);
-        warn!("Trace: chain rebuild from block {} failed: {} — retrying in {} s", start, error, delay.as_secs());
+        let failures = *failures;
+        if failures >= CHAIN_RESTORE_GIVE_UP_AFTER && chain_restore_error_is_final(error) && self.give_up_unawaited_restore(&start) {
+            return;
+        }
+        let delay = CHAIN_RESTORE_RETRY_BASE.saturating_mul(1 << (failures - 1).min(4)).min(CHAIN_RESTORE_RETRY_MAX);
+        // A block the node no longer serves fails at every retry: one WARN, then one in ten.
+        if failures == 1 || failures % 10 == 0 {
+            warn!("Trace: chain rebuild from block {} failed: {} — retrying in {} s (failure {})", start, error, delay.as_secs(), failures);
+        } else {
+            log::debug!("Trace: chain rebuild from block {} failed: {} — retrying in {} s (failure {})", start, error, delay.as_secs(), failures);
+        }
         self.chain_restore_retry.push((std::time::Instant::now() + delay, start));
+    }
+
+    /// Gives up the restored responses whose draw can only be rebuilt from `start`, a block the
+    /// node no longer serves, once the node has said that it awaits no opening of any of them.
+    /// True when they were dropped. Upstream asks again for as long as such a response is kept:
+    /// 72,000 DAA past its submission, counted by the chain's DAA, so after a long stop it ends at
+    /// the first prune and on a chain that was started again below that DAA it never ended.
+    fn give_up_unawaited_restore(&mut self, start: &str) -> bool {
+        // An attention phase accepted in that block belongs to a drawn response: left to its window.
+        if self.pending_traces.values().any(|p| p.attn.as_ref().is_some_and(|a| a.accepted.iter().flatten().any(|h| h == start))) {
+            return false;
+        }
+        let txids: Vec<String> = self
+            .pending_traces
+            .iter()
+            .filter(|(_, p)| p.draw.is_none() && p.accepted_hash.as_deref() == Some(start))
+            .map(|(txid, _)| txid.clone())
+            .collect();
+        let unawaited = |txid: &String| self.pending_traces.get(txid).is_some_and(|p| p.node_awaits == Some(false));
+        if txids.is_empty() || !txids.iter().all(unawaited) {
+            return false;
+        }
+        for txid in &txids {
+            self.pending_traces.remove(txid);
+            self.opening_inflight.retain(|_, o| o.response_txid != *txid);
+            self.trace_store.remove(txid);
+        }
+        self.chain_restore_failures.remove(start);
+        self.chain_restore_continuations.remove(start);
+        info!(
+            "Trace: {} restored response(s) dropped ({}) — block {} is behind the node's retention root (pruned) and the node awaits no opening of them",
+            txids.len(),
+            txids.join(", "),
+            start
+        );
+        true
     }
 
     /// Sends the traced responses whose trace is now on disk.
@@ -4620,6 +4673,14 @@ mod grpc_tests {
 mod private_inference_tests {
     use super::{decode_private_prompt, KeryxdHandler, PrivateRequest, COMPRESSED_PROMPT_MAGIC, MAX_DECOMPRESSED_PROMPT_LEN};
     use keryx_inference::{escrow_pubkey_of, open_response, seal_request, AiRequestPayload};
+
+    /// Only the node's "behind the retention root" answer ends a chain rebuild for good.
+    #[test]
+    fn only_a_pruned_start_block_ends_a_chain_rebuild() {
+        assert!(super::chain_restore_error_is_final("the queried hash does not have retention root on its chain"));
+        assert!(!super::chain_restore_error_is_final("cannot find header 6ebd287d"));
+        assert!(!super::chain_restore_error_is_final("node is not synced"));
+    }
 
     /// Upstream first-contact: an answer travels deflated behind the prompt marker, and one too
     /// short to gain stays plain.
