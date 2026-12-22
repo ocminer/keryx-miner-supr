@@ -53,23 +53,68 @@ const UNDRAWN_QUEUE_FACTOR: usize = 4;
 /// (upstream first-contact a400dcd).
 const REORG_RESPONSE_RESEND_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
 use async_trait::async_trait;
-use futures_util::StreamExt;
 use log::{error, info, warn};
 use rand::{thread_rng, RngCore};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{
     mpsc::{self, error::SendError, Sender},
     oneshot,
 };
 use tokio::task::JoinHandle;
-use tokio_stream::wrappers::ReceiverStream;
-use tokio_util::sync::{PollSendError, PollSender};
 use tonic::{transport::{Channel as TonicChannel, Endpoint}, Streaming};
 
 static EXTRA_DATA: &str = concat!(env!("CARGO_PKG_VERSION"), "/", env!("PACKAGE_COMPILE_TIME"));
-type BlockHandle = JoinHandle<Result<(), PollSendError<KaspadMessage>>>;
+type BlockHandle = JoinHandle<()>;
+
+/// Messages of the service lane waiting for the node (templates, draw checks, answers, openings,
+/// claims). They are small; a queue this long means the node stopped taking requests.
+const SERVICE_LANE_CAPACITY: usize = 1024;
+/// Messages of the bulk lane waiting for the node (found blocks and block fetches).
+const BULK_LANE_CAPACITY: usize = 4096;
+/// Found blocks sent to the node whose verdict is still out. A block found while this many are
+/// being checked is not sent: the node checks one block of this connection at a time (measured on
+/// a test chain of minimal difficulty: about one 300 KB PoM block per second), and everything
+/// else on the connection waits behind them. At real difficulty the count is 0 or 1.
+const MAX_BLOCK_SUBMITS_IN_FLIGHT: usize = 2;
+/// A request the outbound queue does not take within this time means the connection is stuck.
+const OUTBOUND_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Seconds without any message from the node before a template is asked for as a probe.
+const STREAM_PROBE_AFTER_SECS: u64 = 5;
+/// A template request without an answer blocks the next one for this long.
+const TEMPLATE_REQUEST_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Seconds without any message from the node before the connection counts as dead.
+const STREAM_SILENT_LIMIT_SECS: u64 = 20;
+
+/// Outbound side of the node stream: two lanes merged by priority. Before this there was one
+/// queue of 1,024 messages for everything; on a connection where the node could not keep up with
+/// the found blocks, a draw check or an AiResponse waited behind them for tens of seconds (an
+/// answer window of a decision request is about 18 s), and once the queue was full the read loop
+/// blocked in `send` and the connection deadlocked without an error.
+struct OutboundLanes {
+    service: mpsc::Receiver<KaspadMessage>,
+    bulk: mpsc::Receiver<KaspadMessage>,
+}
+
+impl futures_util::Stream for OutboundLanes {
+    type Item = KaspadMessage;
+
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<KaspadMessage>> {
+        use std::task::Poll;
+        match self.service.poll_recv(cx) {
+            Poll::Ready(Some(m)) => return Poll::Ready(Some(m)),
+            // The handler is gone: the stream ends with it.
+            Poll::Ready(None) => return Poll::Ready(None),
+            Poll::Pending => {}
+        }
+        match self.bulk.poll_recv(cx) {
+            Poll::Ready(Some(m)) => Poll::Ready(Some(m)),
+            // No bulk sender left while the service lane lives: wait on the service lane.
+            Poll::Ready(None) | Poll::Pending => Poll::Pending,
+        }
+    }
+}
 
 /// Private-inference state of a queued request (H14); `None` for a plaintext request.
 #[derive(Clone, PartialEq, Eq)]
@@ -370,7 +415,26 @@ impl ChallengeInference {
 #[allow(dead_code)]
 pub struct KeryxdHandler {
     client: RpcClient<TonicChannel>,
+    /// Service lane to the node (see `OutboundLanes`).
     pub send_channel: Sender<KaspadMessage>,
+    /// Bulk lane to the node: block fetches (found blocks enter it through `block_channel`).
+    bulk_channel: Sender<KaspadMessage>,
+    /// Found blocks sent whose verdict is still out (see `MAX_BLOCK_SUBMITS_IN_FLIGHT`).
+    blocks_in_flight: Arc<AtomicUsize>,
+    /// Set while service work with a deadline is open (a queued request, an answer being built,
+    /// a response without the node's verdict).
+    service_urgent: Arc<std::sync::atomic::AtomicBool>,
+    /// When the template request now in the node's hands was sent (`None`: none is out).
+    template_requested_at: Option<std::time::Instant>,
+    /// A template was wanted while a request was out: asked for when the answer arrives.
+    template_wanted: bool,
+    /// AiResponses whose last submission the node refused (re-sent sooner than one without any
+    /// reply yet).
+    ai_response_replied: HashSet<String>,
+    /// When a request was first seen, for the life-cycle lines (bounded, cleared when large).
+    request_seen_at: HashMap<[u8; 32], std::time::Instant>,
+    /// Last draw state logged per queued request (0 unknown, 1 not drawn, 2 awaited, 3 closed).
+    request_logged_state: HashMap<AiRequestKey, u8>,
     stream: Streaming<KaspadMessage>,
     miner_address: String,
     mine_when_not_synced: bool,
@@ -506,11 +570,46 @@ impl Client for KeryxdHandler {
         // the finished inference would never be collected and mining would deadlock.
         let mut tick = tokio::time::interval(tokio::time::Duration::from_millis(200));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Silent-stream watch: a live node sends block notifications all the time and answers a
+        // template request at once. No message at all means the connection is dead even if TCP
+        // has not noticed (seen as a miner idle for ten minutes until the wedge supervisor).
+        let mut last_inbound = std::time::Instant::now();
+        let mut last_probe = std::time::Instant::now();
+        let mut last_turn = std::time::Instant::now();
         loop {
+            // Time this loop itself spent in a handler is not silence of the node.
+            let busy = last_turn.elapsed();
+            if busy.as_millis() > 500 {
+                last_inbound = (last_inbound + busy).min(std::time::Instant::now());
+            }
             let maybe_msg = tokio::select! {
                 msg = self.stream.message() => Some(msg?),
                 _ = tick.tick() => None,
             };
+            last_turn = std::time::Instant::now();
+            if maybe_msg.is_some() {
+                last_inbound = std::time::Instant::now();
+            } else {
+                let silent = last_inbound.elapsed().as_secs();
+                if silent >= STREAM_SILENT_LIMIT_SECS {
+                    error!("Solo: no message from the node for {} s — connection considered dead, reconnecting", silent);
+                    return Err(format!("node stream silent for {silent} s").into());
+                }
+                if silent >= STREAM_PROBE_AFTER_SECS && last_probe.elapsed().as_secs() >= STREAM_PROBE_AFTER_SECS {
+                    last_probe = std::time::Instant::now();
+                    log::debug!("Solo: no message from the node for {} s — asking for a template to probe the connection", silent);
+                    self.client_get_block_template().await?;
+                }
+                if self.template_wanted && self.template_requested_at.is_none_or(|at| at.elapsed() >= TEMPLATE_REQUEST_WAIT) {
+                    self.client_get_block_template().await?;
+                }
+                // While a request waits for its draw, its answer or the node's verdict on the
+                // response, at most one found block is in the node's hands (see the forwarder).
+                self.service_urgent.store(
+                    !self.ai_request_queue.is_empty() || self.inference_rx.is_some() || !self.persisting.is_empty() || !self.ai_response_inflight.is_empty(),
+                    Ordering::Release,
+                );
+            }
             match maybe_msg {
                 Some(Some(m)) => {
                     match m.payload {
@@ -615,17 +714,16 @@ impl KeryxdHandler {
                 return Err(error.into());
             }
         };
-        // Outbound message channel to the node. ALL client->node messages share this:
-        // mining (submit_block, GetBlockTemplate) AND OPoI traffic (per-block GetBlock,
-        // escrow submit_transaction). With a capacity of 2 the OPoI traffic could fill the
-        // buffer and block GetBlockTemplate, stalling template delivery → the GPU sits idle
-        // between blocks. A large buffer keeps the mining requests from queuing behind OPoI.
-        let (send_channel, recv) = mpsc::channel(1024);
+        // Outbound messages to the node travel in two lanes (see `OutboundLanes`): the service
+        // lane (templates, draw checks, answers, openings, claims, polls) is always sent first,
+        // the bulk lane carries found blocks and block fetches.
+        let (send_channel, service_recv) = mpsc::channel(SERVICE_LANE_CAPACITY);
+        let (bulk_channel, bulk_recv) = mpsc::channel(BULK_LANE_CAPACITY);
         if let Err(error) = send_channel.send(GetInfoRequestMessage {}.into()).await {
             keryx_miner::runtime_stats::connection_lost(runtime_generation, "Solo node connection failed");
             return Err(error.into());
         }
-        let stream = match client.message_stream(ReceiverStream::new(recv)).await {
+        let stream = match client.message_stream(OutboundLanes { service: service_recv, bulk: bulk_recv }).await {
             Ok(stream) => stream.into_inner(),
             Err(error) => {
                 keryx_miner::runtime_stats::connection_lost(runtime_generation, "Solo node connection failed");
@@ -641,13 +739,24 @@ impl KeryxdHandler {
             0,
             AI_REQUEST_QUEUE_CAPACITY,
         );
-        let (block_channel, block_handle) = Self::create_block_channel(send_channel.clone());
+        let blocks_in_flight = Arc::new(AtomicUsize::new(0));
+        let service_urgent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (block_channel, block_handle) =
+            Self::create_block_channel(bulk_channel.clone(), Arc::clone(&blocks_in_flight), Arc::clone(&service_urgent));
         let trace_store = keryx_miner::trace_store::TraceStore::new(&trace_state_file);
         let (restored_traces, restored_openings) = Self::restore_traces(&trace_store);
         let mut handler = Box::new(Self {
             client,
             stream,
             send_channel,
+            bulk_channel,
+            blocks_in_flight,
+            service_urgent,
+            template_requested_at: None,
+            template_wanted: false,
+            ai_response_replied: HashSet::new(),
+            request_seen_at: HashMap::new(),
+            request_logged_state: HashMap::new(),
             miner_address,
             mine_when_not_synced,
             block_template_ctr: block_template_ctr
@@ -733,26 +842,77 @@ impl KeryxdHandler {
         info!("Inference: restored {} queued request(s) after node reconnect", self.ai_request_queue.len());
     }
 
-    fn create_block_channel(send_channel: Sender<KaspadMessage>) -> (Sender<BlockSeed>, BlockHandle) {
-        // KaspadMessage::submit_block(block)
-        let (send, recv) = mpsc::channel::<BlockSeed>(1);
+    /// Takes every found block from the workers at once (a worker never waits here) and sends it
+    /// on the bulk lane, unless `MAX_BLOCK_SUBMITS_IN_FLIGHT` earlier ones are still being checked
+    /// by the node: then the block is not sent and the fact is logged.
+    fn create_block_channel(
+        bulk_channel: Sender<KaspadMessage>,
+        in_flight: Arc<AtomicUsize>,
+        service_urgent: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (Sender<BlockSeed>, BlockHandle) {
+        let (send, mut recv) = mpsc::channel::<BlockSeed>(1);
         (
             send,
             tokio::spawn(async move {
-                ReceiverStream::new(recv)
-                    .map(|block_seed| match block_seed {
-                        FullBlock(block) => KaspadMessage::submit_block(*block),
+                let mut held_back = 0u64;
+                let mut last_note = std::time::Instant::now();
+                while let Some(block_seed) = recv.recv().await {
+                    let block = match block_seed {
+                        FullBlock(block) => block,
                         PartialBlock { .. } => unreachable!("All blocks sent here should have arrived from here"),
-                    })
-                    .map(Ok)
-                    .forward(PollSender::new(send_channel))
-                    .await
+                    };
+                    // One block at a time while service work with a deadline is open: everything on
+                    // the connection waits behind a block the node is checking.
+                    let limit = if service_urgent.load(Ordering::Acquire) { 1 } else { MAX_BLOCK_SUBMITS_IN_FLIGHT };
+                    if in_flight.load(Ordering::Acquire) >= limit {
+                        held_back += 1;
+                        if last_note.elapsed().as_secs() >= 10 {
+                            info!(
+                                "Solo: {} found block(s) not sent in the last {} s — the node is still checking {} earlier one(s) of this miner (blocks are found faster than the node checks them)",
+                                held_back,
+                                last_note.elapsed().as_secs(),
+                                MAX_BLOCK_SUBMITS_IN_FLIGHT
+                            );
+                            held_back = 0;
+                            last_note = std::time::Instant::now();
+                        }
+                        continue;
+                    }
+                    in_flight.fetch_add(1, Ordering::AcqRel);
+                    if bulk_channel.send(KaspadMessage::submit_block(*block)).await.is_err() {
+                        break; // connection closed
+                    }
+                }
             }),
         )
     }
 
+    /// Sends on the service lane. It never waits longer than `OUTBOUND_SEND_TIMEOUT`: a lane that
+    /// stays full means the node takes no requests, and the read loop must not hang on it.
     async fn client_send(&self, msg: impl Into<KaspadMessage>) -> Result<(), SendError<KaspadMessage>> {
-        self.send_channel.send(msg.into()).await
+        Self::lane_send(&self.send_channel, msg.into(), "service").await
+    }
+
+    /// Sends a block fetch on the bulk lane (behind the service lane, see `OutboundLanes`).
+    async fn client_fetch(&self, msg: impl Into<KaspadMessage>) -> Result<(), SendError<KaspadMessage>> {
+        Self::lane_send(&self.bulk_channel, msg.into(), "bulk").await
+    }
+
+    async fn lane_send(lane: &Sender<KaspadMessage>, msg: KaspadMessage, name: &str) -> Result<(), SendError<KaspadMessage>> {
+        use tokio::sync::mpsc::error::SendTimeoutError;
+        match lane.send_timeout(msg, OUTBOUND_SEND_TIMEOUT).await {
+            Ok(()) => Ok(()),
+            Err(SendTimeoutError::Timeout(m)) => {
+                error!(
+                    "Solo: the node took no request for {} s ({} lane full, {} waiting) — connection considered stuck, reconnecting",
+                    OUTBOUND_SEND_TIMEOUT.as_secs(),
+                    name,
+                    lane.max_capacity()
+                );
+                Err(SendError(m))
+            }
+            Err(SendTimeoutError::Closed(m)) => Err(SendError(m)),
+        }
     }
 
     /// Log the pending escrow total (outputs awaiting claim + KRX) whenever it changes.
@@ -768,6 +928,21 @@ impl KeryxdHandler {
     }
 
     async fn client_get_block_template(&mut self) -> Result<(), SendError<KaspadMessage>> {
+        // One template request in the node's hands at a time. The node announces a new template
+        // with every block (10 per second); a request per announcement, while the node was still
+        // busy with the previous ones, was one third of the queue that grew until the connection
+        // deadlocked. A request that arrives while one is out is remembered and sent when the
+        // answer comes (or after `TEMPLATE_REQUEST_WAIT`). A finished challenge is never held back.
+        if let Some(challenge) = self.challenge_inference.as_mut() {
+            challenge.poll_ready();
+        }
+        let challenge_ready = self.challenge_inference.as_ref().is_some_and(|c| c.result.is_some());
+        if !challenge_ready && self.template_requested_at.is_some_and(|at| at.elapsed() < TEMPLATE_REQUEST_WAIT) {
+            self.template_wanted = true;
+            return Ok(());
+        }
+        self.template_requested_at = Some(std::time::Instant::now());
+        self.template_wanted = false;
         // Always mine to the configured address. (Devfund address-swap cycle
         // removed — see docs/devfund-removed.md.)
         let pay_address = self.miner_address.clone();
@@ -840,6 +1015,55 @@ impl KeryxdHandler {
     /// Preserve the historical 16-hex-character operator label without using it as identity.
     fn request_log_id(request_hash: &[u8; 32]) -> String {
         hex::encode(&request_hash[..8])
+    }
+
+    /// ", N.N s after it was queued" for the life-cycle lines of a request (empty when unknown).
+    fn request_age(&self, request_hash: &[u8; 32]) -> String {
+        self.request_seen_at.get(request_hash).map_or(String::new(), |at| format!(", {:.1} s after it was queued", at.elapsed().as_secs_f64()))
+    }
+
+    /// Logs the draw state of every queued request when it changes (life-cycle lines).
+    fn log_request_draws(&mut self) {
+        let mut lines: Vec<(AiRequestKey, u8, String)> = Vec::new();
+        for q in self.ai_request_queue.iter() {
+            let id = Self::request_log_id(&q.request_hash);
+            let (state, line) = match self.request_schedule.checks.get(&q.key) {
+                Some((true, end, _)) => (
+                    2u8,
+                    format!(
+                        "Inference: request id={} drawn for this rig — awaited until DAA {} (now DAA {}, {} DAA left){}",
+                        id,
+                        end,
+                        self.last_known_daa,
+                        end.saturating_sub(self.last_known_daa),
+                        self.request_age(&q.request_hash)
+                    ),
+                ),
+                Some((false, ..)) => (3, String::new()), // logged where it is dropped
+                None if self.request_schedule.undrawn.contains(&q.key) => (
+                    1,
+                    format!(
+                        "Inference: request id={} not drawn for this rig yet — waiting for a later round, asking the node every {} s{}",
+                        id,
+                        DRAW_POLL_SECS,
+                        self.request_age(&q.request_hash)
+                    ),
+                ),
+                None => (0, String::new()),
+            };
+            if self.request_logged_state.get(&q.key) != Some(&state) {
+                lines.push((q.key, state, line));
+            }
+        }
+        for (key, state, line) in lines {
+            self.request_logged_state.insert(key, state);
+            if !line.is_empty() {
+                info!("{}", line);
+            }
+        }
+        if self.request_logged_state.len() > 4 * AI_REQUEST_QUEUE_CAPACITY * UNDRAWN_QUEUE_FACTOR {
+            self.request_logged_state.clear();
+        }
     }
 
     fn ai_request_pending(&self, key: &AiRequestKey) -> bool {
@@ -1074,6 +1298,14 @@ impl KeryxdHandler {
                 }
                 let key = AiRequestKey::new(&request_hash, &model_id, &prompt, max_tokens);
                 let log_id = Self::request_log_id(&request_hash);
+                let detail = format!(
+                    "model {}, {}, prompt {} B, max_tokens {}{}",
+                    keryx_miner::models::REGISTRY.iter().find(|m| m.model_id == model_id).map_or("?", |m| m.name),
+                    keryx_miner::models::pom_tier_index(&model_id, self.last_known_daa).map_or("no tier".to_string(), |t| format!("tier {t}")),
+                    prompt_len,
+                    max_tokens,
+                    if private.is_some() { ", private" } else { "" }
+                );
                 let queued = self.enqueue_ai_request(QueuedAiRequest {
                     key,
                     request_hash,
@@ -1085,7 +1317,11 @@ impl KeryxdHandler {
                     read_cap,
                 });
                 if queued {
-                    info!("OPoI: queued AiRequest id={}", log_id);
+                    info!("OPoI: queued AiRequest id={} ({}; seen at DAA {})", log_id, detail, self.last_known_daa);
+                    if self.request_seen_at.len() >= 4_096 {
+                        self.request_seen_at.clear();
+                    }
+                    self.request_seen_at.insert(request_hash, std::time::Instant::now());
                 }
                 // Track txid for escrow claims (the inference_reward outpoint is claimed after the
                 // challenge window).
@@ -1313,7 +1549,9 @@ impl KeryxdHandler {
         }
         while let Some(index) = self.startable_request() {
             let request = self.ai_request_queue.remove(index).expect("startable request is queued");
+            let window_end = self.request_schedule.checks.get(&request.key).filter(|c| c.0 && c.1 > 0).map(|c| c.1);
             self.request_schedule.remove(&request.key);
+            self.request_logged_state.remove(&request.key);
             keryx_miner::runtime_stats::set_connection_inference_queue(
                 self.runtime_generation,
                 self.ai_request_queue.len(),
@@ -1377,7 +1615,14 @@ impl KeryxdHandler {
                     read_cap,
                 }
             });
-            info!("OPoI: spawning SLM inference (max_tokens={}{})", max_tokens, if traced.is_some() { ", traced" } else { "" });
+            info!(
+                "OPoI: request id={} — answering now (max_tokens={}{}{}{})",
+                log_id,
+                max_tokens,
+                if traced.is_some() { ", traced" } else { "" },
+                window_end.map_or(String::new(), |end| format!(", window ends at DAA {} = {} DAA from now", end, end.saturating_sub(self.last_known_daa))),
+                self.request_age(&request_hash)
+            );
             let (tx_done, rx_done) = oneshot::channel::<(Option<Answered>, keryx_miner::runtime_stats::InferenceAttempt)>();
             let task_id = log_id;
             let mut runtime_attempt = keryx_miner::runtime_stats::begin_inference(
@@ -1392,6 +1637,7 @@ impl KeryxdHandler {
                     Some(lease) => {
                         let gpu = lease.gpu();
                         runtime_attempt.set_gpu(gpu);
+                        info!("OPoI: request id={} — answering on GPU {} (card taken after {:.1} s)", task_id, gpu, started.elapsed().as_secs_f64());
                         let _pause = crate::miner::begin_network_inference_pause();
                         match traced {
                             Some(t) => {
@@ -1417,6 +1663,7 @@ impl KeryxdHandler {
                         }
                     }
                     None => {
+                        log::warn!("OPoI: request id={} — no card free for it within the wait limit", task_id);
                         runtime_attempt.busy();
                         None
                     }
@@ -1475,7 +1722,14 @@ impl KeryxdHandler {
         };
 
         // The request identity was fixed when the request was queued (H8-gated: TXID or digest).
-        info!("OPoI: inference complete, request_hash={}{}", hex::encode(&request_hash[..8]), if trace.is_some() { " (traced)" } else { "" });
+        info!(
+            "OPoI: request id={} — answer built in {:.1} s{}{}{}",
+            hex::encode(&request_hash[..8]),
+            gen_secs,
+            gpu.map_or(String::new(), |g| format!(" on GPU {g}")),
+            if trace.is_some() { " (traced)" } else { "" },
+            self.request_age(&request_hash)
+        );
 
         // H14 private request: the answer is sealed to the requester and travels INLINE in the
         // signed AiResponse; the CID field carries the sha2-256 multihash of the sealed body. The
@@ -1788,7 +2042,7 @@ impl KeryxdHandler {
                         // Transactions absent — fetch the full block from the node.
                         let hash = block.verbose_data.as_ref().map(|v| v.hash.clone()).unwrap_or_default();
                         if !hash.is_empty() {
-                            self.client_send(GetBlockRequestMessage { hash, include_transactions: true }).await?;
+                            self.client_fetch(GetBlockRequestMessage { hash, include_transactions: true }).await?;
                         }
                     }
                 }
@@ -1802,6 +2056,11 @@ impl KeryxdHandler {
                 None => self.report_service_strikes(&resp),
             },
             Payload::GetBlockTemplateResponse(template) => {
+                // The request is answered: a template wanted meanwhile is asked for now.
+                self.template_requested_at = None;
+                if std::mem::take(&mut self.template_wanted) {
+                    self.client_get_block_template().await?;
+                }
                 // Track DAA score for challenge_window_end computation.
                 let template_daa = template.block.as_ref().and_then(|b| b.header.as_ref()).map(|h| h.daa_score);
                 let template_network_difficulty = template
@@ -1990,7 +2249,7 @@ impl KeryxdHandler {
                 // queued request, keeping at most VALIDATION_WINDOW in flight.
                 if was_validation {
                     if let Some(hash) = self.validation_queue.pop_front() {
-                        self.client_send(GetBlockRequestMessage { hash, include_transactions: false }).await?;
+                        self.client_fetch(GetBlockRequestMessage { hash, include_transactions: false }).await?;
                     }
                 }
             }
@@ -1998,6 +2257,8 @@ impl KeryxdHandler {
                 // Feed the stats API the same way the stratum client does — a solo block IS this
                 // mode's "share". Without this the API showed 0/0 while the log showed accepts.
                 let stats = crate::client::stratum::share_stats_init();
+                // One found block of this connection has its verdict (see `create_block_channel`).
+                let _ = self.blocks_in_flight.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
                 match res.error {
                     None => {
                         stats.accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2082,7 +2343,7 @@ impl KeryxdHandler {
                     self.validation_queue = hashes.into();
                     for _ in 0..VALIDATION_WINDOW {
                         if let Some(hash) = self.validation_queue.pop_front() {
-                            self.client_send(GetBlockRequestMessage { hash, include_transactions: false }).await?;
+                            self.client_fetch(GetBlockRequestMessage { hash, include_transactions: false }).await?;
                         }
                     }
                 }
@@ -2153,7 +2414,7 @@ impl KeryxdHandler {
             Payload::VirtualSelectedParentChainChangedNotification(notif) => {
                 self.on_virtual_chain_changed(&notif);
                 for hash in notif.added_chain_block_hashes {
-                    self.client_send(GetBlockRequestMessage { hash, include_transactions: true }).await?;
+                    self.client_fetch(GetBlockRequestMessage { hash, include_transactions: true }).await?;
                 }
             }
             msg => info!("got unknown msg: {:?}", msg),
@@ -2200,6 +2461,15 @@ const AUDIT_SPAN_DAA: u64 = 270_000;
 const AUDIT_PHASES_RESERVED: u64 = 3;
 /// Seconds between two `GetAwaitedOpenings` polls.
 const AWAITED_POLL_SECS: u64 = 10;
+/// Seconds between two polls while a queued request waits for its draw.
+const DRAW_POLL_SECS: u64 = 1;
+/// A request the node still does not know or draw after this long is asked about at the slow
+/// rate again (a request of a block that left the chain never gets a draw).
+const DRAW_POLL_FAST_FOR_SECS: u64 = 600;
+/// Seconds an unanswered poll holds back the next one while a queued request waits for its draw.
+const DRAW_POLL_UNANSWERED_SECS: u64 = 3;
+/// Seconds an AiResponse the node has not answered at all is left alone before it is sent again.
+const AI_RESPONSE_SILENT_RESEND_SECS: u64 = 15;
 /// Response txids per `GetAwaitedOpenings` poll; the node accepts up to 1 024.
 const AWAITED_POLL_MAX: usize = 1_024;
 /// How long an opening replay waits for its card to be free.
@@ -2563,7 +2833,17 @@ impl KeryxdHandler {
         while i < self.ai_request_queue.len() {
             if self.ai_request_queue.get(i).is_some_and(|q| self.request_schedule.closed(&q.key, self.last_known_daa)) {
                 let q = self.ai_request_queue.remove(i).unwrap();
-                info!("Inference: request id={} no longer awaited from this address — skipped", Self::request_log_id(&q.request_hash));
+                let why = match self.request_schedule.checks.get(&q.key) {
+                    Some((true, end, _)) => format!("its answer window ended at DAA {} (now DAA {}) before it could be answered", end, self.last_known_daa),
+                    _ => "the node does not await it from this address (not drawn, answered by another rig of the address, or closed)".to_string(),
+                };
+                info!(
+                    "Inference: request id={} skipped — {}{}",
+                    Self::request_log_id(&q.request_hash),
+                    why,
+                    self.request_age(&q.request_hash)
+                );
+                self.request_logged_state.remove(&q.key);
                 self.finish_ai_request(q.key, true);
             } else {
                 i += 1;
@@ -3116,7 +3396,10 @@ impl KeryxdHandler {
             }
         });
         for (txid, tx) in ready {
-            info!("Trace: trace of response {} is on disk — submitting the AiResponse", txid);
+            let age = self.pending_traces.get(&txid).map_or(String::new(), |p| {
+                format!(" (request id={}{})", Self::request_log_id(&p.request_hash), self.request_age(&p.request_hash))
+            });
+            info!("Trace: trace of response {} is on disk — submitting the AiResponse{}", txid, age);
             self.ai_response_inflight.insert(txid, (tx.clone(), 1, std::time::Instant::now()));
             if let Err(e) = self.client_send(KaspadMessage::submit_transaction(tx)).await {
                 warn!("OPoI: failed to send AiResponse tx: {}", e);
@@ -3162,7 +3445,7 @@ impl KeryxdHandler {
             }
         }
         for hash in due {
-            self.client_send(GetBlockRequestMessage { hash, include_transactions: true }).await?;
+            self.client_fetch(GetBlockRequestMessage { hash, include_transactions: true }).await?;
         }
         Ok(())
     }
@@ -3259,7 +3542,7 @@ impl KeryxdHandler {
             if !self.chain_restore_pending.insert(hash.clone()) {
                 continue;
             }
-            self.client_send(GetBlockRequestMessage { hash, include_transactions: false }).await?;
+            self.client_fetch(GetBlockRequestMessage { hash, include_transactions: false }).await?;
         }
         Ok(())
     }
@@ -3511,6 +3794,7 @@ impl KeryxdHandler {
     fn apply_awaited_openings(&mut self, resp: &crate::proto::GetAwaitedOpeningsResponseMessage) {
         self.awaited_poll_pending = false;
         self.request_schedule.apply(std::mem::take(&mut self.awaited_requests_polled), resp, std::time::Instant::now());
+        self.log_request_draws();
         self.drop_unawaited_requests();
         let mut changed: Vec<String> = Vec::new();
         let mut resend: Vec<(String, keryx_miner::trace_store::StoredOpening, u64)> = Vec::new();
@@ -3691,19 +3975,30 @@ impl KeryxdHandler {
         }
         let now = std::time::Instant::now();
         let mut resend: Vec<crate::proto::RpcTransaction> = Vec::new();
+        let replied = &mut self.ai_response_replied;
         self.ai_response_inflight.retain(|txid, (tx, attempts, last)| {
-            if now.duration_since(*last).as_secs() < AI_RESPONSE_RETRY_SECS {
+            // A refused response is sent again after the short arming delay; one the node has not
+            // answered yet is NOT sent again every 3 s (on a slow connection that only queued
+            // twenty copies behind the first), only after a long silence.
+            let wait = if replied.contains(txid) { AI_RESPONSE_RETRY_SECS } else { AI_RESPONSE_SILENT_RESEND_SECS };
+            if now.duration_since(*last).as_secs() < wait {
                 return true;
             }
             if *attempts >= AI_RESPONSE_MAX_ATTEMPTS {
                 warn!("OPoI: giving up on AiResponse {} after {} submit attempts", txid, attempts);
+                replied.remove(txid);
                 return false;
+            }
+            if !replied.remove(txid) {
+                info!("OPoI: AiResponse {} has no answer from the node after {} s — sent again", txid, wait);
             }
             *attempts += 1;
             *last = now;
             resend.push(tx.clone());
             true
         });
+        let inflight = &self.ai_response_inflight;
+        self.ai_response_replied.retain(|t| inflight.contains_key(t));
         for tx in resend {
             self.client_send(KaspadMessage::submit_transaction(tx)).await?;
         }
@@ -3724,8 +4019,19 @@ impl KeryxdHandler {
                 || (!self.request_schedule.checks.contains_key(&q.key)
                     && self.request_schedule.queued_at.get(&q.key).is_some_and(|at| at.elapsed().as_secs() < request_schedule::CHECK_WAIT_SECS))
         });
-        let poll_due = self.last_awaited_poll.elapsed().as_secs() >= if unchecked { 2 } else { AWAITED_POLL_SECS };
-        let poll_free = !self.awaited_poll_pending || self.awaited_poll_sent.elapsed().as_secs() >= AWAITED_POLL_SECS;
+        // A queued request whose draw is not known yet is asked about every second, round after
+        // round, until the node awaits it from this rig or closes it: the answer window of a
+        // decision request is about 18 s, and a later round can draw this rig at any time (seen:
+        // drawn in round 2, 17 s after the request).
+        let draw_wait = self.ai_request_queue.iter().any(|q| {
+            self.draw_pending(&q.key)
+                && self.request_schedule.queued_at.get(&q.key).is_none_or(|at| at.elapsed().as_secs() < DRAW_POLL_FAST_FOR_SECS)
+        });
+        let every = if draw_wait { DRAW_POLL_SECS } else if unchecked { 2 } else { AWAITED_POLL_SECS };
+        let poll_due = self.last_awaited_poll.elapsed().as_secs() >= every;
+        // An unanswered poll blocks the next one only briefly while a draw is waited for.
+        let unanswered = if draw_wait { DRAW_POLL_UNANSWERED_SECS } else { AWAITED_POLL_SECS };
+        let poll_free = !self.awaited_poll_pending || self.awaited_poll_sent.elapsed().as_secs() >= unanswered;
         if self.node_awaited_openings && poll_free && (poll_due || self.force_awaited_poll) {
             self.force_awaited_poll = false;
             self.last_awaited_poll = std::time::Instant::now();
@@ -3859,15 +4165,16 @@ impl KeryxdHandler {
             }
             (Some(txid), Some(e)) if (e.contains(&txid) && e.contains("already")) || e.contains("same responder") => {
                 self.ai_response_inflight.remove(&txid);
-                info!("OPoI: AiResponse already known to the node — done");
+                info!("OPoI: AiResponse {} already known to the node — done (node: {})", txid, e);
                 true
             }
             (Some(txid), Some(e)) => {
                 let attempts = self.ai_response_inflight.get(&txid).map(|(_, a, _)| *a).unwrap_or(1);
+                self.ai_response_replied.insert(txid.clone());
                 if attempts <= 1 {
-                    warn!("OPoI: AiResponse rejected: {} — retrying until accepted or expired", e);
+                    warn!("OPoI: AiResponse {} refused by the node: {} — sent again until accepted or expired", txid, e);
                 } else {
-                    log::debug!("OPoI: AiResponse rejected (attempt {}): {}", attempts, e);
+                    log::debug!("OPoI: AiResponse {} refused (attempt {}): {}", txid, attempts, e);
                 }
                 true
             }
@@ -4040,6 +4347,85 @@ mod grpc_tests {
     use super::{
         version_lt, AiRequestKey, BoundedAiRequestQueue, BoundedAiSeen, ChallengeInference, QueuedAiRequest, SeenInsert,
     };
+
+    /// A draw check, an answer or a template request leaves before every queued block and block
+    /// fetch, however many of those wait (card test of 22 Dec 2026: one queue for all, a draw
+    /// check 20 s late and an AiResponse 66 s late behind found blocks).
+    #[test]
+    fn service_lane_leaves_before_the_bulk_lane() {
+        use super::{KaspadMessage, OutboundLanes, Payload};
+        use crate::proto::{GetBlockRequestMessage, GetServiceStrikesRequestMessage};
+        use futures_util::StreamExt;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (service, service_rx) = tokio::sync::mpsc::channel::<KaspadMessage>(8);
+            let (bulk, bulk_rx) = tokio::sync::mpsc::channel::<KaspadMessage>(8);
+            let mut lanes = OutboundLanes { service: service_rx, bulk: bulk_rx };
+            for hash in ["b1", "b2"] {
+                bulk.send(GetBlockRequestMessage { hash: hash.into(), include_transactions: false }.into()).await.unwrap();
+            }
+            service.send(GetServiceStrikesRequestMessage {}.into()).await.unwrap();
+            assert!(matches!(lanes.next().await.unwrap().payload, Some(Payload::GetServiceStrikesRequest(_))));
+            for hash in ["b1", "b2"] {
+                match lanes.next().await.unwrap().payload {
+                    Some(Payload::GetBlockRequest(r)) => assert_eq!(r.hash, hash),
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            // The stream lives and ends with the service lane.
+            drop(bulk);
+            service.send(GetServiceStrikesRequestMessage {}.into()).await.unwrap();
+            assert!(lanes.next().await.is_some());
+            drop(service);
+            assert!(lanes.next().await.is_none());
+        });
+    }
+
+    /// The node gets at most two found blocks to check at a time, one while service work with a
+    /// deadline is open; a worker never waits for the node.
+    #[test]
+    fn found_blocks_beyond_the_limit_are_not_sent() {
+        use super::{KaspadMessage, KeryxdHandler, Payload, MAX_BLOCK_SUBMITS_IN_FLIGHT};
+        use crate::pow::BlockSeed::FullBlock;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (bulk, mut bulk_rx) = tokio::sync::mpsc::channel::<KaspadMessage>(64);
+            let in_flight = Arc::new(AtomicUsize::new(0));
+            let urgent = Arc::new(AtomicBool::new(false));
+            let (blocks, handle) = KeryxdHandler::create_block_channel(bulk, Arc::clone(&in_flight), Arc::clone(&urgent));
+            let send = |n: usize| {
+                let blocks = blocks.clone();
+                async move {
+                    for _ in 0..n {
+                        blocks.send(FullBlock(Box::default())).await.unwrap();
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            };
+            let mut sent = |rx: &mut tokio::sync::mpsc::Receiver<KaspadMessage>| {
+                let mut n = 0;
+                while let Ok(m) = rx.try_recv() {
+                    assert!(matches!(m.payload, Some(Payload::SubmitBlockRequest(_))));
+                    n += 1;
+                }
+                n
+            };
+            send(5).await;
+            assert_eq!((sent(&mut bulk_rx), in_flight.load(Ordering::Acquire)), (MAX_BLOCK_SUBMITS_IN_FLIGHT, MAX_BLOCK_SUBMITS_IN_FLIGHT));
+            // One verdict back: one more block may go.
+            in_flight.fetch_sub(1, Ordering::AcqRel);
+            send(3).await;
+            assert_eq!(sent(&mut bulk_rx), 1);
+            // Service work with a deadline is open: one block at a time.
+            in_flight.store(0, Ordering::Release);
+            urgent.store(true, Ordering::Release);
+            send(3).await;
+            assert_eq!(sent(&mut bulk_rx), 1);
+            handle.abort();
+        });
+    }
 
     #[test]
     fn extended_audit_deadline_survives_opening_serialization_and_reorg() {
