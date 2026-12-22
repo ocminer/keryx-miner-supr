@@ -482,6 +482,36 @@ static SHARE_STATS: OnceLock<Arc<ShareStats>> = OnceLock::new();
 const SEND_QUEUE_LEN: usize = 64;
 /// Latest jobs a share may still be sent for (upstream first-contact ffa6bab).
 const RECENT_JOBS_KEPT: usize = 128;
+
+/// Outbound side of the pool connection: two lanes of `SEND_QUEUE_LEN` lines each, merged by
+/// priority. Replies, inference results, openings, declarations and telemetry leave before the
+/// shares that wait. With one queue for all (upstream too) a probe answered in half a second
+/// went out behind every queued share: at a share of 300 to 500 kB per second over a slow uplink
+/// the pool's probe timed out (lab pool, 22 Dec 2026). A share that is already being written is
+/// not interrupted.
+struct OutboundLanes {
+    service: mpsc::Receiver<StratumLine>,
+    shares: mpsc::Receiver<StratumLine>,
+}
+
+impl futures_util::Stream for OutboundLanes {
+    type Item = StratumLine;
+
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<StratumLine>> {
+        use std::task::Poll;
+        match self.service.poll_recv(cx) {
+            Poll::Ready(Some(line)) => return Poll::Ready(Some(line)),
+            // The handler is gone: the stream ends with it.
+            Poll::Ready(None) => return Poll::Ready(None),
+            Poll::Pending => {}
+        }
+        match self.shares.poll_recv(cx) {
+            Poll::Ready(Some(line)) => Poll::Ready(Some(line)),
+            // No share sender left while the service lane lives: wait on the service lane.
+            Poll::Ready(None) | Poll::Pending => Poll::Pending,
+        }
+    }
+}
 /// Encoded proofs refused in a row for no known reason before the next plainer encoding is used
 /// (upstream first-contact ffa6bab: base64 falls back to hex only after 3 such refusals).
 const UNEXPLAINED_REFUSALS_BEFORE_FALLBACK: u32 = 3;
@@ -1528,6 +1558,7 @@ impl StratumHandler {
         };
         let client = Framed::new(socket, NewLineJsonCodec::new());
         let (send_channel, recv) = mpsc::channel::<StratumLine>(SEND_QUEUE_LEN);
+        let (share_channel, share_recv) = mpsc::channel::<StratumLine>(SEND_QUEUE_LEN);
         let (sink, stream) = client.split();
         // Connection-death signal: when the socket-sink forwarder below ends
         // (the socket write half errored), or a submit can't be forwarded, fire
@@ -1536,7 +1567,7 @@ impl StratumHandler {
         let sink_handler = {
             let cd = conn_dead.clone();
             tokio::spawn(async move {
-                let _ = ReceiverStream::new(recv).map(Ok).forward(sink).await;
+                let _ = OutboundLanes { service: recv, shares: share_recv }.map(Ok).forward(sink).await;
                 // forward() only returns on a sink (socket write) error/close.
                 cd.notify_one();
             })
@@ -1552,7 +1583,7 @@ impl StratumHandler {
         // longer holds a responder signer here. (Solo/grpc self-signing lives in grpc.rs.)
         let recent_jobs = Arc::new(std::sync::Mutex::new(VecDeque::new()));
         let (block_channel, block_handle) = Self::create_block_channel(
-            send_channel.clone(),
+            share_channel,
             miner_address.clone(),
             last_stratum_id.clone(),
             share_state.clone(),
@@ -4400,6 +4431,32 @@ mod zstd_tests {
         assert!(!job_is_recent(&recent, "job_0") && !job_is_recent(&recent, "job_4"));
         assert!(job_is_recent(&recent, "job_5") && job_is_recent(&recent, &format!("job_{}", RECENT_JOBS_KEPT + 4)));
         assert_eq!(SEND_QUEUE_LEN, 64);
+    }
+
+    /// A reply leaves before the shares that wait, however many; shares keep their order.
+    #[test]
+    fn replies_leave_before_waiting_shares() {
+        use futures_util::StreamExt;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (service, service_rx) = mpsc::channel::<StratumLine>(8);
+            let (shares, shares_rx) = mpsc::channel::<StratumLine>(8);
+            let mut lanes = OutboundLanes { service: service_rx, shares: shares_rx };
+            // Stand-ins for two shares: lines with an id.
+            for id in [1u32, 2] {
+                shares.send(StratumLine::error_reply(id, ErrorCode::Unknown, "share")).await.unwrap();
+            }
+            service.send(make_inference_result_err("probe", "busy")).await.unwrap();
+            assert_eq!(lanes.next().await.unwrap().id, None);
+            assert_eq!(lanes.next().await.unwrap().id, Some(1));
+            assert_eq!(lanes.next().await.unwrap().id, Some(2));
+            // The stream lives and ends with the service lane.
+            drop(shares);
+            service.send(make_inference_result_err("probe", "busy")).await.unwrap();
+            assert!(lanes.next().await.is_some());
+            drop(service);
+            assert!(lanes.next().await.is_none());
+        });
     }
 
     /// Upstream first-contact ffa6bab: a trace record waits for the verdict on its answer.
