@@ -58,11 +58,9 @@ instead; the URL is passed to the miner unchanged. Apply the Flight Sheet to you
   `--very-high` (t4) — Qwen3.8-27B-TURBO, Inkling-2-Mini Q6_K from H19 (≥ 28 GB).
 - Larger cards: `--tier t5` (48 GB class, ≥ 44 GB), `--tier t6` (80 GB class, ≥ 76 GB),
   `--tier t7` (96 GB class, ≥ 93 GB), `--tier t8` (141 GB class, ≥ 135 GB). **These numbers changed
-  in v0.19.0:** the 80 / 96 / 141 GB classes were t5 / t6 / t7 before. In the flight sheet write
-  these four as `--tier tN`, not as `--ultra` / `--very-ultra` / `--max` / `--very-max`: the HiveOS
-  launcher adds `--tier auto` when it finds none of `--very-light`, `--light`, `--high`,
-  `--very-high`, `--tier` or `--force-model`, and the miner refuses `--tier auto` together with
-  another tier flag.
+  in v0.19.0:** the 80 / 96 / 141 GB classes were t5 / t6 / t7 before. The flag names `--ultra`,
+  `--very-ultra`, `--max` and `--very-max` work in the flight sheet from v0.19.0 (up to v0.18.5 the
+  HiveOS launcher added `--tier auto` beside them and the miner refused the pair).
   Full table: [README, Model tiers](../README.md#model-tiers).
 - **`--tier auto`** — **per-card AUTO** (this is also the default with blank extra args): each GPU
   loads the heaviest model its own VRAM can hold, so a mixed rig gets a different model per card = max reward.

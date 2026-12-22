@@ -39,7 +39,7 @@ args="-a ${CUSTOM_TEMPLATE} -s ${url}"
 # pin a process-wide tier; --force-model bypasses the VRAM gate.
 extra="$CUSTOM_USER_CONFIG"
 case " $extra " in
-  *" --very-light "*|*" --light "*|*" --high "*|*" --very-high "*|*" --tier "*|*" --tier="*|*" --force-model "*|*" --force-model="*) : ;;  # model chosen
+  *" --very-light "*|*" --light "*|*" --high "*|*" --very-high "*|*" --ultra "*|*" --very-ultra "*|*" --max "*|*" --very-max "*|*" --tier "*|*" --tier="*|*" --force-model "*|*" --force-model="*) : ;;  # model chosen
   *) extra="--tier auto $extra" ;;   # default: largest current H6 tier that fits card 0 VRAM
 esac
 

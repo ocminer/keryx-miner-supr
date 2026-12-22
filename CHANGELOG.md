@@ -86,6 +86,9 @@ and pools may refuse them.
   (0024); engine ABI 6. Install the engine library of this release beside the
   miner. Traces kept by v0.18.x are not reused: on a pool, upgrade a rig when
   no audit of its earlier answers is outstanding.
+- HiveOS: the flight-sheet flags `--ultra`, `--very-ultra`, `--max` and
+  `--very-max` work. Up to v0.18.5 the launcher added `--tier auto` beside
+  them and the miner refused the pair.
 - New switches: `KERYX_H19_STAGE=pre|post` forces the lineup staged at start.
   `KERYX_H19_ACTIVATION_DAA` is for isolated staging networks only; never set
   it on mainnet.
@@ -102,8 +105,8 @@ Platform status:
   their models and are expected to mine through the gate. **t2 is not
   qualified:** its model file changes at the gate, the miner restarts itself
   to load it, and traced inference with the new file was not run on any AMD
-  card. Pin AMD cards to `--light` (t1) before the gate to stay on a tier
-  that keeps its model.
+  card. Pin an AMD miner that mines t2 today (24 GB cards) to `--light` (t1)
+  before the gate to stay on a tier that keeps its model.
 - macOS: no H19 mining, as before for H15, H16 and H18.
 
 Tested on an RTX 3070 (tier 0) and a CMP 170HX (tiers 1 to 5) on test chains
@@ -116,8 +119,9 @@ block before and after the gate (tier 4: 297 blocks, tier 5: 368 blocks, no
 validation failure). Tiers 6 to 8 were not run; no card of that size was
 available.
 
-Host tests in the NVIDIA configuration: 205 library, 174 binary and 1
-integration test pass. No hashrate change is claimed.
+Host tests: 205 library, 174 binary and 1 integration test pass in the NVIDIA
+configuration, 201, 174 and 1 in the AMD configuration. No hashrate change is
+claimed.
 Details: [docs/H19.md](docs/H19.md).
 
 # Keryx Miner Supr v0.18.5 — audit openings on pools that send the whole previous opening

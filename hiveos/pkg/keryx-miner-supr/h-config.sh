@@ -33,7 +33,7 @@ args="-a ${CUSTOM_TEMPLATE} -s ${url}"
 # (Recognising --force-model here avoids appending a conflicting AUTO selection.)
 extra="$CUSTOM_USER_CONFIG"
 case " $extra " in
-  *" --very-light "*|*" --light "*|*" --high "*|*" --very-high "*|*" --tier "*|*" --tier="*|*" --force-model "*|*" --force-model="*) : ;;  # model chosen
+  *" --very-light "*|*" --light "*|*" --high "*|*" --very-high "*|*" --ultra "*|*" --very-ultra "*|*" --max "*|*" --very-max "*|*" --tier "*|*" --tier="*|*" --force-model "*|*" --force-model="*) : ;;  # model chosen
   *) extra="--tier auto $extra" ;;   # default: per-card AUTO best-fit
 esac
 

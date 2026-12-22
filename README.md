@@ -323,8 +323,8 @@ H19 rules; the AMD engine is the one of v0.18.5. t0 (Kev-4B) and t1 (GLiDE-9B) k
 and are expected to mine through the H19 gate (mainnet DAA 189,350,000) without a restart. The t2
 model file changes at the gate: the miner restarts itself and loads the new file as at the H18
 gate, but traced inference with that file was not run on any AMD card, so **t2 on AMD is not
-qualified for H19**. Pin AMD cards to `--light` (t1) before the gate to stay on a tier that keeps
-its model. t3 and above are not served on AMD, as before. See [docs/H19.md](docs/H19.md#amd).
+qualified for H19**. Pin an AMD miner that mines t2 today (24 GB cards) to `--light` (t1) before the gate to stay on
+a tier that keeps its model. t3 and above are not served on AMD, as before. See [docs/H19.md](docs/H19.md#amd).
 
 **AMD and H18.** AMD cards mine the H18 tiers t0 (Kev-4B, 8 GB class), t1 (GLiDE-9B, 12 GB
 class) and, from v0.18.2, t2 (Gemma-4-26B-A4B, 24 GB cards) and answer their requests and audits. The

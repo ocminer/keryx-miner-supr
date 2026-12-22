@@ -76,8 +76,8 @@ of one AMD miner load the same model.)
 H19 "First Contact" (mainnet DAA 189,350,000, expected 2026-12-26 around 14:00 UTC):
 tiers 0 (--very-light) and 1 (--light) keep their models and are expected to mine
 through the gate. The tier-2 model changes at the gate and tier 2 on AMD is not
-qualified for H19 (not run on an AMD card): pin --light before the gate to stay on
-a tier that keeps its model. This package was not run on an AMD card under H19
+qualified for H19 (not run on an AMD card): a miner that mines tier 2 today (24 GB
+cards) should be pinned to --light before the gate to stay on a tier that keeps its model. This package was not run on an AMD card under H19
 rules. Details: docs/H19.md in the source repository and README.md.
 
 Useful flags:

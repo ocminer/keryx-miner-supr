@@ -7,8 +7,8 @@ so the miner and its Vulkan sidecars have matching interfaces. The AMD package
 mines the tiers t0, t1 and (when every card of the rig has 24 GB) t2; a higher tier mines t2.
 H19 (mainnet DAA 189,350,000): t0 and t1 keep their models and mine through the gate; the t2 model
 changes at the gate and the miner restarts itself to load it, but t2 on AMD is not qualified for
-H19 (not run on an AMD card). Pin AMD rigs to `--light` before the gate to stay on a tier that
-keeps its model. See [docs/H19.md](../docs/H19.md#amd) and, for the H18 change,
+H19 (not run on an AMD card). Pin an AMD rig that mines t2 today (24 GB cards) to `--light` before the gate to stay on a tier
+that keeps its model. See [docs/H19.md](../docs/H19.md#amd) and, for the H18 change,
 [docs/H18.md](../docs/H18.md).
 
 HiveOS rigs run an **older glibc** (Ubuntu 20.04 = glibc 2.31) than the dev rig
