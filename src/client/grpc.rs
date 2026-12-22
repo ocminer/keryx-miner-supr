@@ -56,7 +56,7 @@ use async_trait::async_trait;
 use log::{error, info, warn};
 use rand::{thread_rng, RngCore};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use tokio::sync::{
     mpsc::{self, error::SendError, Sender},
@@ -78,6 +78,12 @@ const BULK_LANE_CAPACITY: usize = 4096;
 /// a test chain of minimal difficulty: about one 300 KB PoM block per second), and everything
 /// else on the connection waits behind them. At real difficulty the count is 0 or 1.
 const MAX_BLOCK_SUBMITS_IN_FLIGHT: usize = 2;
+/// A found block whose verdict has not come after this long no longer counts as in the node's
+/// hands (a lost verdict must not stop every later block).
+const BLOCK_VERDICT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Send times of the found blocks whose verdict is still out, oldest first.
+type BlocksInFlight = Arc<std::sync::Mutex<VecDeque<std::time::Instant>>>;
 /// A request the outbound queue does not take within this time means the connection is stuck.
 const OUTBOUND_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Seconds without any message from the node before a template is asked for as a probe.
@@ -420,7 +426,7 @@ pub struct KeryxdHandler {
     /// Bulk lane to the node: block fetches (found blocks enter it through `block_channel`).
     bulk_channel: Sender<KaspadMessage>,
     /// Found blocks sent whose verdict is still out (see `MAX_BLOCK_SUBMITS_IN_FLIGHT`).
-    blocks_in_flight: Arc<AtomicUsize>,
+    blocks_in_flight: BlocksInFlight,
     /// Set while service work with a deadline is open (a queued request, an answer being built,
     /// a response without the node's verdict).
     service_urgent: Arc<std::sync::atomic::AtomicBool>,
@@ -739,7 +745,7 @@ impl KeryxdHandler {
             0,
             AI_REQUEST_QUEUE_CAPACITY,
         );
-        let blocks_in_flight = Arc::new(AtomicUsize::new(0));
+        let blocks_in_flight: BlocksInFlight = Arc::default();
         let service_urgent = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (block_channel, block_handle) =
             Self::create_block_channel(bulk_channel.clone(), Arc::clone(&blocks_in_flight), Arc::clone(&service_urgent));
@@ -847,7 +853,7 @@ impl KeryxdHandler {
     /// by the node: then the block is not sent and the fact is logged.
     fn create_block_channel(
         bulk_channel: Sender<KaspadMessage>,
-        in_flight: Arc<AtomicUsize>,
+        in_flight: BlocksInFlight,
         service_urgent: Arc<std::sync::atomic::AtomicBool>,
     ) -> (Sender<BlockSeed>, BlockHandle) {
         let (send, mut recv) = mpsc::channel::<BlockSeed>(1);
@@ -864,7 +870,18 @@ impl KeryxdHandler {
                     // One block at a time while service work with a deadline is open: everything on
                     // the connection waits behind a block the node is checking.
                     let limit = if service_urgent.load(Ordering::Acquire) { 1 } else { MAX_BLOCK_SUBMITS_IN_FLIGHT };
-                    if in_flight.load(Ordering::Acquire) >= limit {
+                    let room = {
+                        let mut out = in_flight.lock().unwrap_or_else(|p| p.into_inner());
+                        while out.front().is_some_and(|at| at.elapsed() >= BLOCK_VERDICT_WAIT) {
+                            out.pop_front();
+                        }
+                        let room = out.len() < limit;
+                        if room {
+                            out.push_back(std::time::Instant::now());
+                        }
+                        room
+                    };
+                    if !room {
                         held_back += 1;
                         if last_note.elapsed().as_secs() >= 10 {
                             info!(
@@ -878,7 +895,6 @@ impl KeryxdHandler {
                         }
                         continue;
                     }
-                    in_flight.fetch_add(1, Ordering::AcqRel);
                     if bulk_channel.send(KaspadMessage::submit_block(*block)).await.is_err() {
                         break; // connection closed
                     }
@@ -2265,7 +2281,7 @@ impl KeryxdHandler {
                 // mode's "share". Without this the API showed 0/0 while the log showed accepts.
                 let stats = crate::client::stratum::share_stats_init();
                 // One found block of this connection has its verdict (see `create_block_channel`).
-                let _ = self.blocks_in_flight.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
+                self.blocks_in_flight.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
                 match res.error {
                     None => {
                         stats.accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -4394,12 +4410,12 @@ mod grpc_tests {
     fn found_blocks_beyond_the_limit_are_not_sent() {
         use super::{KaspadMessage, KeryxdHandler, Payload, MAX_BLOCK_SUBMITS_IN_FLIGHT};
         use crate::pow::BlockSeed::FullBlock;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let (bulk, mut bulk_rx) = tokio::sync::mpsc::channel::<KaspadMessage>(64);
-            let in_flight = Arc::new(AtomicUsize::new(0));
+            let in_flight: super::BlocksInFlight = Arc::default();
             let urgent = Arc::new(AtomicBool::new(false));
             let (blocks, handle) = KeryxdHandler::create_block_channel(bulk, Arc::clone(&in_flight), Arc::clone(&urgent));
             let send = |n: usize| {
@@ -4420,16 +4436,26 @@ mod grpc_tests {
                 n
             };
             send(5).await;
-            assert_eq!((sent(&mut bulk_rx), in_flight.load(Ordering::Acquire)), (MAX_BLOCK_SUBMITS_IN_FLIGHT, MAX_BLOCK_SUBMITS_IN_FLIGHT));
+            assert_eq!((sent(&mut bulk_rx), in_flight.lock().unwrap().len()), (MAX_BLOCK_SUBMITS_IN_FLIGHT, MAX_BLOCK_SUBMITS_IN_FLIGHT));
             // One verdict back: one more block may go.
-            in_flight.fetch_sub(1, Ordering::AcqRel);
+            in_flight.lock().unwrap().pop_front();
             send(3).await;
             assert_eq!(sent(&mut bulk_rx), 1);
             // Service work with a deadline is open: one block at a time.
-            in_flight.store(0, Ordering::Release);
+            in_flight.lock().unwrap().clear();
             urgent.store(true, Ordering::Release);
             send(3).await;
             assert_eq!(sent(&mut bulk_rx), 1);
+            // A verdict that never came stops counting after `BLOCK_VERDICT_WAIT`.
+            urgent.store(false, Ordering::Release);
+            {
+                let mut out = in_flight.lock().unwrap();
+                out.clear();
+                let old = std::time::Instant::now().checked_sub(super::BLOCK_VERDICT_WAIT).unwrap();
+                out.extend([old, old]);
+            }
+            send(1).await;
+            assert_eq!((sent(&mut bulk_rx), in_flight.lock().unwrap().len()), (1, 1));
             handle.abort();
         });
     }
