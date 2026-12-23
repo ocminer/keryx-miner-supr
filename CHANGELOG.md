@@ -1,3 +1,30 @@
+# Keryx Miner Supr v0.19.1 — Faster AMD & NVIDIA mining
+
+Performance release on top of v0.19.0. Retains full H19 "First Contact"
+hard-fork compatibility (mandatory before mainnet DAA **189,350,000**, expected
+Saturday 2026-12-26 around 14:00 UTC).
+
+## Mining speedups (measured on live pool, `--very-light`, vs v0.19.0)
+
+- **AMD GPUs** (update the bundled `libkeryx-llama-vk*.so` alongside the miner):
+  - RX 9070 XT: `1.425 -> 1.870 MH/s` (**+31.2%**)
+  - RX 7600 XT: `525.5 -> 654.4 kH/s` (**+24.5%**)
+  - RX 7900 XTX: `1.415 -> 1.705 MH/s` (**+20.5%**)
+  - Instinct MI50: `548.2 -> 602.6 kH/s` (**+9.9%**)
+- **NVIDIA GPUs:**
+  - A100 80GB: `3.638 -> 3.835 MH/s` (**+5.4%**)
+  - RTX 3070: `1.570 -> 1.594 MH/s` (**+1.5%**)
+  - RTX 5060 Ti: `1.585 -> 1.607 MH/s` (**+1.4%**)
+  - RTX 5080: `3.400 -> 3.440 MH/s` (**+1.2%**)
+  - RTX 5090: `6.273 -> 6.344 MH/s` (**+1.1%**)
+  - RTX 5070 Ti: `3.118 -> 3.147 MH/s` (**+0.9%**)
+  - RTX 4070 Ti SUPER: `2.426 -> 2.440 MH/s` (**+0.6%**)
+- **Proof submission:** up to **5.4x** faster share proof construction on x86_64.
+- **Engines:** NVIDIA CUDA inference engines are unchanged from v0.19.0; AMD
+  packages include updated Vulkan libraries and must be installed complete.
+
+---
+
 # Keryx Miner Supr v0.19.0 — H19 "First Contact" hard fork
 
 **Mandatory update before the H19 gate.** Matches
