@@ -279,7 +279,7 @@ fn v5_wait_walk_event(
         let next = if slept && polls == 0 {
             // Overslept (GPU sped up): shrink EMA aggressively so the next launch recovers immediately.
             elapsed_ns.saturating_mul(85) / 100
-        } else if let Some((ema_ns, last_batch)) = prev.filter(|&(_, lb)| lb == batch) {
+        } else if let Some((ema_ns, _)) = prev.filter(|&(_, lb)| lb == batch) {
             (ema_ns.saturating_mul(7).saturating_add(elapsed_ns)) / 8
         } else {
             elapsed_ns
@@ -1525,12 +1525,8 @@ impl PomGpuMiner {
         let reset_winner = |slot: &mut CudaSlice<u64>| {
             use candle_core::cuda_backend::cudarc::driver::result;
             let (ptr, _record) = slot.device_ptr_mut(&self.stream);
-            let res = unsafe { result::memset_d8_async(ptr, 0xff, std::mem::size_of::<u64>(), self.stream.cu_stream()) }
-                .map_err(candle_core::Error::wrap);
-            if res.is_ok() {
-                v5_set_winner_clean(ord, true);
-            }
-            res
+            unsafe { result::memset_d8_async(ptr, 0xff, std::mem::size_of::<u64>(), self.stream.cu_stream()) }
+                .map_err(candle_core::Error::wrap)
         };
         let v5_lockstep_enabled = {
             static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -1666,6 +1662,9 @@ impl PomGpuMiner {
                         if !v5_is_winner_clean(ord) {
                             reset_winner(&mut winner)?;
                         }
+                        // A v4 or fallback hit, or an error after launch, must never
+                        // leave this device's cached winner reusable by the next batch.
+                        v5_set_winner_clean(ord, false);
                         let launch_res = self.launch_v5_lockstep(wbase, n_tiles, pad, &p, &t, batch, &h10_seeds, &mut *winner, nl);
                         if let Err(e) = launch_res {
                             v5_set_winner_clean(ord, false);
@@ -1713,6 +1712,8 @@ impl PomGpuMiner {
                             v5_set_winner_clean(ord, false);
                             return Ok(Some(start + w[0]));
                         }
+                        // Only a completed lock-step miss proves the slot is empty.
+                        v5_set_winner_clean(ord, true);
                         return Ok(None);
                     }
                 }
@@ -6739,6 +6740,26 @@ mod v4_kernel_tests {
             }
         }
         if let Some(v) = saved { std::env::set_var("KERYX_POM_V5_FAST", v); } else { std::env::remove_var("KERYX_POM_V5_FAST"); }
+    }
+
+    /// A v4 hit between identical v5 misses must not survive the transition back to v5.
+    #[test]
+    #[ignore = "requires a CUDA device with v5 lock-step enabled"]
+    fn v5_winner_reset_after_v4_hit() {
+        let data = blob(65);
+        let index = crate::pom::index_from_ram(data.clone());
+        let miner = PomGpuMiner::load_test_segments(0, vec![data]).unwrap();
+        let pad_seed = crate::pom_v5::v5_pad_seed(0, &[7; 32], &index.r_t);
+        let steps = crate::pom_v5::v5_pad_steps(65, 200) as u32;
+        let pad = miner.v5_pad(&pad_seed, 200, steps).unwrap();
+        let seed = crate::pom::pom_block_seed_h14(&PPH, TS, 42);
+        let (_, fs) = crate::pom_v5::build_proof_v5(0, seed, &index, &pad_seed, 200).unwrap();
+        let below = dec_le(crate::pom::pom_pow_value(fs, &PPH, true));
+        let miss = || miner.mine_v4_impl(&PPH, TS, &below, 42, 1, true, true, Some(&pad)).unwrap();
+        assert_eq!(miss(), None);
+        assert!(miner.v5_lockstep_ok.get().is_some_and(|&v| v != 0));
+        assert_eq!(miner.mine_v4(&PPH, TS, &[0xff; 32], 99, 1, true, true).unwrap(), Some(99));
+        assert_eq!(miss(), None);
     }
 
     /// Exact target brackets and partial batches for all four in-place layouts.
