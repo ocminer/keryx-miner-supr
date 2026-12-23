@@ -1698,6 +1698,231 @@ extern "C" __global__ void __launch_bounds__(32) pom_mine_v5_inplace2_seeded(
     const unsigned long long* h10_seeds, unsigned long long* winner) {
     v5ls_walk_one<2>(wbase, n_tiles, pbase, n_pad, K, p0, p1, p2, p3, t0, t1, t2, t3, n_nonces, inv_n, inv_p, k_pad, h10_seeds, winner);
 }
+
+// Multi-warp ldmatrix in-place lock-step walk (sm_80+).
+// Precomputes per-lane smem byte offsets once outside the K-step loop, loads A and B via
+// ldmatrix.x4, uses a uniform weight/pad base pointer with 32-bit tile indices (widened to u64
+// before * 1024ULL; host guards n_tiles, n_pad <= u32::MAX), 1-lane-per-nonce offset chain with
+// 128-bit LDS snippet loads, and overlaps state_fold(S_t) with the next step's cp.async fetch.
+// Multi-warp blocks (WARPS=4) eliminate per-block smem driver reserve waste on SM80 (164 KiB
+// carveout -> NL=5 x 4 warps = 40 KiB/block = 16 warps/SM balanced 4x4 across schedulers).
+__device__ __forceinline__ void v5ls_st_s16(unsigned int addr, unsigned int val) {
+    asm volatile("st.shared.u16 [%0], %1;" :: "r"(addr), "h"((unsigned short)val) : "memory");
+}
+__device__ __forceinline__ void v5ls_cp_async16(unsigned int saddr, const unsigned char* gptr) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(saddr), "l"(gptr) : "memory");
+}
+__device__ __forceinline__ void v5ls_ldm_x4(
+    unsigned int &r0, unsigned int &r1, unsigned int &r2, unsigned int &r3, unsigned int saddr) {
+    asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(saddr));
+}
+
+template <int NL, int WARPS>
+__device__ __forceinline__ void v5ls_walk_ldsm(
+    const unsigned char* __restrict__ wbase, unsigned long long n_tiles,
+    const unsigned char* __restrict__ pbase, unsigned long long n_pad,
+    unsigned int K, unsigned long long p0, unsigned long long p1, unsigned long long p2, unsigned long long p3,
+    unsigned long long t0, unsigned long long t1, unsigned long long t2, unsigned long long t3,
+    unsigned long long n_nonces, unsigned long long inv_n, unsigned long long inv_p, unsigned int k_pad,
+    const unsigned long long* __restrict__ h10_seeds, unsigned long long* __restrict__ winner) {
+    extern __shared__ unsigned int s_shared[];
+    const unsigned int w = threadIdx.x >> 5, x = threadIdx.x & 31u;
+    const unsigned long long i0 = ((unsigned long long)blockIdx.x * (unsigned long long)WARPS + (unsigned long long)w) * (unsigned long long)NL;
+    if (i0 >= n_nonces) return;
+
+    unsigned int* s_w = s_shared + w * ((unsigned int)NL * 512u);
+    const unsigned int s_w_base = (unsigned int)__cvta_generic_to_shared(s_w);
+
+    // Precompute all constant per-lane shared-memory byte offsets once.
+    const unsigned int r_ld = x & 15u, half_ld = x >> 4;
+    const unsigned int off_a0 = s_w_base + v5ls_sw(r_ld, half_ld * 4u) * 4u;
+    const unsigned int off_a1 = s_w_base + v5ls_sw(r_ld + 16u, half_ld * 4u) * 4u;
+    const unsigned int col0 = (x & 7u) + ((x >> 4) * 8u), bh = (x >> 3) & 1u;
+    const unsigned int off_b0 = s_w_base + (256u + v5ls_sw(col0, bh * 4u)) * 4u;
+    const unsigned int off_b1 = s_w_base + (256u + v5ls_sw(col0 + 16u, bh * 4u)) * 4u;
+
+    const unsigned int p_t0 = x, col_t0 = p_t0 >> 1, half_t0 = p_t0 & 1u;
+    const unsigned int off_t0 = s_w_base + (256u + col_t0 * 8u + ((half_t0 ^ ((col_t0 >> 2) & 1u)) * 4u)) * 4u;
+    const unsigned int p_t1 = x + 32u, col_t1 = p_t1 >> 1, half_t1 = p_t1 & 1u;
+    const unsigned int off_t1 = s_w_base + (256u + col_t1 * 8u + ((half_t1 ^ ((col_t1 >> 2) & 1u)) * 4u)) * 4u;
+    const unsigned int g_off0 = p_t0 * 16u, g_off1 = p_t1 * 16u;
+
+    const unsigned int gid = x >> 2, tig = x & 3u;
+    const unsigned int r0_0 = gid, r1_0 = gid + 8u, r0_1 = gid + 16u, r1_1 = gid + 24u;
+    const unsigned int lo_hi = tig & 1u, w0 = tig >> 1;
+    const unsigned int off_s_cg0 = s_w_base + (2u * v5ls_sw(r0_0, w0)      + lo_hi) * 2u;
+    const unsigned int off_s_cg2 = s_w_base + (2u * v5ls_sw(r0_0, w0 + 4u) + lo_hi) * 2u;
+    const unsigned int off_sf = s_w_base + v5ls_sw(x, 0) * 4u;
+    const unsigned int off_cur = s_w_base + (x * 512u + 256u) * 4u;
+
+    const unsigned long long my_seed = (x < (unsigned int)NL) ? h10_seeds[min(i0 + (unsigned long long)x, n_nonces - 1)] : 0ULL;
+    unsigned int my_off = (x < (unsigned int)NL)
+        ? (unsigned int)v4_barrett_mod(mix64(my_seed ^ V4_OFFSET_FIRST_SALT), n_tiles, inv_n)
+        : 0u;
+
+    #pragma unroll
+    for (int l = 0; l < NL; l++) {
+        const unsigned int off = __shfl_sync(0xffffffffu, my_off, l);
+        const unsigned char* src = wbase + (unsigned long long)off * 1024ULL;
+        v5ls_cp_async16(off_t0 + (unsigned int)l * 2048u, src + g_off0);
+        v5ls_cp_async16(off_t1 + (unsigned int)l * 2048u, src + g_off1);
+    }
+    asm volatile("cp.async.commit_group;");
+
+    unsigned long long hs_mine = 0ULL;
+    #pragma unroll
+    for (int l = 0; l < NL; l++) {
+        unsigned int* st = s_w + (unsigned int)l * 512u;
+        const unsigned long long sd = __shfl_sync(0xffffffffu, my_seed, l);
+        unsigned long long h = mix64(sd ^ (V4_S0_ROW_SALT + (unsigned long long)x));
+        unsigned int row0 = 0u, row1 = 0u;
+        #pragma unroll
+        for (int k4 = 0; k4 < V4_D4; k4++) {
+            h = mix64(h);
+            const unsigned int v = (unsigned int)h;
+            st[v5ls_sw(x, k4)] = v;
+            if (k4 == 0) row0 = v;
+            if (k4 == 1) row1 = v;
+        }
+        // Overlap state_fold(S_0) with tile 1's cp.async fetch.
+        const unsigned long long hs = v5_fast_state_fold(row0, row1, x);
+        if (x == (unsigned int)l) hs_mine = hs;
+    }
+    __syncwarp();
+
+    const unsigned int inv00 = r0_0 * 0xC2B2AE35u + (tig * 2u) * 0x85EBCA6Bu;
+    const unsigned int inv01 = r1_0 * 0xC2B2AE35u + (tig * 2u) * 0x85EBCA6Bu;
+    const unsigned int inv10 = r0_1 * 0xC2B2AE35u + (tig * 2u) * 0x85EBCA6Bu;
+    const unsigned int inv11 = r1_1 * 0xC2B2AE35u + (tig * 2u) * 0x85EBCA6Bu;
+
+    for (unsigned int step = 1u; step <= K; step++) {
+        asm volatile("cp.async.wait_group 0;");
+        __syncwarp();
+        const bool has_next = (step < K);
+        const bool pad = has_next && v5_fast_is_pad_step(step + 1u, K, k_pad);
+        const unsigned char* base_ptr = pad ? pbase : wbase;
+        if (has_next && x < (unsigned int)NL) {
+            uint4 q0, q1;
+            asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(q0.x), "=r"(q0.y), "=r"(q0.z), "=r"(q0.w) : "r"(off_cur));
+            asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(q1.x), "=r"(q1.y), "=r"(q1.z), "=r"(q1.w) : "r"(off_cur + 16u));
+            unsigned long long sf = mix64((unsigned long long)q0.x);
+            sf = mix64(sf ^ (unsigned long long)q0.y); sf = mix64(sf ^ (unsigned long long)q0.z); sf = mix64(sf ^ (unsigned long long)q0.w);
+            sf = mix64(sf ^ (unsigned long long)q1.x); sf = mix64(sf ^ (unsigned long long)q1.y); sf = mix64(sf ^ (unsigned long long)q1.z); sf = mix64(sf ^ (unsigned long long)q1.w);
+            const unsigned long long raw = mix64(my_seed ^ (unsigned long long)(step + 1u) * V4_OFFSET_STEP_SALT ^ sf ^ hs_mine);
+            my_off = pad ? (unsigned int)v4_barrett_mod(raw, n_pad, inv_p) : (unsigned int)v4_barrett_mod(raw, n_tiles, inv_n);
+        }
+
+        const unsigned int step_base = step * 0x9E3779B9u;
+        const unsigned int base00 = step_base + inv00, base01 = step_base + inv01;
+        const unsigned int base10 = step_base + inv10, base11 = step_base + inv11;
+
+        #pragma unroll
+        for (int l = 0; l < NL; l++) {
+            const unsigned int off = __shfl_sync(0xffffffffu, my_off, l);
+            const unsigned char* next_src = base_ptr + (unsigned long long)off * 1024ULL;
+            const unsigned int l_off = (unsigned int)l * 2048u;
+
+            unsigned int a[2][4], bs[4][2];
+            v5ls_ldm_x4(a[0][0], a[0][1], a[0][2], a[0][3], off_a0 + l_off);
+            v5ls_ldm_x4(a[1][0], a[1][1], a[1][2], a[1][3], off_a1 + l_off);
+            v5ls_ldm_x4(bs[0][0], bs[0][1], bs[1][0], bs[1][1], off_b0 + l_off);
+            v5ls_ldm_x4(bs[2][0], bs[2][1], bs[3][0], bs[3][1], off_b1 + l_off);
+            __syncwarp();
+            if (has_next) {
+                v5ls_cp_async16(off_t0 + l_off, next_src + g_off0);
+                v5ls_cp_async16(off_t1 + l_off, next_src + g_off1);
+            }
+
+            #pragma unroll
+            for (unsigned int cg = 0; cg < 4; cg++) {
+                int c0 = 0, c1 = 0, c2 = 0, c3 = 0, d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                             : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
+                             : "r"(a[0][0]), "r"(a[0][1]), "r"(a[0][2]), "r"(a[0][3]), "r"(bs[cg][0]), "r"(bs[cg][1]));
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                             : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+                             : "r"(a[1][0]), "r"(a[1][1]), "r"(a[1][2]), "r"(a[1][3]), "r"(bs[cg][0]), "r"(bs[cg][1]));
+                const unsigned int j0 = (cg * 8u) * 0x85EBCA6Bu, j1 = j0 + 0x85EBCA6Bu;
+                unsigned int z0 = (unsigned int)c0 ^ (base00 + j0), z1 = (unsigned int)c1 ^ (base00 + j1);
+                unsigned int z2 = (unsigned int)c2 ^ (base01 + j0), z3 = (unsigned int)c3 ^ (base01 + j1);
+                unsigned int z4 = (unsigned int)d0 ^ (base10 + j0), z5 = (unsigned int)d1 ^ (base10 + j1);
+                unsigned int z6 = (unsigned int)d2 ^ (base11 + j0), z7 = (unsigned int)d3 ^ (base11 + j1);
+                z0 *= 0x9E3779B9u; z1 *= 0x9E3779B9u; z2 *= 0x9E3779B9u; z3 *= 0x9E3779B9u;
+                z4 *= 0x9E3779B9u; z5 *= 0x9E3779B9u; z6 *= 0x9E3779B9u; z7 *= 0x9E3779B9u;
+                z0 ^= z0 >> 16; z1 ^= z1 >> 16; z2 ^= z2 >> 16; z3 ^= z3 >> 16;
+                z4 ^= z4 >> 16; z5 ^= z5 >> 16; z6 ^= z6 >> 16; z7 ^= z7 >> 16;
+                z0 *= 0x85EBCA6Bu; z1 *= 0x85EBCA6Bu; z2 *= 0x85EBCA6Bu; z3 *= 0x85EBCA6Bu;
+                z4 *= 0x85EBCA6Bu; z5 *= 0x85EBCA6Bu; z6 *= 0x85EBCA6Bu; z7 *= 0x85EBCA6Bu;
+                z0 ^= z0 >> 13; z1 ^= z1 >> 13; z2 ^= z2 >> 13; z3 ^= z3 >> 13;
+                z4 ^= z4 >> 13; z5 ^= z5 >> 13; z6 ^= z6 >> 13; z7 ^= z7 >> 13;
+                const unsigned int sb = ((cg < 2u) ? off_s_cg0 : off_s_cg2) + l_off + ((cg & 1u) * 8u);
+                v5ls_st_s16(sb,        __byte_perm(z0, z1, 0x0040u));
+                v5ls_st_s16(sb + 256u, __byte_perm(z2, z3, 0x0040u));
+                v5ls_st_s16(sb + 512u, __byte_perm(z4, z5, 0x0040u));
+                v5ls_st_s16(sb + 768u, __byte_perm(z6, z7, 0x0040u));
+            }
+            __syncwarp();
+        }
+        asm volatile("cp.async.commit_group;");
+        if (has_next) {
+            #pragma unroll
+            for (int l = 0; l < NL; l++) {
+                uint2 v;
+                asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "r"(off_sf + (unsigned int)l * 2048u));
+                const unsigned long long hs = v5_fast_state_fold(v.x, v.y, x);
+                if (x == (unsigned int)l) hs_mine = hs;
+            }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;");
+    __syncwarp();
+    #pragma unroll
+    for (int l = 0; l < NL; l++) {
+        unsigned int* st = s_w + (unsigned int)l * 512u;
+        unsigned int row4[V4_D4];
+        #pragma unroll
+        for (int k4 = 0; k4 < V4_D4; k4++) row4[k4] = st[v5ls_sw(x, k4)];
+        b3_hash_row32(row4, st + 256u + x * 8u);
+    }
+    __syncwarp();
+    unsigned int src_off = 256u, dst_off = 0u;
+    for (unsigned int n = 32u; n > 1; n >>= 1) {
+        const unsigned int parents = n / 2;
+        for (unsigned int j = x; j < (unsigned int)NL * parents; j += 32u) {
+            const unsigned int l = j / parents, node = j % parents;
+            unsigned int* st = s_w + l * 512u;
+            b3_hash_pair(st + src_off + node * 16u, st + dst_off + node * 8u);
+        }
+        __syncwarp();
+        unsigned int temp = src_off; src_off = dst_off; dst_off = temp;
+    }
+    if (x < (unsigned int)NL && i0 + (unsigned long long)x < n_nonces) {
+        unsigned int* src = s_w + x * 512u + src_off;
+        const unsigned long long fin = (unsigned long long)src[0] | ((unsigned long long)src[1] << 32);
+        unsigned long long pv[4]; pom_pow_fold(fin, p0, p1, p2, p3, pv);
+        if (pom_le_leq(pv, t0, t1, t2, t3)) atomicMin(winner, i0 + (unsigned long long)x);
+    }
+}
+
+// 5 nonces/warp x 4 warps/block = 20 nonces/block, 40 KiB shared memory (sm_80+: 16 warps/SM on GA100).
+extern "C" __global__ void __launch_bounds__(128) pom_mine_v5_inplace5_ldsm_seeded(
+    const unsigned char* wbase, unsigned long long n_tiles, const unsigned char* pbase, unsigned long long n_pad,
+    unsigned int K, unsigned long long p0, unsigned long long p1, unsigned long long p2, unsigned long long p3,
+    unsigned long long t0, unsigned long long t1, unsigned long long t2, unsigned long long t3,
+    unsigned long long n_nonces, unsigned long long inv_n, unsigned long long inv_p, unsigned int k_pad,
+    const unsigned long long* h10_seeds, unsigned long long* winner) {
+    v5ls_walk_ldsm<5, 4>(wbase, n_tiles, pbase, n_pad, K, p0, p1, p2, p3, t0, t1, t2, t3, n_nonces, inv_n, inv_p, k_pad, h10_seeds, winner);
+}
+// 6 nonces/warp x 4 warps/block = 24 nonces/block, 48 KiB shared memory.
+extern "C" __global__ void __launch_bounds__(128) pom_mine_v5_inplace6_ldsm_seeded(
+    const unsigned char* wbase, unsigned long long n_tiles, const unsigned char* pbase, unsigned long long n_pad,
+    unsigned int K, unsigned long long p0, unsigned long long p1, unsigned long long p2, unsigned long long p3,
+    unsigned long long t0, unsigned long long t1, unsigned long long t2, unsigned long long t3,
+    unsigned long long n_nonces, unsigned long long inv_n, unsigned long long inv_p, unsigned int k_pad,
+    const unsigned long long* h10_seeds, unsigned long long* winner) {
+    v5ls_walk_ldsm<6, 4>(wbase, n_tiles, pbase, n_pad, K, p0, p1, p2, p3, t0, t1, t2, t3, n_nonces, inv_n, inv_p, k_pad, h10_seeds, winner);
+}
 #else
 extern "C" __global__ void pom_mine_v5_lockstep_seeded(
     const unsigned char*, unsigned long long, const unsigned char*, unsigned long long,
@@ -1718,6 +1943,18 @@ extern "C" __global__ void pom_mine_v5_inplace4_seeded(
     unsigned long long, unsigned long long, unsigned long long, unsigned int,
     const unsigned long long*, unsigned long long*) {}
 extern "C" __global__ void pom_mine_v5_inplace2_seeded(
+    const unsigned char*, unsigned long long, const unsigned char*, unsigned long long,
+    unsigned int, unsigned long long, unsigned long long, unsigned long long, unsigned long long,
+    unsigned long long, unsigned long long, unsigned long long, unsigned long long,
+    unsigned long long, unsigned long long, unsigned long long, unsigned int,
+    const unsigned long long*, unsigned long long*) {}
+extern "C" __global__ void pom_mine_v5_inplace5_ldsm_seeded(
+    const unsigned char*, unsigned long long, const unsigned char*, unsigned long long,
+    unsigned int, unsigned long long, unsigned long long, unsigned long long, unsigned long long,
+    unsigned long long, unsigned long long, unsigned long long, unsigned long long,
+    unsigned long long, unsigned long long, unsigned long long, unsigned int,
+    const unsigned long long*, unsigned long long*) {}
+extern "C" __global__ void pom_mine_v5_inplace6_ldsm_seeded(
     const unsigned char*, unsigned long long, const unsigned char*, unsigned long long,
     unsigned int, unsigned long long, unsigned long long, unsigned long long, unsigned long long,
     unsigned long long, unsigned long long, unsigned long long, unsigned long long,

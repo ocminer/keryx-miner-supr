@@ -7,11 +7,12 @@ struct KeryxVkPad {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     uint64_t address = 0, tiles = 0, seed[4]{};
-    VkPipeline fill_pipe = VK_NULL_HANDLE, walk_pipe = VK_NULL_HANDLE;
-    VkPipelineLayout fill_pl = VK_NULL_HANDLE, walk_pl = VK_NULL_HANDLE;
-    VkShaderModule fill_sm = VK_NULL_HANDLE, walk_sm = VK_NULL_HANDLE;
+    VkPipeline fill_pipe = VK_NULL_HANDLE, walk_pipe = VK_NULL_HANDLE, seed_pipe = VK_NULL_HANDLE;
+    VkPipelineLayout fill_pl = VK_NULL_HANDLE, walk_pl = VK_NULL_HANDLE, seed_pl = VK_NULL_HANDLE;
+    VkShaderModule fill_sm = VK_NULL_HANDLE, walk_sm = VK_NULL_HANDLE, seed_sm = VK_NULL_HANDLE;
     uint32_t nonces_per_group = 8;
     uint32_t preferred_batch = 1024;
+    bool seeded = false; // selected walk kernel consumes precomputed seeds from CHASE.tile[idx]
     bool tuned = false;
     bool bucket_ok = true; // cleared when the bucket lookup is disabled or fails its exactness gate
 };
@@ -50,10 +51,13 @@ static void keryx_vk_pad_free(KeryxLlama* h) {
     auto& p = *h->pad;
     if (p.fill_pipe) vkDestroyPipeline(h->dev, p.fill_pipe, nullptr);
     if (p.walk_pipe) vkDestroyPipeline(h->dev, p.walk_pipe, nullptr);
+    if (p.seed_pipe) vkDestroyPipeline(h->dev, p.seed_pipe, nullptr);
     if (p.fill_pl) vkDestroyPipelineLayout(h->dev, p.fill_pl, nullptr);
     if (p.walk_pl) vkDestroyPipelineLayout(h->dev, p.walk_pl, nullptr);
+    if (p.seed_pl) vkDestroyPipelineLayout(h->dev, p.seed_pl, nullptr);
     if (p.fill_sm) vkDestroyShaderModule(h->dev, p.fill_sm, nullptr);
     if (p.walk_sm) vkDestroyShaderModule(h->dev, p.walk_sm, nullptr);
+    if (p.seed_sm) vkDestroyShaderModule(h->dev, p.seed_sm, nullptr);
     delete h->pad;
     h->pad = nullptr;
 }
@@ -119,6 +123,43 @@ static bool keryx_vk_pad_ensure(KeryxLlama* h, const uint64_t seed[4], uint64_t 
     return true;
 }
 
+// Single-submission dispatch for seeded PoM v5 walk kernels: clears winner, runs the 64-thread
+// seed pre-pass into CHASE.tile[0..batch), inserts one compute barrier, then runs the walk.
+static bool run_v5_seeded_dispatch(KeryxLlama* h, VkPipeline seed_pipe, VkPipelineLayout seed_pl,
+                                   VkPipeline walk_pipe, VkPipelineLayout walk_pl, VkDescriptorSet ds,
+                                   const PushWalkV5& pv, uint32_t walk_groups, VkBuffer fill_buf) {
+    vkResetCommandBuffer(h->cmd, 0);
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(h->cmd, &bi);
+    VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+    vkCmdPipelineBarrier(h->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &ready, 0, nullptr, 0, nullptr);
+    if (fill_buf) {
+        vkCmdFillBuffer(h->cmd, fill_buf, 0, VK_WHOLE_SIZE, NO_WINNER);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                           VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+        vkCmdPipelineBarrier(h->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+    vkCmdBindPipeline(h->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, seed_pipe);
+    vkCmdBindDescriptorSets(h->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, seed_pl, 0, 1, &ds, 0, nullptr);
+    vkCmdPushConstants(h->cmd, seed_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pv), &pv);
+    vkCmdDispatch(h->cmd, (pv.walk.batch + 63u) / 64u, 1, 1);
+    VkMemoryBarrier sb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
+    vkCmdPipelineBarrier(h->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &sb, 0, nullptr, 0, nullptr);
+    vkCmdBindPipeline(h->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, walk_pipe);
+    vkCmdBindDescriptorSets(h->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, walk_pl, 0, 1, &ds, 0, nullptr);
+    vkCmdPushConstants(h->cmd, walk_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pv), &pv);
+    vkCmdDispatch(h->cmd, walk_groups, 1, 1);
+    VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+    vkCmdPipelineBarrier(h->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &hb, 0, nullptr, 0, nullptr);
+    vkEndCommandBuffer(h->cmd);
+    return submit_and_wait(h);
+}
+
 // Pipelines belong to one model owner/card. Only exact candidates compete with
 // the established kernel, and a small timing difference retains that fallback.
 static bool keryx_vk_tune_v5(KeryxLlama* h, PushWalkV5& job) {
@@ -147,16 +188,25 @@ static bool keryx_vk_tune_v5(KeryxLlama* h, PushWalkV5& job) {
         (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT);
     struct Choice {
         VkPipeline pipe; VkPipelineLayout layout; VkShaderModule shader;
-        uint32_t npg; const char* name; double seconds = 0; bool exact = true;
+        uint32_t npg; const char* name; bool seeded = false; double seconds = 0; bool exact = true;
     };
-    std::vector<Choice> choices{{pad.walk_pipe,pad.walk_pl,pad.walk_sm,8,"established"}};
-    auto add = [&](const uint32_t* code, size_t bytes, uint32_t wave, uint32_t npg, const char* name) {
+    std::vector<Choice> choices{{pad.walk_pipe,pad.walk_pl,pad.walk_sm,8,"established",false}};
+    // Seeded pipelined variants store up to 32768 u64 seeds in chase_buf[0] (binding 3).
+    // Two-phase scratch allocates tp_batch * 257 u64s (>= 32768 when tp_batch >= 128).
+    const bool has_seed_buf = h->chase_buf[0] != VK_NULL_HANDLE && (uint64_t)h->tp_batch * 257ULL >= 32768ULL;
+    if (usable && has_seed_buf && !pad.seed_pipe) {
+        pad.seed_pipe = make_pipeline(h, SEED_V5_SPV, sizeof(SEED_V5_SPV), sizeof(PushWalkV5), &pad.seed_sm, &pad.seed_pl);
+    }
+    const bool can_seed = has_seed_buf && pad.seed_pipe != VK_NULL_HANDLE
+        && (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0;
+    auto add = [&](const uint32_t* code, size_t bytes, uint32_t wave, uint32_t npg, const char* name, bool seeded = false) {
+        if (seeded && !can_seed) return;
         if (wave < control.minSubgroupSize || wave > control.maxSubgroupSize) return;
         // Fixed-wave GCN reports no requiredSubgroupSizeStages: its native
         // width is already guaranteed. Only request a width when supported.
         const bool request_wave = (control.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
         if (!request_wave && (control.minSubgroupSize != wave || control.maxSubgroupSize != wave)) return;
-        Choice c{VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,npg,name};
+        Choice c{VK_NULL_HANDLE,VK_NULL_HANDLE,VK_NULL_HANDLE,npg,name,seeded};
         c.pipe = make_pipeline(h,code,bytes,sizeof(PushWalkV5),&c.shader,&c.layout,request_wave ? wave : 0,false,true);
         if (c.pipe) choices.push_back(c);
     };
@@ -164,9 +214,14 @@ static bool keryx_vk_tune_v5(KeryxLlama* h, PushWalkV5& job) {
         if (keryx_vk_coopmat_int8(h->gpu)) {
             add(WALK_V5_CM_SPV,sizeof(WALK_V5_CM_SPV),32,1,"matrix");
             add(WALK_V5_RESOLVED_SPV,sizeof(WALK_V5_RESOLVED_SPV),32,1,"matrix-resolved");
+            add(WALK_V5_CM_PIPE_SPV,sizeof(WALK_V5_CM_PIPE_SPV),32,1,"matrix-pipe",true);
+            add(WALK_V5_CM_TR8_SPV,sizeof(WALK_V5_CM_TR8_SPV),32,1,"matrix-rdna4-tr8",true);
         }
-        if (keryx_vk_integer_dot_product(h->gpu) && (subgroup.subgroupSize==32 || subgroup.subgroupSize==64))
+        if (keryx_vk_integer_dot_product(h->gpu) && (subgroup.subgroupSize==32 || subgroup.subgroupSize==64)) {
             add(WALK_V5_REDUCE_SPV,sizeof(WALK_V5_REDUCE_SPV),subgroup.subgroupSize,8,"subgroup-dot");
+            if (subgroup.subgroupSize == 64 || (control.minSubgroupSize <= 64 && control.maxSubgroupSize >= 64))
+                add(WALK_V5_RED1N_SPV,sizeof(WALK_V5_RED1N_SPV),64,1,"subgroup-dot-1n",true);
+        }
     }
     auto dispose = [&](Choice& c) {
         vkDestroyPipeline(h->dev,c.pipe,nullptr);
@@ -174,7 +229,11 @@ static bool keryx_vk_tune_v5(KeryxLlama* h, PushWalkV5& job) {
         vkDestroyShaderModule(h->dev,c.shader,nullptr);
     };
     auto run = [&](const Choice& c, const PushWalkV5& p, uint32_t& winner) {
-        if (!run_dispatch(h,c.pipe,c.layout,h->walk_ds,&p,sizeof(p),(p.walk.batch+c.npg-1)/c.npg,h->winner_buf,true)) return false;
+        const uint32_t groups = (p.walk.batch + c.npg - 1) / c.npg;
+        const bool dispatched = c.seeded
+            ? run_v5_seeded_dispatch(h, pad.seed_pipe, pad.seed_pl, c.pipe, c.layout, h->walk_ds, p, groups, h->winner_buf)
+            : run_dispatch(h, c.pipe, c.layout, h->walk_ds, &p, sizeof(p), groups, h->winner_buf, true);
+        if (!dispatched) return false;
         memcpy(&winner,h->winner_map,4); return true;
     };
     bool ok = true;
@@ -234,15 +293,20 @@ static bool keryx_vk_tune_v5(KeryxLlama* h, PushWalkV5& job) {
     if (ok && mode) for(size_t i=1;i<choices.size();++i) if(choices[i].exact &&
         ((strcmp(mode,"cm")==0 && strcmp(choices[i].name,"matrix")==0) ||
          (strcmp(mode,"resolved")==0 && strcmp(choices[i].name,"matrix-resolved")==0) ||
-         (strcmp(mode,"reduce")==0 && strcmp(choices[i].name,"subgroup-dot")==0))) best=i;
+         (strcmp(mode,"cm-pipe")==0 && strcmp(choices[i].name,"matrix-pipe")==0) ||
+         (strcmp(mode,"tr8")==0 && strcmp(choices[i].name,"matrix-rdna4-tr8")==0) ||
+         (strcmp(mode,"reduce")==0 && strcmp(choices[i].name,"subgroup-dot")==0) ||
+         (strcmp(mode,"red1n")==0 && strcmp(choices[i].name,"subgroup-dot-1n")==0))) best=i;
     // Tune bounded sub-dispatches on this card/model as well. Small fixed
     // batches can leave a large GPU underfilled and spend unnecessary CPU time
-    // submitting fences. Keep each selected launch below 20 ms.
+    // submitting fences. Keep WDDM below 20 ms and Linux below 45 ms (matching CUDA).
     if (ok && usable) {
 #ifdef _WIN32
         const unsigned n_sizes = 3; // WDDM: keep the established bound
+        const double max_dispatch_sec = 0.020;
 #else
         const unsigned n_sizes = 5;
+        const double max_dispatch_sec = 0.045;
 #endif
         const uint32_t sizes[] = {1024,4096,8192,16384,32768};
         double seconds[5]{};
@@ -258,7 +322,7 @@ static bool keryx_vk_tune_v5(KeryxLlama* h, PushWalkV5& job) {
         if (ok) for(unsigned i=0;i<n_sizes;++i) {
             const double elapsed=seconds[i]/4.0, candidate=sizes[i]/elapsed;
             KERYX_LOG_INFO("keryx-llama-vk: v5 device %zu dispatch %u: %.3f ms\n",h->gpu,sizes[i],elapsed*1000.0);
-            if(elapsed>0 && elapsed<=0.020 && candidate>rate*1.005) {
+            if(elapsed>0 && elapsed<=max_dispatch_sec && candidate>rate*1.005) {
                 pad.preferred_batch=sizes[i];rate=candidate;
             }
         }
@@ -268,7 +332,7 @@ static bool keryx_vk_tune_v5(KeryxLlama* h, PushWalkV5& job) {
     if (!ok) return false;
     for(size_t i=0;i<choices.size();++i) if(i!=best) dispose(choices[i]);
     pad.walk_pipe=choices[best].pipe; pad.walk_pl=choices[best].layout;pad.walk_sm=choices[best].shader;
-    pad.nonces_per_group=choices[best].npg;pad.tuned=ok;
+    pad.nonces_per_group=choices[best].npg; pad.seeded=choices[best].seeded; pad.tuned=ok;
     if(ok) KERYX_LOG_INFO("keryx-llama-vk: v5 selected %s on device %zu (%u nonces/workgroup, %u nonces/dispatch)\n",choices[best].name,h->gpu,pad.nonces_per_group,pad.preferred_batch);
     return ok;
 }
@@ -312,7 +376,11 @@ int64_t keryx_llama_pom_mine_v5(KeryxLlama* h, const uint64_t p[4], const uint64
         pv.reserved = h->pad->bucket_ok ? h->bucket_code : 0;
         if (!keryx_vk_tune_v5(h, pv)) return -2;
         const uint32_t npg = h->pad->nonces_per_group;
-        if (!run_dispatch(h, h->pad->walk_pipe, h->pad->walk_pl, h->walk_ds, &pv, sizeof(pv), (batch + npg - 1) / npg, h->winner_buf, true)) return -2;
+        const uint32_t groups = (batch + npg - 1) / npg;
+        const bool dispatched = h->pad->seeded
+            ? run_v5_seeded_dispatch(h, h->pad->seed_pipe, h->pad->seed_pl, h->pad->walk_pipe, h->pad->walk_pl, h->walk_ds, pv, groups, h->winner_buf)
+            : run_dispatch(h, h->pad->walk_pipe, h->pad->walk_pl, h->walk_ds, &pv, sizeof(pv), groups, h->winner_buf, true);
+        if (!dispatched) return -2;
         uint32_t w; memcpy(&w, h->winner_map, 4);
         return w == NO_WINNER ? -1 : (int64_t)w;
     } catch (...) { return -2; }

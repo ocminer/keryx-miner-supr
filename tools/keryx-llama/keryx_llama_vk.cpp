@@ -71,6 +71,18 @@ static const uint32_t WALK_V5_RESOLVED_SPV[] =
 static const uint32_t WALK_V5_REDUCE_SPV[] =
 #include "pom_walk_v5_reduce_vk.spv.inc"
 ;
+static const uint32_t SEED_V5_SPV[] =
+#include "pom_seed_v5_vk.spv.inc"
+;
+static const uint32_t WALK_V5_CM_PIPE_SPV[] =
+#include "pom_walk_v5_cm_pipe_vk.spv.inc"
+;
+static const uint32_t WALK_V5_CM_TR8_SPV[] =
+#include "pom_walk_v5_cm_tr8_vk.spv.inc"
+;
+static const uint32_t WALK_V5_RED1N_SPV[] =
+#include "pom_walk_v5_red1n_vk.spv.inc"
+;
 static const uint32_t PAD_V5_FILL_SPV[] =
 #include "pom_v5_pad_fill_vk.spv.inc"
 ;

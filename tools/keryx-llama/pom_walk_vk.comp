@@ -1,5 +1,5 @@
 #version 460
-#ifdef POM_V5_CM
+#if defined(POM_V5_CM) || defined(POM_V5_CM_PIPE) || defined(POM_V5_CM_TR8)
 #define POM_TP_CM 1
 #define POM_TP_CM_SINGLE 1
 #endif
@@ -34,9 +34,11 @@
 #extension GL_EXT_integer_dot_product : require
 #endif
 #extension GL_EXT_control_flow_attributes : require
-#if defined(POM_V5_CM) || defined(POM_V5_REDUCE)
+#if defined(POM_V5_CM) || defined(POM_V5_CM_PIPE) || defined(POM_V5_CM_TR8) || defined(POM_V5_REDUCE) || defined(POM_V5_RED1N)
 #extension GL_KHR_shader_subgroup_shuffle_relative : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #endif
 #ifdef POM_TP_CM
 // RDNA3+/CDNA matrix cores: the 32x32x32 int8 state transition as 8 cooperative-matrix
@@ -50,7 +52,7 @@
 
 #if defined(POM_TP_CM_SINGLE)
 layout(local_size_x = 32) in;
-#elif defined(POM_CHASE) || defined(POM_TP_CM)
+#elif defined(POM_CHASE) || defined(POM_TP_CM) || defined(POM_V5_RED1N)
 layout(local_size_x = 64) in;
 #else
 layout(local_size_x = 256) in;
@@ -142,7 +144,14 @@ const uint64_t V4_S0_ROW_SALT       = 0x03421325594C3C51UL;
 const uint64_t V4_OFFSET_FIRST_SALT = 0x6D1CCF96AC4D76F9UL;
 const uint64_t V4_OFFSET_STEP_SALT  = 0x89050E78D34609EFUL;
 
-#if defined(POM_TP_CM)
+#if defined(POM_V5_CM_TR8)
+// RDNA4 (GFX12) transposed word-packed walk: tile (256 u32) + state (256 u32) in ONE 2048 B array!
+const uint V5T_STRIDE = 8u;
+const uint V5T_STATE = 32u * V5T_STRIDE;
+shared uint v5t_mem[64u * V5T_STRIDE];
+#define cm_tile v5t_mem
+#define scratch v5t_mem
+#elif defined(POM_TP_CM)
 // Two sub-nonces per 64-lane workgroup. Per sub-nonce: the tile (32 columns of 32 B, as u32
 // words, column stride 12 words) and the state (32 rows of 32 B as int8, row stride 48 B) laid
 // out so the fragment loads stay 16-byte aligned with at most 2-way LDS bank conflicts, plus a
@@ -177,6 +186,10 @@ shared uint   cm_layout[256];
 const uint V4_TP_STRIP_V4 = 128u;
 shared uvec4 tile4[V4_NPG * V4_TP_STRIP_V4];
 shared uint scratch[8];   // the uint-strip helpers are unused here but must compile
+#elif defined(POM_V5_RED1N)
+// 1 nonce per wave64 (MI50 / gfx906 / RDNA2 wave64): 64 uvec4 tile + 32 uvec4 Merkle ping-pong = 1536 B LDS.
+shared uvec4 tile4[96];
+shared uint scratch[8];
 #else
 shared uint scratch[V4_NPG * V4_SP_STRIP_U32];   // 12 KB
 #endif
@@ -303,10 +316,13 @@ int dp4(uint a, uint b, int acc) {
 }
 
 // rho8 finalizer -> low byte (pom_v4.rs rho8).
+// Only bits 0..7 and 13..20 of the second product are read, which depend solely on the low 21 bits
+// of both factors — allowing exact 24-bit full-rate v_mul_u32_u24 on AMD GPUs.
 uint rho8(int acc, uint tweak) {
     uint z = uint(acc) ^ tweak;
     z *= 0x9E3779B9u; z ^= z >> 16;
-    z *= 0x85EBCA6Bu; z ^= z >> 13;
+    z = (z & 0x1FFFFFu) * 0x0BCA6Bu;
+    z ^= z >> 13;
     return z & 0xffu;
 }
 
@@ -763,6 +779,441 @@ void main() {
     }
     barrier();
     finish(row4,0u,lane,gsub,live);
+}
+
+#elif defined(POM_V5_CM_PIPE)
+// Pipelined PoM v5 cooperative-matrix walk (RDNA3/RDNA4 wave32):
+// - Reads precomputed seeds from CHASE.tile[gsub] (eliminates inlined Keccak st[25] VGPR bloat)
+// - Keeps chunk-0 snippet in registers + subgroupBroadcastFirst SALU offset chain + resolve_tile
+// - Issues step+1 tile loads before 8x coopMatMulAdd and hides state_fold behind VRAM arrival
+// - 16-way interleaved rho8 per rb before 16x ds_write_b8 (eliminates ACO memory-model p_barrier stalls)
+// - Uses subgroupMemoryBarrierShared() only (wave32 lockstep)
+void main() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint gsub = gl_WorkGroupID.x;
+    const bool live = gsub < pc.batch;
+    const uint64_t seed_raw = CHASE.tile[live ? gsub : 0u];
+    const uint64_t seed = uint64_t(subgroupBroadcastFirst(uint(seed_raw))) |
+                          (uint64_t(subgroupBroadcastFirst(uint(seed_raw >> 32))) << 32);
+    const bool lds_table = false;
+
+    for (uint i = lane; i < 256u; i += 32u) cm_layout[i] = i;
+    subgroupMemoryBarrierShared();
+    coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> layout_pos;
+    coopMatLoad(layout_pos, cm_layout, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    uint tweak_pos[8], state_pos[8];
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        const uint pos = uint(layout_pos[i]), r = pos >> 4, c = pos & 15u;
+        tweak_pos[i] = r * 0xC2B2AE35u + c * 0x85EBCA6Bu;
+        state_pos[i] = r * CM_STATE_STRIDE + c;
+    }
+    subgroupMemoryBarrierShared();
+
+    uint row4[8]; initial_row(seed, lane, row4);
+    [[unroll]] for (uint w = 0u; w < 8u; ++w)
+        [[unroll]] for (uint b = 0u; b < 4u; ++b)
+            cm_state[0][lane * CM_STATE_STRIDE + w * 4u + b] = int8_t(row4[w] >> (8u * b));
+
+    uint64_t h_cur = mix64((uint64_t(row4[0]) | (uint64_t(row4[1]) << 32)) ^ uint64_t(lane));
+    [[unroll]] for (uint mask = 16u; mask > 0u; mask >>= 1u)
+        h_cur ^= uint64_t(subgroupShuffleXor(uint(h_cur), mask)) | (uint64_t(subgroupShuffleXor(uint(h_cur >> 32), mask)) << 32);
+    h_cur = uint64_t(subgroupBroadcastFirst(uint(h_cur))) | (uint64_t(subgroupBroadcastFirst(uint(h_cur >> 32))) << 32);
+
+    const uint col0 = (lane >> 1), col1 = col0 + 16u, word = (lane & 1u) * 4u;
+    const uint64_t woff = uint64_t(word * 4u);
+
+    uvec4 snip0, snip1;
+    {
+        const uint64_t off0 = mod_tiles(mix64(seed ^ V4_OFFSET_FIRST_SALT));
+        uint64_t first;
+        uint64_t res = resolve_tile(off0, lds_table, first);
+        res = uint64_t(subgroupBroadcastFirst(uint(res))) | (uint64_t(subgroupBroadcastFirst(uint(res >> 32))) << 32);
+        const uvec4 q0 = Tensor16(lane_chunk_addr(res, col0, lds_table) + woff).q[0];
+        const uvec4 q1 = Tensor16(lane_chunk_addr(res, col1, lds_table) + woff).q[0];
+        snip0 = uvec4(subgroupShuffle(q0.x, 0u), subgroupShuffle(q0.y, 0u), subgroupShuffle(q0.z, 0u), subgroupShuffle(q0.w, 0u));
+        snip1 = uvec4(subgroupShuffle(q0.x, 1u), subgroupShuffle(q0.y, 1u), subgroupShuffle(q0.z, 1u), subgroupShuffle(q0.w, 1u));
+        cm_tile[col0 * CM_TILE_STRIDE + word + 0u] = q0.x; cm_tile[col0 * CM_TILE_STRIDE + word + 1u] = q0.y;
+        cm_tile[col0 * CM_TILE_STRIDE + word + 2u] = q0.z; cm_tile[col0 * CM_TILE_STRIDE + word + 3u] = q0.w;
+        cm_tile[col1 * CM_TILE_STRIDE + word + 0u] = q1.x; cm_tile[col1 * CM_TILE_STRIDE + word + 1u] = q1.y;
+        cm_tile[col1 * CM_TILE_STRIDE + word + 2u] = q1.z; cm_tile[col1 * CM_TILE_STRIDE + word + 3u] = q1.w;
+        subgroupMemoryBarrierShared();
+    }
+
+    for (uint step = 1u; step <= pc.k; ++step) {
+        const bool has_next = (step < pc.k);
+        uvec4 nq0 = uvec4(0u), nq1 = uvec4(0u);
+        if (has_next) {
+            uint64_t sf = mix64(uint64_t(subgroupBroadcastFirst(snip0.x)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip0.y)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip0.z)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip0.w)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip1.x)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip1.y)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip1.z)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip1.w)));
+            const uint64_t raw = mix64(seed ^ (uint64_t(step + 1u) * V4_OFFSET_STEP_SALT) ^ sf ^ h_cur);
+            const bool pad_step = ((step + 1u) * pc.k_pad) >> 8 != (step * pc.k_pad) >> 8;
+            const uint64_t mn = pad_step ? pc.n_pad : pc.n_tiles;
+            const uint64_t mr = raw - mulhi64(raw, pad_step ? pc.pad_inv : pc.n_tiles_inv) * mn;
+            const uint64_t off = (pad_step ? pc.n_tiles : 0UL) + (mr >= mn ? mr - mn : mr);
+            uint64_t res;
+            if (off >= pc.n_tiles) {
+                const uint64_t byte = (off - pc.n_tiles) * 1024UL;
+                res = page_read64(pc.pad_addr + (byte >> 30) * 8UL) + (byte & 0x3fffffffUL);
+            } else {
+                uint64_t first;
+                res = resolve_tile(off, lds_table, first);
+            }
+            res = uint64_t(subgroupBroadcastFirst(uint(res))) | (uint64_t(subgroupBroadcastFirst(uint(res >> 32))) << 32);
+            nq0 = Tensor16(lane_chunk_addr(res, col0, lds_table) + woff).q[0];
+            nq1 = Tensor16(lane_chunk_addr(res, col1, lds_table) + woff).q[0];
+        }
+
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A[2][2];
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B[2][2];
+        [[unroll]] for (uint rb = 0u; rb < 2u; ++rb) [[unroll]] for (uint kb = 0u; kb < 2u; ++kb)
+            coopMatLoad(A[rb][kb], cm_state[0], rb * 16u * CM_STATE_STRIDE + kb * 16u, CM_STATE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint kb = 0u; kb < 2u; ++kb) [[unroll]] for (uint cb = 0u; cb < 2u; ++cb)
+            coopMatLoad(B[kb][cb], cm_tile, cb * 16u * CM_TILE_STRIDE + kb * 4u, CM_TILE_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+
+        const uint step_base = step * 0x9E3779B9u;
+        [[unroll]] for (uint rb = 0u; rb < 2u; ++rb) {
+            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> a0 = coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> a1 = coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+            a0 = coopMatMulAdd(A[rb][0], B[0][0], a0);
+            a1 = coopMatMulAdd(A[rb][0], B[0][1], a1);
+            a0 = coopMatMulAdd(A[rb][1], B[1][0], a0);
+            a1 = coopMatMulAdd(A[rb][1], B[1][1], a1);
+            const uint tw0 = step_base + rb * (16u * 0xC2B2AE35u);
+            const uint tw1 = tw0 + 16u * 0x85EBCA6Bu;
+            uint z0[8], z1[8];
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) { z0[i] = uint(a0[i]) ^ (tw0 + tweak_pos[i]); z1[i] = uint(a1[i]) ^ (tw1 + tweak_pos[i]); }
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) { z0[i] *= 0x9E3779B9u; z1[i] *= 0x9E3779B9u; }
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) { z0[i] ^= z0[i] >> 16; z1[i] ^= z1[i] >> 16; }
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) { z0[i] = (z0[i] & 0x1FFFFFu) * 0x0BCA6Bu; z1[i] = (z1[i] & 0x1FFFFFu) * 0x0BCA6Bu; }
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) { z0[i] ^= z0[i] >> 13; z1[i] ^= z1[i] >> 13; }
+            const uint s0 = rb * (16u * CM_STATE_STRIDE);
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+                cm_state[0][s0 + state_pos[i]] = int8_t(z0[i]);
+                cm_state[0][s0 + 16u + state_pos[i]] = int8_t(z1[i]);
+            }
+        }
+        subgroupMemoryBarrierShared();
+
+        if (has_next) {
+            uint64_t h = 0UL;
+            [[unroll]] for (uint b = 0u; b < 8u; ++b)
+                h |= uint64_t(uint8_t(cm_state[0][lane * CM_STATE_STRIDE + b])) << (8u * b);
+            h = mix64(h ^ uint64_t(lane));
+            [[unroll]] for (uint mask = 16u; mask > 0u; mask >>= 1u)
+                h ^= uint64_t(subgroupShuffleXor(uint(h), mask)) | (uint64_t(subgroupShuffleXor(uint(h >> 32), mask)) << 32);
+            h_cur = uint64_t(subgroupBroadcastFirst(uint(h))) | (uint64_t(subgroupBroadcastFirst(uint(h >> 32))) << 32);
+
+            snip0 = uvec4(subgroupShuffle(nq0.x, 0u), subgroupShuffle(nq0.y, 0u), subgroupShuffle(nq0.z, 0u), subgroupShuffle(nq0.w, 0u));
+            snip1 = uvec4(subgroupShuffle(nq0.x, 1u), subgroupShuffle(nq0.y, 1u), subgroupShuffle(nq0.z, 1u), subgroupShuffle(nq0.w, 1u));
+            cm_tile[col0 * CM_TILE_STRIDE + word + 0u] = nq0.x; cm_tile[col0 * CM_TILE_STRIDE + word + 1u] = nq0.y;
+            cm_tile[col0 * CM_TILE_STRIDE + word + 2u] = nq0.z; cm_tile[col0 * CM_TILE_STRIDE + word + 3u] = nq0.w;
+            cm_tile[col1 * CM_TILE_STRIDE + word + 0u] = nq1.x; cm_tile[col1 * CM_TILE_STRIDE + word + 1u] = nq1.y;
+            cm_tile[col1 * CM_TILE_STRIDE + word + 2u] = nq1.z; cm_tile[col1 * CM_TILE_STRIDE + word + 3u] = nq1.w;
+            subgroupMemoryBarrierShared();
+        }
+    }
+    [[unroll]] for (uint w = 0u; w < 8u; ++w) {
+        uint v = 0u;
+        [[unroll]] for (uint b = 0u; b < 4u; ++b) v |= uint(uint8_t(cm_state[0][lane * CM_STATE_STRIDE + w * 4u + b])) << (8u * b);
+        row4[w] = v;
+    }
+    subgroupMemoryBarrierShared();
+    finish(row4, 0u, lane, gsub, live);
+}
+
+#elif defined(POM_V5_RED1N)
+// Pipelined PoM v5 1-nonce-per-wave64 int8-dot walk (VEGA20/MI50 & wave64 RDNA2):
+// - External seeds from CHASE.tile[gsub], 100% SALU-uniform snippet fold + barrett + resolve_tile
+// - Lanes 0..31 compute cols 0..15, lanes 32..63 compute cols 16..31, exchanging via subgroupShuffleXor(32)
+// - 8-way interleaved rho8, 128-bit LDS uvec4 tile4, tile-fetch/dp4 overlap, hidden state_fold
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint row = lid & 31u;
+    const uint half_c = lid >> 5;
+    const uint gsub = gl_WorkGroupID.x;
+    const bool live = gsub < pc.batch;
+    const uint64_t seed_raw = CHASE.tile[live ? gsub : 0u];
+    const uint64_t seed = uint64_t(subgroupBroadcastFirst(uint(seed_raw))) |
+                          (uint64_t(subgroupBroadcastFirst(uint(seed_raw >> 32))) << 32);
+    const bool lds_table = false;
+
+    uint row4[8];
+    initial_row(seed, row, row4);
+
+    uint64_t h_cur = mix64((uint64_t(row4[0]) | (uint64_t(row4[1]) << 32)) ^ uint64_t(row));
+    [[unroll]] for (uint mask = 16u; mask > 0u; mask >>= 1u)
+        h_cur ^= uint64_t(subgroupShuffleXor(uint(h_cur), mask)) | (uint64_t(subgroupShuffleXor(uint(h_cur >> 32), mask)) << 32);
+    h_cur = uint64_t(subgroupBroadcastFirst(uint(h_cur))) | (uint64_t(subgroupBroadcastFirst(uint(h_cur >> 32))) << 32);
+
+    const uint l_col = lid >> 1, l_half = lid & 1u;
+    const uint64_t l_woff = uint64_t(l_half * 16u);
+    uvec4 snip0, snip1;
+    {
+        const uint64_t off0 = mod_tiles(mix64(seed ^ V4_OFFSET_FIRST_SALT));
+        uint64_t first;
+        uint64_t res = resolve_tile(off0, lds_table, first);
+        res = uint64_t(subgroupBroadcastFirst(uint(res))) | (uint64_t(subgroupBroadcastFirst(uint(res >> 32))) << 32);
+        const uvec4 q = page_read128(lane_chunk_addr(res, l_col, lds_table) + l_woff);
+        snip0 = uvec4(subgroupShuffle(q.x, 0u), subgroupShuffle(q.y, 0u), subgroupShuffle(q.z, 0u), subgroupShuffle(q.w, 0u));
+        snip1 = uvec4(subgroupShuffle(q.x, 1u), subgroupShuffle(q.y, 1u), subgroupShuffle(q.z, 1u), subgroupShuffle(q.w, 1u));
+        tile4[lid] = q;
+        subgroupMemoryBarrierShared();
+    }
+
+    for (uint step = 1u; step <= pc.k; ++step) {
+        const bool has_next = (step < pc.k);
+        uvec4 nq = uvec4(0u);
+        if (has_next) {
+            uint64_t sf = mix64(uint64_t(subgroupBroadcastFirst(snip0.x)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip0.y)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip0.z)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip0.w)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip1.x)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip1.y)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip1.z)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip1.w)));
+            const uint64_t raw = mix64(seed ^ (uint64_t(step + 1u) * V4_OFFSET_STEP_SALT) ^ sf ^ h_cur);
+            const bool pad_step = ((step + 1u) * pc.k_pad) >> 8 != (step * pc.k_pad) >> 8;
+            const uint64_t mn = pad_step ? pc.n_pad : pc.n_tiles;
+            const uint64_t mr = raw - mulhi64(raw, pad_step ? pc.pad_inv : pc.n_tiles_inv) * mn;
+            const uint64_t off = (pad_step ? pc.n_tiles : 0UL) + (mr >= mn ? mr - mn : mr);
+            uint64_t res;
+            if (off >= pc.n_tiles) {
+                const uint64_t byte = (off - pc.n_tiles) * 1024UL;
+                res = page_read64(pc.pad_addr + (byte >> 30) * 8UL) + (byte & 0x3fffffffUL);
+            } else {
+                uint64_t first;
+                res = resolve_tile(off, lds_table, first);
+            }
+            res = uint64_t(subgroupBroadcastFirst(uint(res))) | (uint64_t(subgroupBroadcastFirst(uint(res >> 32))) << 32);
+            nq = page_read128(lane_chunk_addr(res, l_col, lds_table) + l_woff);
+        }
+
+        const uint col_base = half_c * 16u;
+        const uint step_tweak = step * 0x9E3779B9u + row * 0xC2B2AE35u;
+        uint half4[4];
+        [[unroll]] for (uint blk = 0u; blk < 2u; ++blk) {
+            uint z[8];
+            [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+                const uint j = col_base + blk * 8u + k;
+                const uvec4 c0 = tile4[j * 2u], c1 = tile4[j * 2u + 1u];
+                int acc = 0;
+                acc = dp4(row4[0], c0.x, acc); acc = dp4(row4[1], c0.y, acc);
+                acc = dp4(row4[2], c0.z, acc); acc = dp4(row4[3], c0.w, acc);
+                acc = dp4(row4[4], c1.x, acc); acc = dp4(row4[5], c1.y, acc);
+                acc = dp4(row4[6], c1.z, acc); acc = dp4(row4[7], c1.w, acc);
+                z[k] = uint(acc) ^ (step_tweak + j * 0x85EBCA6Bu);
+            }
+            [[unroll]] for (uint k = 0u; k < 8u; ++k) z[k] *= 0x9E3779B9u;
+            [[unroll]] for (uint k = 0u; k < 8u; ++k) z[k] ^= z[k] >> 16;
+            [[unroll]] for (uint k = 0u; k < 8u; ++k) z[k] *= 0x85EBCA6Bu;
+            [[unroll]] for (uint k = 0u; k < 8u; ++k) z[k] ^= z[k] >> 13;
+            half4[blk * 2u]      = (z[0] & 0xffu) | ((z[1] & 0xffu) << 8) | ((z[2] & 0xffu) << 16) | ((z[3] & 0xffu) << 24);
+            half4[blk * 2u + 1u] = (z[4] & 0xffu) | ((z[5] & 0xffu) << 8) | ((z[6] & 0xffu) << 16) | ((z[7] & 0xffu) << 24);
+        }
+        uint other4[4];
+        [[unroll]] for (uint k4 = 0u; k4 < 4u; ++k4) other4[k4] = subgroupShuffleXor(half4[k4], 32u);
+        if (half_c == 0u) {
+            row4[0] = half4[0]; row4[1] = half4[1]; row4[2] = half4[2]; row4[3] = half4[3];
+            row4[4] = other4[0]; row4[5] = other4[1]; row4[6] = other4[2]; row4[7] = other4[3];
+        } else {
+            row4[0] = other4[0]; row4[1] = other4[1]; row4[2] = other4[2]; row4[3] = other4[3];
+            row4[4] = half4[0]; row4[5] = half4[1]; row4[6] = half4[2]; row4[7] = half4[3];
+        }
+
+        if (has_next) {
+            uint64_t h = mix64((uint64_t(row4[0]) | (uint64_t(row4[1]) << 32)) ^ uint64_t(row));
+            [[unroll]] for (uint mask = 16u; mask > 0u; mask >>= 1u)
+                h ^= uint64_t(subgroupShuffleXor(uint(h), mask)) | (uint64_t(subgroupShuffleXor(uint(h >> 32), mask)) << 32);
+            h_cur = uint64_t(subgroupBroadcastFirst(uint(h))) | (uint64_t(subgroupBroadcastFirst(uint(h >> 32))) << 32);
+
+            subgroupMemoryBarrierShared();
+            snip0 = uvec4(subgroupShuffle(nq.x, 0u), subgroupShuffle(nq.y, 0u), subgroupShuffle(nq.z, 0u), subgroupShuffle(nq.w, 0u));
+            snip1 = uvec4(subgroupShuffle(nq.x, 1u), subgroupShuffle(nq.y, 1u), subgroupShuffle(nq.z, 1u), subgroupShuffle(nq.w, 1u));
+            tile4[lid] = nq;
+            subgroupMemoryBarrierShared();
+        }
+    }
+
+    if (half_c == 0u) {
+        uint m[16], cv[8];
+        for (uint i = 0u; i < 8u; ++i) m[i] = row4[i];
+        for (uint i = 8u; i < 16u; ++i) m[i] = 0u;
+        b3_compress_iv(m, 32u, B3_CHUNK_START | B3_CHUNK_END | B3_ROOT, cv);
+        tile4[row * 2u]      = uvec4(cv[0], cv[1], cv[2], cv[3]);
+        tile4[row * 2u + 1u] = uvec4(cv[4], cv[5], cv[6], cv[7]);
+    }
+    subgroupMemoryBarrierShared();
+    uint src = 0u, dst = 64u;
+    for (uint n = V4_D; n > 1u; n >>= 1) {
+        if (lid < n / 2u) {
+            uint m[16], cv[8];
+            const uvec4 a = tile4[src + lid * 4u], b = tile4[src + lid * 4u + 1u];
+            const uvec4 c = tile4[src + lid * 4u + 2u], d = tile4[src + lid * 4u + 3u];
+            m[0] = a.x; m[1] = a.y; m[2] = a.z; m[3] = a.w; m[4] = b.x; m[5] = b.y; m[6] = b.z; m[7] = b.w;
+            m[8] = c.x; m[9] = c.y; m[10] = c.z; m[11] = c.w; m[12] = d.x; m[13] = d.y; m[14] = d.z; m[15] = d.w;
+            b3_compress_iv(m, 64u, B3_CHUNK_START | B3_CHUNK_END | B3_ROOT, cv);
+            tile4[dst + lid * 2u]      = uvec4(cv[0], cv[1], cv[2], cv[3]);
+            tile4[dst + lid * 2u + 1u] = uvec4(cv[4], cv[5], cv[6], cv[7]);
+        }
+        subgroupMemoryBarrierShared();
+        uint tmp = src; src = dst; dst = tmp;
+    }
+    if (lid == 0u && live) {
+        const uvec4 root = tile4[src];
+        const uint64_t fin = uint64_t(root.x) | (uint64_t(root.y) << 32);
+        uint64_t o0 = mix64(fin ^ pc.p0 ^ 0x9E3779B97F4A7C15UL);
+        uint64_t o1 = mix64(o0 ^ pc.p1 ^ 0xC2B2AE3D27D4EB4FUL);
+        uint64_t o2 = mix64(o1 ^ pc.p2 ^ 0x165667B19E3779F9UL);
+        uint64_t o3 = mix64(o2 ^ pc.p3 ^ 0xD6E8FEB86659FD93UL);
+        bool le;
+        if (o3 != pc.t3) { le = o3 < pc.t3; }
+        else if (o2 != pc.t2) { le = o2 < pc.t2; }
+        else if (o1 != pc.t1) { le = o1 < pc.t1; }
+        else { le = o0 <= pc.t0; }
+        if (le) atomicMin(OUT.offset[pc.sub_index], gsub);
+    }
+}
+
+#elif defined(POM_V5_CM_TR8)
+// RDNA4 (GFX12) pipelined transposed word-packed PoM v5 walk:
+// - Transposed products (S^T = T^T * S^T): on GFX12 wave32 16x16 WMMA, element i of lane l is
+//   row i + 8*(l>>4), col (l&15), so each lane holds 8 consecutive bytes of one state row and
+//   packs 2 u32 words itself -> 8 word stores/step (4x ds_store_b64), zero byte stores, zero shuffles!
+// - Tile and state share ONE 2048 B LDS array (max wave occupancy!).
+// - Combines RIG10's tr8 + MUL24 with RIG09's seed_v5 pre-pass, SALU offset chain, tile-fetch/WMMA
+//   overlap, hidden state_fold, and 16-way interleaved rho8.
+// - Assumed accumulator layout is verified by keryx_vk_tune_v5's 8-round exactness gate; cards with
+//   different layouts (e.g. RDNA3) reject it automatically and select matrix-pipe.
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint lo = lane & 15u, hi = lane >> 4;
+    const uint gsub = gl_WorkGroupID.x;
+    const bool live = gsub < pc.batch;
+    const uint64_t seed_raw = CHASE.tile[live ? gsub : 0u];
+    const uint64_t seed = uint64_t(subgroupBroadcastFirst(uint(seed_raw))) |
+                          (uint64_t(subgroupBroadcastFirst(uint(seed_raw >> 32))) << 32);
+    const bool lds_table = false;
+
+    uint row4[8]; initial_row(seed, lane, row4);
+    [[unroll]] for (uint w = 0u; w < 8u; ++w) v5t_mem[V5T_STATE + lane * V5T_STRIDE + w] = row4[w];
+
+    uint64_t h_cur = mix64((uint64_t(row4[0]) | (uint64_t(row4[1]) << 32)) ^ uint64_t(lane));
+    [[unroll]] for (uint mask = 16u; mask > 0u; mask >>= 1u)
+        h_cur ^= uint64_t(subgroupShuffleXor(uint(h_cur), mask)) | (uint64_t(subgroupShuffleXor(uint(h_cur >> 32), mask)) << 32);
+    h_cur = uint64_t(subgroupBroadcastFirst(uint(h_cur))) | (uint64_t(subgroupBroadcastFirst(uint(h_cur >> 32))) << 32);
+
+    const uint tw_lane = lo * 0xC2B2AE35u + hi * (8u * 0x85EBCA6Bu);
+    const uint col0 = (lane >> 1), col1 = col0 + 16u, word = (lane & 1u) * 4u;
+    const uint64_t woff = uint64_t(word * 4u);
+
+    uvec4 snip0, snip1;
+    {
+        const uint64_t off0 = mod_tiles(mix64(seed ^ V4_OFFSET_FIRST_SALT));
+        uint64_t first;
+        uint64_t res = resolve_tile(off0, lds_table, first);
+        res = uint64_t(subgroupBroadcastFirst(uint(res))) | (uint64_t(subgroupBroadcastFirst(uint(res >> 32))) << 32);
+        const uvec4 q0 = Tensor16(lane_chunk_addr(res, col0, lds_table) + woff).q[0];
+        const uvec4 q1 = Tensor16(lane_chunk_addr(res, col1, lds_table) + woff).q[0];
+        snip0 = uvec4(subgroupShuffle(q0.x, 0u), subgroupShuffle(q0.y, 0u), subgroupShuffle(q0.z, 0u), subgroupShuffle(q0.w, 0u));
+        snip1 = uvec4(subgroupShuffle(q0.x, 1u), subgroupShuffle(q0.y, 1u), subgroupShuffle(q0.z, 1u), subgroupShuffle(q0.w, 1u));
+        v5t_mem[col0 * V5T_STRIDE + word + 0u] = q0.x; v5t_mem[col0 * V5T_STRIDE + word + 1u] = q0.y;
+        v5t_mem[col0 * V5T_STRIDE + word + 2u] = q0.z; v5t_mem[col0 * V5T_STRIDE + word + 3u] = q0.w;
+        v5t_mem[col1 * V5T_STRIDE + word + 0u] = q1.x; v5t_mem[col1 * V5T_STRIDE + word + 1u] = q1.y;
+        v5t_mem[col1 * V5T_STRIDE + word + 2u] = q1.z; v5t_mem[col1 * V5T_STRIDE + word + 3u] = q1.w;
+        subgroupMemoryBarrierShared();
+    }
+
+    for (uint step = 1u; step <= pc.k; ++step) {
+        const bool has_next = (step < pc.k);
+        uvec4 nq0 = uvec4(0u), nq1 = uvec4(0u);
+        if (has_next) {
+            uint64_t sf = mix64(uint64_t(subgroupBroadcastFirst(snip0.x)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip0.y)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip0.z)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip0.w)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip1.x)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip1.y)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip1.z)));
+            sf = mix64(sf ^ uint64_t(subgroupBroadcastFirst(snip1.w)));
+            const uint64_t raw = mix64(seed ^ (uint64_t(step + 1u) * V4_OFFSET_STEP_SALT) ^ sf ^ h_cur);
+            const bool pad_step = ((step + 1u) * pc.k_pad) >> 8 != (step * pc.k_pad) >> 8;
+            const uint64_t mn = pad_step ? pc.n_pad : pc.n_tiles;
+            const uint64_t mr = raw - mulhi64(raw, pad_step ? pc.pad_inv : pc.n_tiles_inv) * mn;
+            const uint64_t off = (pad_step ? pc.n_tiles : 0UL) + (mr >= mn ? mr - mn : mr);
+            uint64_t res;
+            if (off >= pc.n_tiles) {
+                const uint64_t byte = (off - pc.n_tiles) * 1024UL;
+                res = page_read64(pc.pad_addr + (byte >> 30) * 8UL) + (byte & 0x3fffffffUL);
+            } else {
+                uint64_t first;
+                res = resolve_tile(off, lds_table, first);
+            }
+            res = uint64_t(subgroupBroadcastFirst(uint(res))) | (uint64_t(subgroupBroadcastFirst(uint(res >> 32))) << 32);
+            nq0 = Tensor16(lane_chunk_addr(res, col0, lds_table) + woff).q[0];
+            nq1 = Tensor16(lane_chunk_addr(res, col1, lds_table) + woff).q[0];
+        }
+
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A[2][2];
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> B[2][2];
+        [[unroll]] for (uint jb = 0u; jb < 2u; ++jb) [[unroll]] for (uint kb = 0u; kb < 2u; ++kb)
+            coopMatLoad(A[jb][kb], v5t_mem, jb * 16u * V5T_STRIDE + kb * 4u, V5T_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint kb = 0u; kb < 2u; ++kb) [[unroll]] for (uint rb = 0u; rb < 2u; ++rb)
+            coopMatLoad(B[kb][rb], v5t_mem, V5T_STATE + rb * 16u * V5T_STRIDE + kb * 4u, V5T_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+
+        const uint step_tw = step * 0x9E3779B9u + tw_lane;
+        [[unroll]] for (uint rb = 0u; rb < 2u; ++rb) {
+            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> a0 = coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> a1 = coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+            a0 = coopMatMulAdd(A[0][0], B[0][rb], a0);
+            a1 = coopMatMulAdd(A[1][0], B[0][rb], a1);
+            a0 = coopMatMulAdd(A[0][1], B[1][rb], a0);
+            a1 = coopMatMulAdd(A[1][1], B[1][rb], a1);
+            const uint tq0 = step_tw + rb * (16u * 0xC2B2AE35u);
+            const uint tq1 = tq0 + 16u * 0x85EBCA6Bu;
+            uint z0[8], z1[8];
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+                z0[i] = uint(a0[i]) ^ (tq0 + i * 0x85EBCA6Bu);
+                z1[i] = uint(a1[i]) ^ (tq1 + i * 0x85EBCA6Bu);
+            }
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) { z0[i] *= 0x9E3779B9u; z1[i] *= 0x9E3779B9u; }
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) { z0[i] ^= z0[i] >> 16; z1[i] ^= z1[i] >> 16; }
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) { z0[i] = (z0[i] & 0x1FFFFFu) * 0x0BCA6Bu; z1[i] = (z1[i] & 0x1FFFFFu) * 0x0BCA6Bu; }
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) { z0[i] ^= z0[i] >> 13; z1[i] ^= z1[i] >> 13; }
+            const uint dst = V5T_STATE + (rb * 16u + lo) * V5T_STRIDE + hi * 2u;
+            v5t_mem[dst + 0u] = (z0[0] & 0xffu) | ((z0[1] & 0xffu) << 8) | ((z0[2] & 0xffu) << 16) | ((z0[3] & 0xffu) << 24);
+            v5t_mem[dst + 1u] = (z0[4] & 0xffu) | ((z0[5] & 0xffu) << 8) | ((z0[6] & 0xffu) << 16) | ((z0[7] & 0xffu) << 24);
+            v5t_mem[dst + 4u] = (z1[0] & 0xffu) | ((z1[1] & 0xffu) << 8) | ((z1[2] & 0xffu) << 16) | ((z1[3] & 0xffu) << 24);
+            v5t_mem[dst + 5u] = (z1[4] & 0xffu) | ((z1[5] & 0xffu) << 8) | ((z1[6] & 0xffu) << 16) | ((z1[7] & 0xffu) << 24);
+        }
+        subgroupMemoryBarrierShared();
+
+        if (has_next) {
+            uint64_t h = uint64_t(v5t_mem[V5T_STATE + lane * V5T_STRIDE]) |
+                         (uint64_t(v5t_mem[V5T_STATE + lane * V5T_STRIDE + 1u]) << 32);
+            h = mix64(h ^ uint64_t(lane));
+            [[unroll]] for (uint mask = 16u; mask > 0u; mask >>= 1u)
+                h ^= uint64_t(subgroupShuffleXor(uint(h), mask)) | (uint64_t(subgroupShuffleXor(uint(h >> 32), mask)) << 32);
+            h_cur = uint64_t(subgroupBroadcastFirst(uint(h))) | (uint64_t(subgroupBroadcastFirst(uint(h >> 32))) << 32);
+
+            snip0 = uvec4(subgroupShuffle(nq0.x, 0u), subgroupShuffle(nq0.y, 0u), subgroupShuffle(nq0.z, 0u), subgroupShuffle(nq0.w, 0u));
+            snip1 = uvec4(subgroupShuffle(nq0.x, 1u), subgroupShuffle(nq0.y, 1u), subgroupShuffle(nq0.z, 1u), subgroupShuffle(nq0.w, 1u));
+            v5t_mem[col0 * V5T_STRIDE + word + 0u] = nq0.x; v5t_mem[col0 * V5T_STRIDE + word + 1u] = nq0.y;
+            v5t_mem[col0 * V5T_STRIDE + word + 2u] = nq0.z; v5t_mem[col0 * V5T_STRIDE + word + 3u] = nq0.w;
+            v5t_mem[col1 * V5T_STRIDE + word + 0u] = nq1.x; v5t_mem[col1 * V5T_STRIDE + word + 1u] = nq1.y;
+            v5t_mem[col1 * V5T_STRIDE + word + 2u] = nq1.z; v5t_mem[col1 * V5T_STRIDE + word + 3u] = nq1.w;
+            subgroupMemoryBarrierShared();
+        }
+    }
+    [[unroll]] for (uint w = 0u; w < 8u; ++w) row4[w] = v5t_mem[V5T_STATE + lane * V5T_STRIDE + w];
+    subgroupMemoryBarrierShared();
+    finish(row4, 0u, lane, gsub, live);
 }
 
 #elif defined(POM_TP_CM)

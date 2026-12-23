@@ -26,6 +26,7 @@ _keryx_engine_sources() {
         "tools/keryx-llama/keryx_vk_trace.inc.cpp" \
         "tools/keryx-llama/keryx_vk_pom_v5.inc.cpp" \
         "tools/keryx-llama/pom_v5_pad_fill_vk.comp" \
+        "tools/keryx-llama/pom_seed_v5_vk.comp" \
         "tools/keryx-llama/keryx_vk_exports.inc.cpp" \
         "tools/keryx-llama/pom_walk_vk.comp" \
         "tools/keryx-llama/pom_fetch_vk.comp" \

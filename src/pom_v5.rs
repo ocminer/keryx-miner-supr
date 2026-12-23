@@ -94,10 +94,42 @@ pub fn v5_pad_entry(pad_seed: &[u8; 32], index: u64) -> [u8; POM_V5_P_ENTRY_BYTE
     out
 }
 
+// Lay out the independent entries by word so LLVM can run four entries per AVX2
+// vector. Use the same scalar round for both implementations.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pad_tile_avx2(words: &[u64; 4], first: u64, out: &mut [u8]) {
+    const N: usize = POM_V5_TILE_ENTRIES as usize;
+    let mut a = [words[0]; N];
+    let mut b = [words[1]; N];
+    let mut c = [words[2]; N];
+    let mut d = [words[3]; N];
+    for (i, word) in b.iter_mut().enumerate() {
+        *word ^= first + i as u64;
+    }
+    for _ in 0..POM_V5_P_ROUNDS {
+        for i in 0..N {
+            round4(&mut a[i], &mut b[i], &mut c[i], &mut d[i]);
+        }
+    }
+    for (i, entry) in out.chunks_exact_mut(POM_V5_P_ENTRY_BYTES).enumerate() {
+        entry[0..8].copy_from_slice(&a[i].to_le_bytes());
+        entry[8..16].copy_from_slice(&b[i].to_le_bytes());
+        entry[16..24].copy_from_slice(&c[i].to_le_bytes());
+        entry[24..32].copy_from_slice(&d[i].to_le_bytes());
+    }
+}
+
 /// Pad tile `tile`: its entries in order.
 pub fn v5_pad_tile(pad_seed: &[u8; 32], tile: u64) -> Vec<u8> {
     let words = v5_pad_seed_words(pad_seed);
     let mut out = vec![0u8; POM_V4_TILE_BYTES];
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU supports the target feature of the batched implementation.
+        unsafe { pad_tile_avx2(&words, tile * POM_V5_TILE_ENTRIES, &mut out) };
+        return out;
+    }
     for (k, entry) in out.chunks_exact_mut(POM_V5_P_ENTRY_BYTES).enumerate() {
         pad_entry_into(&words, tile * POM_V5_TILE_ENTRIES + k as u64, entry);
     }
@@ -181,11 +213,10 @@ pub fn build_proof_v5(tier: u8, seed: u64, index: &WeightIndex, pad_seed: &[u8; 
     let mut proof = PomProofV4 { tier, tiles: Vec::with_capacity(POM_V4_K), merkle: Vec::with_capacity(POM_V4_K) };
     let final_state = walk(seed, weight_tiles, pad_tiles, pad_seed, |_, off| {
         if off < weight_tiles {
-            let mut t = Vec::with_capacity(POM_V4_TILE_BYTES);
-            for c in 0..POM_V4_TILE_CHUNKS {
-                t.extend_from_slice(&index.read_chunk_bytes(off * POM_V4_TILE_CHUNKS + c));
-            }
-            let path = index.merkle_path(off * POM_V4_TILE_CHUNKS)[POM_V4_TILE_SUBTREE_DEPTH as usize..].to_vec();
+            let first = off * POM_V4_TILE_CHUNKS;
+            let mut t = vec![0u8; POM_V4_TILE_BYTES];
+            index.read_chunks_into(first, &mut t);
+            let path = index.merkle_path_from_level(first, POM_V4_TILE_SUBTREE_DEPTH);
             proof.tiles.push(t.clone());
             proof.merkle.push(PomV4RangeProof { path });
             Ok(Some(t))
@@ -234,6 +265,19 @@ mod tests {
         assert_eq!(hex::encode(seed), "cb678ed7a91fb53d40ad3b966d0219e92c75ead7761d6404bd533cc7ddf34f96");
         assert_eq!(hex::encode(v5_pad_entry(&seed, 5)), "0601327f5974ca61e9a78cd447afdda4cd64050bac6ddf552ce1a165f04727e0");
         assert_eq!(hex::encode(blake(&v5_pad_tile(&seed, 3))), "fa8d888e763b63542c23ad2a3e2ac715bf180f51f6b0c357a0399595593d55c2");
+    }
+
+    #[test]
+    fn pad_tile_matches_each_scalar_entry() {
+        for seed in [[0; 32], [0xff; 32], v5_pad_seed(2, &[1; 32], &[2; 32])] {
+            for tile in [0, 1, 11_763_711, u64::MAX / POM_V5_TILE_ENTRIES] {
+                let bytes = v5_pad_tile(&seed, tile);
+                for (i, entry) in bytes.chunks_exact(POM_V5_P_ENTRY_BYTES).enumerate() {
+                    let index = tile * POM_V5_TILE_ENTRIES + i as u64;
+                    assert_eq!(entry, v5_pad_entry(&seed, index), "entry {index}");
+                }
+            }
+        }
     }
 
     #[test]

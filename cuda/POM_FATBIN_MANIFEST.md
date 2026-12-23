@@ -20,10 +20,10 @@ behavior and remain the fallback.
 
 - Compiler: NVIDIA CUDA 13.4, `nvcc V13.4.92`
 - Source: `src/pom_mine.cu`
-- Source SHA-256: `f6deab08bae320390d4cad163eb1f042a4f94a3515d4e91d58e1e8f67c1a8b24`
+- Source SHA-256: `a8182072f39096360d547cbefe9c74a7b63b51e8c677be8645a09643582c22e8`
 - Artifact: `cuda/pom_mine.fatbin`
-- Artifact SHA-256: `619177f55e797dcdc835158e73195fb10e49bba4c371a3abee5dd1c041218925`
-- Artifact size: 10166304 bytes
+- Artifact SHA-256: `25360be6677387857a7dd6f6872214b2ddd7a254f6a8d362b4f5d7aecbeb4fec`
+- Artifact size: 13672296 bytes
 - Native SASS: sm_75, sm_80, sm_86, sm_87, sm_88, sm_89, sm_90, sm_100, sm_103, sm_110,
   sm_120, sm_121
 - Forward-compatible PTX: compute_75 and compute_80

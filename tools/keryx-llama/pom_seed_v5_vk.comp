@@ -1,0 +1,87 @@
+#version 460
+// PoM v5 batched seed pre-pass (1 thread per nonce -> CHASE.tile[idx]).
+// Moves the 24-round Keccak-f[1600] sponge state out of the walk shaders so
+// walk waves keep minimal VGPRs and zero scratch spills.
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Winner { uint offset[]; } OUT;
+layout(std430, binding = 1) readonly buffer Table { uint64_t prefix[]; } PREFIX;
+layout(std430, binding = 2) readonly buffer Addrs { uint64_t addr[]; } ADDRS;
+layout(std430, binding = 3) buffer Chase { uint64_t tile[]; } CHASE;
+layout(std430, binding = 4) buffer ChaseNext { uint64_t tile[]; } CHASE_NEXT;
+
+layout(push_constant) uniform Push {
+    uint64_t p0, p1, p2, p3;
+    uint64_t s0, s1, s2, s3;
+    uint64_t t0, t1, t2, t3;
+    uint64_t timestamp, n_tiles, start_nonce;
+    uint k, batch, n_tensors, h10;
+    uint64_t n_tiles_inv;
+    uint sub_index, chase_groups;
+    uint64_t chase_start_nonce;
+    uint chase_batch, pad0;
+    uint64_t pad_addr, n_pad, pad_inv;
+    uint k_pad, bucket;
+} pc;
+
+uint64_t mix64(uint64_t x) {
+    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9UL;
+    x ^= x >> 27; x *= 0x94d049bb133111ebUL;
+    x ^= x >> 31; return x;
+}
+uint64_t seed_fold_v4(uint64_t nonce) {
+    uint64_t s = mix64(nonce ^ 0x4B65727978531UL);
+    s = mix64(s ^ pc.timestamp);
+    s = mix64(s ^ pc.s0); s = mix64(s ^ pc.s1);
+    s = mix64(s ^ pc.s2); s = mix64(s ^ pc.s3);
+    return s;
+}
+const uint64_t KECCAK_RC[24] = uint64_t[24](
+    0x0000000000000001UL, 0x0000000000008082UL, 0x800000000000808aUL, 0x8000000080008000UL,
+    0x000000000000808bUL, 0x0000000080000001UL, 0x8000000080008081UL, 0x8000000000008009UL,
+    0x000000000000008aUL, 0x0000000000000088UL, 0x0000000080008009UL, 0x000000008000000aUL,
+    0x000000008000808bUL, 0x800000000000008bUL, 0x8000000000008089UL, 0x8000000000008003UL,
+    0x8000000000008002UL, 0x8000000000000080UL, 0x000000000000800aUL, 0x800000008000000aUL,
+    0x8000000080008081UL, 0x8000000000008080UL, 0x0000000080000001UL, 0x8000000080008008UL);
+const uint KECCAK_RHO[24] = uint[24](1u,3u,6u,10u,15u,21u,28u,36u,45u,55u,2u,14u,27u,41u,56u,8u,25u,43u,62u,18u,39u,61u,20u,44u);
+const uint KECCAK_PI[24]  = uint[24](10u,7u,11u,17u,18u,3u,5u,16u,8u,21u,24u,4u,15u,23u,19u,13u,12u,2u,20u,14u,22u,9u,6u,1u);
+const uint64_t POW_HASH_INITIAL_STATE[25] = uint64_t[25](
+    1242148031264380989UL, 3008272977830772284UL, 2188519011337848018UL, 1992179434288343456UL, 8876506674959887717UL,
+    5399642050693751366UL, 1745875063082670864UL, 8605242046444978844UL, 17936695144567157056UL, 3343109343542796272UL,
+    1123092876221303306UL, 4963925045340115282UL, 17037383077651887893UL, 16629644495023626889UL, 12833675776649114147UL,
+    3784524041015224902UL, 1082795874807940378UL, 13952716920571277634UL, 13411128033953605860UL, 15060696040649351053UL,
+    9928834659948351306UL, 5237849264682708699UL, 12825353012139217522UL, 6706187291358897596UL, 196324915476054915UL);
+uint64_t rotl64(uint64_t x, uint n) { return (x << n) | (x >> (64u - n)); }
+uint64_t seed_fold_h10(uint64_t nonce) {
+    uint64_t st[25];
+    for (uint i = 0u; i < 25u; ++i) st[i] = POW_HASH_INITIAL_STATE[i];
+    st[0] ^= pc.s0; st[1] ^= pc.s1; st[2] ^= pc.s2; st[3] ^= pc.s3;
+    st[4] ^= pc.timestamp; st[9] ^= nonce;
+    uint64_t bc[5];
+    for (uint round = 0u; round < 24u; ++round) {
+        for (uint i = 0u; i < 5u; ++i) bc[i] = st[i] ^ st[i+5u] ^ st[i+10u] ^ st[i+15u] ^ st[i+20u];
+        for (uint i = 0u; i < 5u; ++i) {
+            uint64_t t = bc[(i+4u)%5u] ^ rotl64(bc[(i+1u)%5u], 1u);
+            for (uint j = 0u; j < 25u; j += 5u) st[j+i] ^= t;
+        }
+        uint64_t t = st[1];
+        for (uint i = 0u; i < 24u; ++i) {
+            uint j = KECCAK_PI[i]; uint64_t tmp = st[j];
+            st[j] = rotl64(t, KECCAK_RHO[i]); t = tmp;
+        }
+        for (uint j = 0u; j < 25u; j += 5u) {
+            for (uint i = 0u; i < 5u; ++i) bc[i] = st[j+i];
+            for (uint i = 0u; i < 5u; ++i) st[j+i] ^= (~bc[(i+1u)%5u]) & bc[(i+2u)%5u];
+        }
+        st[0] ^= KECCAK_RC[round];
+    }
+    return st[0];
+}
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.batch) return;
+    uint64_t nonce = pc.start_nonce + uint64_t(idx);
+    CHASE.tile[idx] = pc.h10 != 0u ? seed_fold_h10(nonce) : seed_fold_v4(nonce);
+}
