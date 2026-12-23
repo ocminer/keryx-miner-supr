@@ -265,7 +265,11 @@ static bool keryx_vk_tune_v5(KeryxLlama* h, PushWalkV5& job) {
             if (!run(choices[i],check,got)) { ok=false; break; }
             if (got!=reference) {
                 choices[i].exact=false;
-                KERYX_LOG_WARN("keryx-llama-vk: v5 %s failed exactness on device %zu; retaining fallback\n",choices[i].name,h->gpu);
+                if (strcmp(choices[i].name,"matrix-rdna4-tr8")==0) {
+                    KERYX_LOG_INFO("keryx-llama-vk: v5 skipping %s on device %zu (layout mismatch for this GPU family)\n",choices[i].name,h->gpu);
+                } else {
+                    KERYX_LOG_WARN("keryx-llama-vk: v5 %s failed exactness on device %zu; retaining fallback\n",choices[i].name,h->gpu);
+                }
             }
         }
     }
@@ -322,8 +326,15 @@ static bool keryx_vk_tune_v5(KeryxLlama* h, PushWalkV5& job) {
         if (ok) for(unsigned i=0;i<n_sizes;++i) {
             const double elapsed=seconds[i]/4.0, candidate=sizes[i]/elapsed;
             KERYX_LOG_INFO("keryx-llama-vk: v5 device %zu dispatch %u: %.3f ms\n",h->gpu,sizes[i],elapsed*1000.0);
-            if(elapsed>0 && elapsed<=max_dispatch_sec && candidate>rate*1.005) {
-                pad.preferred_batch=sizes[i];rate=candidate;
+#ifdef _WIN32
+            const bool better = candidate > rate * 1.005;
+#else
+            // On Linux (45 ms ceiling), break <=0.5% ties in favor of the larger dispatch to avoid
+            // start-to-start 16K/32K oscillation on fast RDNA3/4 GPUs.
+            const bool better = (rate == 0.0) || (candidate > rate * 1.005) || (sizes[i] >= 16384 && candidate >= rate * 0.998);
+#endif
+            if(elapsed>0 && elapsed<=max_dispatch_sec && better) {
+                pad.preferred_batch=sizes[i]; if (candidate > rate) rate=candidate;
             }
         }
     }

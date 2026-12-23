@@ -176,9 +176,14 @@ fn v4_offsets_buf_b(stream: &Arc<CudaStream>, len: usize) -> candle_core::Result
 /// keeping Keccak's 25-lane state out of the latency-sensitive walk kernels. Grows monotonically to
 /// the largest batch used by the card and is released with the other walk scratch buffers.
 static V4_H10_SEEDS: OnceLock<Mutex<HashMap<usize, Arc<CudaSlice<u64>>>>> = OnceLock::new();
+static V4_H10_SEEDS_B: OnceLock<Mutex<HashMap<usize, Arc<CudaSlice<u64>>>>> = OnceLock::new();
 
-fn v4_h10_seeds_buf(stream: &Arc<CudaStream>, len: usize) -> candle_core::Result<Arc<CudaSlice<u64>>> {
-    let m = V4_H10_SEEDS.get_or_init(|| Mutex::new(HashMap::new()));
+fn v4_h10_seeds_buf_slot(stream: &Arc<CudaStream>, len: usize, slot: u8) -> candle_core::Result<Arc<CudaSlice<u64>>> {
+    let m = if slot == 0 {
+        V4_H10_SEEDS.get_or_init(|| Mutex::new(HashMap::new()))
+    } else {
+        V4_H10_SEEDS_B.get_or_init(|| Mutex::new(HashMap::new()))
+    };
     let ord = stream.context().ordinal();
     let mut g = m.lock().unwrap();
     if let Some(s) = g.get(&ord) {
@@ -186,9 +191,102 @@ fn v4_h10_seeds_buf(stream: &Arc<CudaStream>, len: usize) -> candle_core::Result
             return Ok(s.clone());
         }
     }
+    // Drain any in-flight secondary seed stream before replacing a seed allocation.
+    if let Some(cs) = V4_CHASE_STREAMS.get().and_then(|cm| cm.lock().ok()?.get(&ord).cloned()) {
+        let _ = cs.synchronize();
+    }
+    if let Some(pm) = V5_SEED_PREFETCH.get() {
+        if let Ok(mut pg) = pm.lock() {
+            pg.remove(&ord);
+        }
+    }
     let s = Arc::new(unsafe { stream.alloc::<u64>(len) }.map_err(candle_core::Error::wrap)?);
     g.insert(ord, s.clone());
     Ok(s)
+}
+
+fn v4_h10_seeds_buf(stream: &Arc<CudaStream>, len: usize) -> candle_core::Result<Arc<CudaSlice<u64>>> {
+    v4_h10_seeds_buf_slot(stream, len, 0)
+}
+
+struct V5SeedPrefetch {
+    s: [u64; 4],
+    timestamp: u64,
+    start: u64,
+    batch: u64,
+    buf: u8,
+    event: candle_core::cuda_backend::cudarc::driver::CudaEvent,
+}
+static V5_SEED_PREFETCH: OnceLock<Mutex<HashMap<usize, V5SeedPrefetch>>> = OnceLock::new();
+static V5_WINNER_CLEAN: OnceLock<Mutex<HashMap<usize, bool>>> = OnceLock::new();
+static V5_WALK_EMA: OnceLock<Mutex<HashMap<usize, (u64, u64)>>> = OnceLock::new();
+
+fn v5_set_winner_clean(ord: usize, clean: bool) {
+    if let Ok(mut g) = V5_WINNER_CLEAN.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        g.insert(ord, clean);
+    }
+}
+
+fn v5_is_winner_clean(ord: usize) -> bool {
+    V5_WINNER_CLEAN
+        .get()
+        .and_then(|m| m.lock().ok()?.get(&ord).copied())
+        .unwrap_or(false)
+}
+
+fn v5_wait_walk_event(
+    ord: usize,
+    batch: u64,
+    ev: &candle_core::cuda_backend::cudarc::driver::CudaEvent,
+) -> candle_core::Result<()> {
+    use candle_core::cuda_backend::cudarc::driver::sys;
+    static ADAPTIVE: OnceLock<bool> = OnceLock::new();
+    let adaptive = *ADAPTIVE.get_or_init(|| std::env::var("KERYX_POM_V5_ADAPTIVE_SYNC").as_deref() != Ok("0"));
+    if !adaptive {
+        return ev.synchronize().map_err(candle_core::Error::wrap);
+    }
+    let t0 = std::time::Instant::now();
+    let prev = V5_WALK_EMA.get_or_init(|| Mutex::new(HashMap::new())).lock().ok().and_then(|g| g.get(&ord).copied());
+    const TAIL_MARGIN_NS: u64 = 1_500_000; // 1.5 ms tail poll eliminates ~280 us BLOCKING_SYNC wakeup stall at ~3% of 1 CPU core
+    let mut slept = false;
+    if let Some((ema_ns, last_batch)) = prev {
+        if last_batch == batch && ema_ns > TAIL_MARGIN_NS + 1_000_000 {
+            let sleep_ns = ema_ns - TAIL_MARGIN_NS;
+            std::thread::sleep(std::time::Duration::from_nanos(sleep_ns));
+            slept = true;
+        }
+    }
+    let mut polls: u32 = 0;
+    loop {
+        let rc = unsafe { sys::cuEventQuery(ev.cu_event()) };
+        if rc == sys::cudaError_enum::CUDA_SUCCESS {
+            break;
+        }
+        if rc != sys::cudaError_enum::CUDA_ERROR_NOT_READY {
+            ev.synchronize().map_err(candle_core::Error::wrap)?;
+            break;
+        }
+        polls = polls.saturating_add(1);
+        std::hint::spin_loop();
+        // Guard against runaway CPU if kernel takes much longer than expected (e.g. inference pause).
+        if polls > 200_000 {
+            ev.synchronize().map_err(candle_core::Error::wrap)?;
+            break;
+        }
+    }
+    let elapsed_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    if let Ok(mut g) = V5_WALK_EMA.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+        let next = if slept && polls == 0 {
+            // Overslept (GPU sped up): shrink EMA aggressively so the next launch recovers immediately.
+            elapsed_ns.saturating_mul(85) / 100
+        } else if let Some((ema_ns, last_batch)) = prev.filter(|&(_, lb)| lb == batch) {
+            (ema_ns.saturating_mul(7).saturating_add(elapsed_ns)) / 8
+        } else {
+            elapsed_ns
+        };
+        g.insert(ord, (next, batch));
+    }
+    Ok(())
 }
 
 /// Persistent one-word winner slot per device. The old hot path performed a device allocation,
@@ -340,6 +438,15 @@ pub struct PomGpuMiner {
     /// Outcome of the one-time cross-check of the lock-step walk against the established fast v5
     /// kernel on this card and blob (winners over several easy-target batches must be identical).
     v5_lockstep_ok: OnceLock<u64>,
+}
+
+// Discard the incomplete final tile even when it spans several tensors.
+// Keep the original device map intact for jobs that do not use the pad.
+fn v5_trim_weights(bases: &mut Vec<u64>, prefix: &mut Vec<u64>, weight_chunks: u64) {
+    let keep = prefix.partition_point(|&start| start < weight_chunks);
+    bases.truncate(keep);
+    prefix.truncate(keep);
+    prefix.push(weight_chunks);
 }
 
 /// The device-resident PoM v5 context pad plus the gather map that reaches it. `n_pad` tiles are
@@ -1103,19 +1210,7 @@ impl PomGpuMiner {
         let mut prefix: Vec<u64> = self.stream.clone_dtoh(&self.prefix_dev).map_err(candle_core::Error::wrap)?;
         let n_tiles = self.n_total_chunks / crate::pom_v4::POM_V4_TILE_CHUNKS;
         let weight_chunks = n_tiles * crate::pom_v4::POM_V4_TILE_CHUNKS;
-        // Previous segment's end, read before the mutable borrow below (borrow-checker).
-        let prev_bound = if prefix.len() >= 2 { prefix[prefix.len() - 2] } else { 0 };
-        if let Some(last) = prefix.last_mut() {
-            if *last > weight_chunks {
-                // Never underflow the previous segment boundary (a sub-tile final tensor is not a
-                // real model; refuse rather than build a non-monotonic gather map).
-                debug_assert!(
-                    prev_bound <= weight_chunks,
-                    "PoM v5: final weight segment is smaller than the partial tile; cannot place the pad"
-                );
-                *last = weight_chunks;
-            }
-        }
+        v5_trim_weights(&mut bases, &mut prefix, weight_chunks);
         bases.push(pad_ptr);
         let total_chunks = weight_chunks + n_pad * crate::pom_v4::POM_V4_TILE_CHUNKS;
         prefix.push(total_chunks);
@@ -1207,6 +1302,8 @@ impl PomGpuMiner {
             20 => ("pom_mine_v5_inplace4_seeded", 4u64, 32u32, 4u32 * 2 * 1024, false),
             21 => ("pom_mine_v5_inplace5_ldsm_seeded", 20u64, 128u32, 40u32 * 1024, true),
             22 => ("pom_mine_v5_inplace6_ldsm_seeded", 24u64, 128u32, 48u32 * 1024, true),
+            34 => ("pom_mine_v5_inplace2_ldsm_w2_seeded", 4u64, 64u32, 8u32 * 1024, true),
+            35 => ("pom_mine_v5_inplace3_ldsm_w4_seeded", 12u64, 128u32, 24u32 * 1024, true),
             _ => candle_core::bail!("invalid PoM v5 launch variant {nl}"),
         };
         let walk = load_walk_func(&self.cuda, kernel)?;
@@ -1424,36 +1521,63 @@ impl PomGpuMiner {
             winner_slot.lock().map_err(|_| candle_core::Error::Msg("PoM v4 winner slot mutex poisoned".into()))?;
         // A tuning run can write to the same slot. Reset at each actual launch
         // path, including fallback after tuning or an unavailable lock-step path.
+        let ord = self.stream.context().ordinal();
         let reset_winner = |slot: &mut CudaSlice<u64>| {
             use candle_core::cuda_backend::cudarc::driver::result;
             let (ptr, _record) = slot.device_ptr_mut(&self.stream);
-            unsafe { result::memset_d8_async(ptr, 0xff, std::mem::size_of::<u64>(), self.stream.cu_stream()) }
-                .map_err(candle_core::Error::wrap)
+            let res = unsafe { result::memset_d8_async(ptr, 0xff, std::mem::size_of::<u64>(), self.stream.cu_stream()) }
+                .map_err(candle_core::Error::wrap);
+            if res.is_ok() {
+                v5_set_winner_clean(ord, true);
+            }
+            res
         };
         let v5_lockstep_enabled = {
             static ENABLED: OnceLock<bool> = OnceLock::new();
             *ENABLED.get_or_init(|| std::env::var("KERYX_POM_V5_LOCKSTEP").as_deref() != Ok("0"))
         };
-        // H10 used to inline one Keccak-f1600 into every walk kernel and execute it with only lane 0
-        // active. Besides wasting 31 lanes, ptxas charged every lane 24-40 extra registers and a
-        // 192-byte stack frame, cutting the occupancy that hides the walk's dependent DRAM latency.
-        // Produce the batch densely (one thread/nonce) and let every walk variant consume the same
-        // seed array. Pre-H10 still passes a valid one-element pointer but never dereferences it.
-        let h10_seeds = v4_h10_seeds_buf(&self.stream, if h10_era { batch as usize } else { 1 })?;
-        if h10_era {
-            const SEED_THREADS: u64 = 128;
-            let seed_fn = load_walk_func(&self.cuda, "pom_seed_h10_batch")?;
-            let mut b = seed_fn.builder();
-            b.arg(&s[0]).arg(&s[1]).arg(&s[2]).arg(&s[3]).arg(&timestamp).arg(&start).arg(&batch).arg(&*h10_seeds);
-            unsafe {
-                b.launch(LaunchConfig {
-                    grid_dim: (((batch + SEED_THREADS - 1) / SEED_THREADS) as u32, 1, 1),
-                    block_dim: (SEED_THREADS as u32, 1, 1),
-                    shared_mem_bytes: 0,
-                })
-                .map_err(candle_core::Error::wrap)?;
+        // Check whether a cross-batch async seed prefetch already prepared this exact batch on the
+        // secondary stream (only used on the steady-state v5 lockstep path).
+        let lockstep_ready = matches!((v5, h10_era), (Some(_), true))
+            && v5_lockstep_enabled
+            && self.v5_lockstep_ok.get().copied().is_some_and(|nl| nl != 0)
+            && self.v5_contiguous_base().is_some();
+        let prefetched_seed = if lockstep_ready {
+            V5_SEED_PREFETCH.get().and_then(|m| m.lock().ok()?.remove(&ord))
+        } else {
+            if let Some(old) = V5_SEED_PREFETCH.get().and_then(|m| m.lock().ok()?.remove(&ord)) {
+                let _ = self.stream.wait(&old.event);
             }
-        }
+            None
+        };
+        let (h10_seeds, seed_slot): (Arc<CudaSlice<u64>>, u8) = match prefetched_seed {
+            Some(pf) if pf.s == s && pf.timestamp == timestamp && pf.start == start && pf.batch == batch => {
+                self.stream.wait(&pf.event).map_err(candle_core::Error::wrap)?;
+                let buf = v4_h10_seeds_buf_slot(&self.stream, batch as usize, pf.buf)?;
+                (buf, pf.buf)
+            }
+            other => {
+                if let Some(stale) = other {
+                    let _ = self.stream.wait(&stale.event);
+                }
+                let buf = v4_h10_seeds_buf_slot(&self.stream, if h10_era { batch as usize } else { 1 }, 0)?;
+                if h10_era {
+                    const SEED_THREADS: u64 = 128;
+                    let seed_fn = load_walk_func(&self.cuda, "pom_seed_h10_batch")?;
+                    let mut b = seed_fn.builder();
+                    b.arg(&s[0]).arg(&s[1]).arg(&s[2]).arg(&s[3]).arg(&timestamp).arg(&start).arg(&batch).arg(&*buf);
+                    unsafe {
+                        b.launch(LaunchConfig {
+                            grid_dim: (((batch + SEED_THREADS - 1) / SEED_THREADS) as u32, 1, 1),
+                            block_dim: (SEED_THREADS as u32, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                        .map_err(candle_core::Error::wrap)?;
+                    }
+                }
+                (buf, 0)
+            }
+        };
 
         // H15/H16 lock-step walk over a contiguous blob (mining-only cards' raw upload). One-time
         // cross-check against the established fast kernel; KERYX_POM_V5_LOCKSTEP=0 disables it.
@@ -1463,6 +1587,7 @@ impl PomGpuMiner {
             {
                 if let Some(wbase) = self.v5_contiguous_base() {
                     if self.v5_lockstep_ok.get().is_none() {
+                        v5_set_winner_clean(ord, false);
                         reset_winner(&mut winner)?;
                     }
                     let nl = *self.v5_lockstep_ok.get_or_init(|| {
@@ -1470,24 +1595,27 @@ impl PomGpuMiner {
                         // same per-card race: a newer layout may be slower on another GPU.
                         let ord = self.stream.context().ordinal();
                         let forced = std::env::var("KERYX_POM_V5_LOCKSTEP_NL").ok().and_then(|v| v.parse::<u64>().ok());
+                        let forced_var = std::env::var("KERYX_POM_V5_LOCKSTEP_VARIANT").ok().and_then(|v| v.parse::<u64>().ok());
                         let inplace = std::env::var("KERYX_POM_V5_INPLACE").unwrap_or_default();
                         let u32_tile_ok = n_tiles <= u32::MAX as u64 && pad.n_pad <= u32::MAX as u64;
                         let mut candidates = Vec::new();
-                        for variant in [4u64, 2, 20, 18, 21, 22] {
+                        for variant in [4u64, 2, 20, 18, 34, 35, 21, 22] {
+                            let is_inplace = variant >= 16;
                             if (variant >= 21 && !u32_tile_ok)
+                                || forced_var.is_some_and(|fv| fv != variant)
                                 || forced.is_some_and(|f| f != (variant & 15))
-                                || (variant & 16 != 0 && inplace == "0")
-                                || (variant & 16 == 0 && inplace == "force")
+                                || (is_inplace && inplace == "0")
+                                || (!is_inplace && inplace == "force")
                                 || !self.v5_lockstep_selfcheck(wbase, n_tiles, pad, &p, &s, timestamp, variant) {
                                 continue;
                             }
                             candidates.push((variant, 0.0f64));
                         }
-                        // Let the card reach its working clock before comparing. Reverse the
-                        // order on alternate rounds to avoid favoring a colder/warmer arm.
+                        // Warm up long enough (~0.75 s) for TDP-capped cards to reach working clock
+                        // before comparing, and reverse candidate order on alternate rounds.
                         let warm = std::time::Instant::now();
                         if let Some(&(variant, _)) = candidates.first() {
-                            while warm.elapsed().as_secs_f64() < 0.25 {
+                            while warm.elapsed().as_secs_f64() < 0.75 {
                                 if self.time_v5_lockstep(wbase,n_tiles,pad,&p,batch,&h10_seeds,&mut winner,variant).is_err() { break; }
                             }
                         }
@@ -1503,20 +1631,21 @@ impl PomGpuMiner {
                         for (variant, sum) in candidates {
                             let t = sum / 4.0;
                             let label = match variant {
-                                21 => "in-place-ldsm-w4",
-                                22 => "in-place-ldsm-w4",
+                                34 => "in-place-ldsm-w2",
+                                35 => "in-place-ldsm-w4",
+                                21 | 22 => "in-place-ldsm-w4",
                                 v if v & 16 != 0 => "in-place",
                                 _ => "double-buffer",
                             };
                             log::info!("PoM v5[gpu{}]: x{} {} tile layout cross-checked, {:.3} ms per batch of {}",ord,variant & 15,label,t*1e3,batch);
-                            // A marginal new-path result is not enough to displace the fallback.
-                            let margin = if variant & 16 != 0 && best.0 & 16 == 0 { 0.995 } else { 1.0 };
-                            if t.is_finite() && t > 0.0 && t < best.1 * margin { best = (variant,t); }
+                            if t.is_finite() && t > 0.0 && t < best.1 { best = (variant,t); }
                         }
                         if best.0 == 0 {
                             log::warn!("PoM v5[gpu{}]: lock-step walk REJECTED by cross-check, staying on the established kernel", ord);
                         } else {
                             let label = match best.0 {
+                                34 => "in-place-ldsm-w2",
+                                35 => "in-place-ldsm-w4",
                                 21 | 22 => "in-place-ldsm-w4",
                                 v if v & 16 != 0 => "in-place",
                                 _ => "double-buffer",
@@ -1530,18 +1659,66 @@ impl PomGpuMiner {
                                 }
                             }
                         }
+                        v5_set_winner_clean(ord, false);
                         best.0
                     });
                     if nl != 0 {
-                        reset_winner(&mut winner)?;
-                        self.launch_v5_lockstep(wbase, n_tiles, pad, &p, &t, batch, &h10_seeds, &mut *winner, nl)?;
+                        if !v5_is_winner_clean(ord) {
+                            reset_winner(&mut winner)?;
+                        }
+                        let launch_res = self.launch_v5_lockstep(wbase, n_tiles, pad, &p, &t, batch, &h10_seeds, &mut *winner, nl);
+                        if let Err(e) = launch_res {
+                            v5_set_winner_clean(ord, false);
+                            return Err(e);
+                        }
+                        use candle_core::cuda_backend::cudarc::driver::sys;
+                        let walk_ev = self.stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING)).map_err(candle_core::Error::wrap)?;
+                        // Overlap next batch's H10 seed generation on the secondary stream while the walk runs.
+                        if let Some(next_start) = start.checked_add(batch) {
+                            if next_start.checked_add(batch - 1).is_some() {
+                                if let (Ok(cs), Ok(seed_fn)) = (v4_chase_stream(&self.stream), load_walk_func(&self.cuda, "pom_seed_h10_batch")) {
+                                    let next_slot = seed_slot ^ 1;
+                                    if let Ok(next_buf) = v4_h10_seeds_buf_slot(&self.stream, batch as usize, next_slot) {
+                                        const SEED_THREADS: u64 = 128;
+                                        let func = seed_fn.func.clone();
+                                        let mut b = cs.launch_builder(&func);
+                                        b.arg(&s[0]).arg(&s[1]).arg(&s[2]).arg(&s[3]).arg(&timestamp).arg(&next_start).arg(&batch).arg(&*next_buf);
+                                        if unsafe {
+                                            b.launch(LaunchConfig {
+                                                grid_dim: (((batch + SEED_THREADS - 1) / SEED_THREADS) as u32, 1, 1),
+                                                block_dim: (SEED_THREADS as u32, 1, 1),
+                                                shared_mem_bytes: 0,
+                                            })
+                                        }.is_ok() {
+                                            if let Ok(seed_ev) = cs.record_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING)) {
+                                                if let Ok(mut pm) = V5_SEED_PREFETCH.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+                                                    pm.insert(ord, V5SeedPrefetch { s, timestamp, start: next_start, batch, buf: next_slot, event: seed_ev });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Err(e) = v5_wait_walk_event(ord, batch, &walk_ev) {
+                            v5_set_winner_clean(ord, false);
+                            return Err(e);
+                        }
                         let mut w = [u64::MAX; 1];
-                        self.stream.memcpy_dtoh(&*winner, &mut w).map_err(candle_core::Error::wrap)?;
-                        return Ok(if w[0] == u64::MAX { None } else { Some(start + w[0]) });
+                        if let Err(e) = self.stream.memcpy_dtoh(&*winner, &mut w).map_err(candle_core::Error::wrap) {
+                            v5_set_winner_clean(ord, false);
+                            return Err(e);
+                        }
+                        if w[0] != u64::MAX {
+                            v5_set_winner_clean(ord, false);
+                            return Ok(Some(start + w[0]));
+                        }
+                        return Ok(None);
                     }
                 }
             }
         }
+        v5_set_winner_clean(ord, false);
         reset_winner(&mut winner)?;
         // A card whose autotune measured the classic walk faster takes it even though the
         // tensor-core kernel is available and correct here.
@@ -1572,7 +1749,7 @@ impl PomGpuMiner {
             // pre-H15 jobs and KERYX_POM_V5_FAST=0 retain the established solver.
             let fast_v5 = v5.is_some()
                 && std::env::var("KERYX_POM_V5_FAST").as_deref() != Ok("0")
-                && matches!(self.stream.context().compute_capability(), Ok((8, 0) | (8, 6) | (12, 0)));
+                && matches!(self.stream.context().compute_capability(), Ok((8, 0) | (8, 6) | (8, 9) | (12, 0)));
             let walk = load_walk_func(
                 &self.cuda,
                 if fast_v5 { "pom_mine_v5_ncf_fast_seeded" } else { "pom_mine_v4_ncf_seeded" },
@@ -2828,12 +3005,28 @@ fn v4_release_chase_offsets(ord: usize) {
             g.remove(&ord);
         }
     }
+    if let Some(m) = V5_SEED_PREFETCH.get() {
+        if let Ok(mut g) = m.lock() {
+            g.remove(&ord);
+        }
+    }
 }
 
 /// Drops all batch-sized walk scratch for this device after the walk itself has drained.
 fn v4_release_offsets(ord: usize) {
     v4_release_chase_offsets(ord);
+    v5_set_winner_clean(ord, false);
+    if let Some(m) = V5_WALK_EMA.get() {
+        if let Ok(mut g) = m.lock() {
+            g.remove(&ord);
+        }
+    }
     if let Some(m) = V4_H10_SEEDS.get() {
+        if let Ok(mut g) = m.lock() {
+            g.remove(&ord);
+        }
+    }
+    if let Some(m) = V4_H10_SEEDS_B.get() {
         if let Ok(mut g) = m.lock() {
             g.remove(&ord);
         }
@@ -5733,6 +5926,25 @@ fn ensure_installed_inner(device_id: u32, daa: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v5_pad_starts_at_last_full_tile_across_tensor_boundaries() {
+        for extra in 0..32_u64 {
+            for cut in 0..=extra {
+                let mut prefix = vec![0, 1, 31, 64 + cut, 64 + extra];
+                prefix.dedup();
+                let mut bases: Vec<u64> = (0..prefix.len() as u64 - 1).collect();
+                v5_trim_weights(&mut bases, &mut prefix, 64);
+                assert_eq!(bases, [0, 1, 2]);
+                assert_eq!(prefix, [0, 1, 31, 64]);
+            }
+        }
+        let mut bases = vec![5, 6, 7, 8];
+        let mut prefix = vec![0, 33, 34, 35, 36];
+        v5_trim_weights(&mut bases, &mut prefix, 32);
+        assert_eq!(bases, [5]);
+        assert_eq!(prefix, [0, 32]);
+    }
 
     #[test]
     fn serving_gpu_pause_is_scoped_and_install_contention_defers() {

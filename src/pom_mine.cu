@@ -1905,6 +1905,24 @@ __device__ __forceinline__ void v5ls_walk_ldsm(
     }
 }
 
+// 2 nonces/warp x 2 warps/block = 4 nonces/block, 8 KiB shared memory (sm_80+: best on 5080/5060Ti/4070TiS/3070).
+extern "C" __global__ void __launch_bounds__(64) pom_mine_v5_inplace2_ldsm_w2_seeded(
+    const unsigned char* wbase, unsigned long long n_tiles, const unsigned char* pbase, unsigned long long n_pad,
+    unsigned int K, unsigned long long p0, unsigned long long p1, unsigned long long p2, unsigned long long p3,
+    unsigned long long t0, unsigned long long t1, unsigned long long t2, unsigned long long t3,
+    unsigned long long n_nonces, unsigned long long inv_n, unsigned long long inv_p, unsigned int k_pad,
+    const unsigned long long* h10_seeds, unsigned long long* winner) {
+    v5ls_walk_ldsm<2, 2>(wbase, n_tiles, pbase, n_pad, K, p0, p1, p2, p3, t0, t1, t2, t3, n_nonces, inv_n, inv_p, k_pad, h10_seeds, winner);
+}
+// 3 nonces/warp x 4 warps/block = 12 nonces/block, 24 KiB shared memory (sm_80+: 4 blocks/SM = 16 warps/SM on 100 KiB SMEM, best on 5090/5070Ti).
+extern "C" __global__ void __launch_bounds__(128) pom_mine_v5_inplace3_ldsm_w4_seeded(
+    const unsigned char* wbase, unsigned long long n_tiles, const unsigned char* pbase, unsigned long long n_pad,
+    unsigned int K, unsigned long long p0, unsigned long long p1, unsigned long long p2, unsigned long long p3,
+    unsigned long long t0, unsigned long long t1, unsigned long long t2, unsigned long long t3,
+    unsigned long long n_nonces, unsigned long long inv_n, unsigned long long inv_p, unsigned int k_pad,
+    const unsigned long long* h10_seeds, unsigned long long* winner) {
+    v5ls_walk_ldsm<3, 4>(wbase, n_tiles, pbase, n_pad, K, p0, p1, p2, p3, t0, t1, t2, t3, n_nonces, inv_n, inv_p, k_pad, h10_seeds, winner);
+}
 // 5 nonces/warp x 4 warps/block = 20 nonces/block, 40 KiB shared memory (sm_80+: 16 warps/SM on GA100).
 extern "C" __global__ void __launch_bounds__(128) pom_mine_v5_inplace5_ldsm_seeded(
     const unsigned char* wbase, unsigned long long n_tiles, const unsigned char* pbase, unsigned long long n_pad,
@@ -1943,6 +1961,18 @@ extern "C" __global__ void pom_mine_v5_inplace4_seeded(
     unsigned long long, unsigned long long, unsigned long long, unsigned int,
     const unsigned long long*, unsigned long long*) {}
 extern "C" __global__ void pom_mine_v5_inplace2_seeded(
+    const unsigned char*, unsigned long long, const unsigned char*, unsigned long long,
+    unsigned int, unsigned long long, unsigned long long, unsigned long long, unsigned long long,
+    unsigned long long, unsigned long long, unsigned long long, unsigned long long,
+    unsigned long long, unsigned long long, unsigned long long, unsigned int,
+    const unsigned long long*, unsigned long long*) {}
+extern "C" __global__ void pom_mine_v5_inplace2_ldsm_w2_seeded(
+    const unsigned char*, unsigned long long, const unsigned char*, unsigned long long,
+    unsigned int, unsigned long long, unsigned long long, unsigned long long, unsigned long long,
+    unsigned long long, unsigned long long, unsigned long long, unsigned long long,
+    unsigned long long, unsigned long long, unsigned long long, unsigned int,
+    const unsigned long long*, unsigned long long*) {}
+extern "C" __global__ void pom_mine_v5_inplace3_ldsm_w4_seeded(
     const unsigned char*, unsigned long long, const unsigned char*, unsigned long long,
     unsigned int, unsigned long long, unsigned long long, unsigned long long, unsigned long long,
     unsigned long long, unsigned long long, unsigned long long, unsigned long long,

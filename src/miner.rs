@@ -786,19 +786,24 @@ impl MinerManager {
                         let wdid = worker_ordinal.unwrap_or(0);
                         // Batch: env override wins, else SM-derived per this card (PR #37) — keeps a
                         // launch inside the ~100ms template window at 10 BPS even on small cards.
+                        let env_v4_batch = {
+                            static CACHED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+                            *CACHED.get_or_init(|| {
+                                std::env::var("KERYX_POM_V4_BATCH")
+                                    .ok()
+                                    .and_then(|s| s.trim().parse::<u64>().ok())
+                                    .filter(|&b| b > 0)
+                            })
+                        };
                         #[cfg(all(feature = "pom-cuda", not(feature = "pom-opencl")))]
-                        let batch = std::env::var("KERYX_POM_V4_BATCH").ok()
-                            .and_then(|s| s.trim().parse::<u64>().ok()).filter(|&b| b > 0)
+                        let batch = env_v4_batch
                             .map(|b| keryx_miner::pom_gpu::cap_v4_batch(wdid, b))
                             .unwrap_or_else(|| keryx_miner::pom_gpu::v4_batch_for_device(wdid));
                         #[cfg(all(target_os = "macos", feature = "pom-metal", not(feature = "pom-cuda")))]
-                        let batch = std::env::var("KERYX_POM_V4_BATCH").ok()
-                            .and_then(|s| s.trim().parse::<u64>().ok()).filter(|&b| b > 0)
+                        let batch = env_v4_batch
                             .unwrap_or_else(|| keryx_miner::pom_gpu::v4_batch_for_device(wdid));
                         #[cfg(not(any(all(feature = "pom-cuda", not(feature = "pom-opencl")), all(target_os = "macos", feature = "pom-metal"))))]
-                        let batch = std::env::var("KERYX_POM_V4_BATCH").ok()
-                            .and_then(|s| s.trim().parse::<u64>().ok()).filter(|&b| b > 0)
-                            .unwrap_or(1 << 16);
+                        let batch = env_v4_batch.unwrap_or(1 << 16);
                         // Stratum assigns each worker a nonce sub-domain as
                         // `(raw & nonce_mask) | nonce_fixed`. PoM kernels accept physical contiguous
                         // ranges, so enumerate the unique assigned values by rank and split only at
@@ -1055,8 +1060,10 @@ impl MinerManager {
                             // KERYX_POM_PROOF_OVERLAP=0 forces the old synchronous submit (A/B knob
                             // and safety valve: on a CPU-starved rig the detached builds could in
                             // principle contend with the launch loop).
-                            let overlap_pool_proof = std::env::var("KERYX_POM_PROOF_OVERLAP").ok().as_deref() != Some("0")
-                                && state.as_ref().map_or(false, |s| s.is_pool_share());
+                            let overlap_pool_proof = {
+                                static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                                *ENABLED.get_or_init(|| std::env::var("KERYX_POM_PROOF_OVERLAP").ok().as_deref() != Some("0"))
+                            } && state.as_ref().map_or(false, |s| s.is_pool_share());
                             #[cfg(any(all(feature = "pom-cuda", not(feature = "pom-opencl")), all(target_os = "macos", feature = "pom-metal")))]
                             let mut proof_spawned = false;
                             #[cfg(any(all(feature = "pom-cuda", not(feature = "pom-opencl")), all(target_os = "macos", feature = "pom-metal")))]
