@@ -2,6 +2,8 @@
 
 Suprnova fork of the [keryx-labs/keryx-miner](https://github.com/keryx-labs/keryx-miner) GPU miner.
 
+**v0.19.1 faster AMD & NVIDIA mining:** performance update on top of v0.19.0 with full **H19 "First Contact"** hard-fork compatibility (mandatory before mainnet DAA **189,350,000**). Live-pool speedups vs v0.19.0 (`--very-light`): AMD **+9.9% to +31.2%** (RX 9070 XT `1.425 → 1.870 MH/s`, RX 7600 XT `525.5 → 654.4 kH/s`, RX 7900 XTX `1.415 → 1.705 MH/s`, Instinct MI50 `548.2 → 602.6 kH/s`), NVIDIA **+0.6% to +5.4%** (A100 80GB `3.638 → 3.835 MH/s`, RTX 3070 `1.570 → 1.594 MH/s`, RTX 5060 Ti `1.585 → 1.607 MH/s`, RTX 5080 `3.400 → 3.440 MH/s`, RTX 5090 `6.273 → 6.344 MH/s`, RTX 5070 Ti `3.118 → 3.147 MH/s`, RTX 4070 Ti SUPER `2.426 → 2.440 MH/s`), and up to **5.4x** faster share proof construction on x86_64. AMD users must install every file from the package (updated Vulkan libraries are required); NVIDIA CUDA inference engines are unchanged from v0.19.0. [Details](CHANGELOG.md).
+
 **v0.19.0 H19 "First Contact" upgrade:** compatible with keryx-node **v1.7.0**; mandatory before
 mainnet DAA **189,350,000** (expected Saturday 2026-12-26 around 14:00 UTC; testnet: **3,000**).
 From the gate v0.18.5 and older produce invalid work on every tier. There are nine tiers from the
@@ -114,7 +116,34 @@ requirements.
 
 The PoW is **Proof-of-Model**, a data-dependent walk over model weights and, from
 H15, a context pad. Hashrates are in **MH/s**. Performance depends on the model
-tier, memory access, tensor/integer throughput and power settings.
+tier and hardware.
+
+### v0.19.1 (measured on live pool, `--very-light`, vs v0.19.0)
+
+#### AMD GPUs
+
+| Card | v0.19.0 | v0.19.1 | Gain |
+|---|---:|---:|---:|
+| RX 9070 XT | 1.425 MH/s | **1.870 MH/s** | **+31.2%** |
+| RX 7600 XT | 525.5 kH/s | **654.4 kH/s** | **+24.5%** |
+| RX 7900 XTX | 1.415 MH/s | **1.705 MH/s** | **+20.5%** |
+| Instinct MI50 | 548.2 kH/s | **602.6 kH/s** | **+9.9%** |
+
+#### NVIDIA GPUs
+
+| Card | v0.19.0 | v0.19.1 | Gain |
+|---|---:|---:|---:|
+| A100 80GB | 3.638 MH/s | **3.835 MH/s** | **+5.4%** |
+| RTX 3070 | 1.570 MH/s | **1.594 MH/s** | **+1.5%** |
+| RTX 5060 Ti | 1.585 MH/s | **1.607 MH/s** | **+1.4%** |
+| RTX 5080 | 3.400 MH/s | **3.440 MH/s** | **+1.2%** |
+| RTX 5090 | 6.273 MH/s | **6.344 MH/s** | **+1.1%** |
+| RTX 5070 Ti | 3.118 MH/s | **3.147 MH/s** | **+0.9%** |
+| RTX 4070 Ti SUPER | 2.426 MH/s | **2.440 MH/s** | **+0.6%** |
+
+Share proof construction on x86_64 is up to **5.4x** faster than v0.19.0.
+
+### Earlier releases (historical)
 
 The solver included in **v0.16.3** was measured against the frozen **v0.16.2**
 build on 2026-11-08. These matched development runs use **H16 tier 0
