@@ -1,3 +1,30 @@
+# Keryx Miner Supr v0.19.2 — Faster startup, NVIDIA speedups, and SuprRigs support
+
+Performance and fleet-management release on top of v0.19.1. Retains full H19
+"First Contact" compatibility.
+
+## Highlights
+
+- **SuprRigs fleet management support:**
+  - Auto-discovers and reports live rig, share, and per-GPU telemetry to a
+    SuprRigs master on the local network (without ever sharing payout addresses).
+  - Supports `--suprrigs-host`, `--no-discover`, `--allow-master-control`,
+    `--idle`, and `--master-relearn` for fleet visibility and remote
+    start/stop/restart/job/tuning control.
+- **Faster startup and model loading:**
+  - Model verification on NVIDIA GPUs reduced from several seconds to under
+    50 ms (`GLiDE-9B`: `4–6 s -> 21–37 ms`, `Inkling-2-Mini`: `6 s -> 45 ms`;
+    RTX 5070 Ti warm startup `20 s -> 12 s`).
+  - Faster multi-GPU startup and AMD Linux initialization (`RX 7900 XTX`
+    `--very-light` startup `62 s -> 20 s`).
+- **NVIDIA mining speedups (measured on live pool, vs v0.19.1):**
+  - RTX 5070 Ti (`GLiDE-9B`): `3.135 -> 3.165 MH/s` (**+0.95%**)
+  - RTX 5090 (`Inkling-2-Mini`): `6.289 -> 6.315 MH/s` (**+0.42%**)
+- **Engines:** NVIDIA CUDA inference engines are unchanged from v0.19.0/v0.19.1;
+  AMD packages include updated Vulkan libraries and must be installed complete.
+
+---
+
 # Keryx Miner Supr v0.19.1 — Faster AMD & NVIDIA mining
 
 Performance release on top of v0.19.0. Retains full H19 "First Contact"
