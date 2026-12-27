@@ -835,7 +835,7 @@ pub struct WeightIndex {
     /// Stored checkpoint levels (multiples of CHECKPOINT_INTERVAL + the root); level 0 never stored.
     checkpoints: Vec<StoredLevel>,
     /// Full tree depth: levels 0..total_levels-1 where total_levels-1 is the root.
-    total_levels: u32,
+    pub(crate) total_levels: u32,
     /// True for the SHARED, cached possession tree (`pom-tree.bin`, one per model dir, reused across
     /// every per-GPU process AND across restarts). NOT deleted on drop — other live workers `pread`
     /// the same inode and the next restart reuses it. A PRIVATE/test tree is `persistent = false`.
@@ -1215,7 +1215,7 @@ impl WeightIndex {
         // `table` records each tensor's first canonical chunk index + gguf byte offset for on-demand
         // preads (leaf recompute in `merkle_path`).
         let k = CHECKPOINT_INTERVAL;
-        let batch_size = 1u64 << k;
+        let batch_size = 1usize << k;
         let mut writer = BufWriter::new(
             OpenOptions::new()
                 .read(true)
@@ -1227,18 +1227,85 @@ impl WeightIndex {
         );
         let mut table: Vec<(u64, u64)> = Vec::with_capacity(names.len());
         let mut n_chunks: u64 = 0;
-        let mut batch_buf: Vec<[u8; 32]> = Vec::with_capacity(batch_size as usize);
-        // Stream each tensor's raw on-disk bytes in bounded slabs (the biggest tensors are multi-GB
-        // — no full-tensor buffering needed to hash 32 B chunks). Byte-for-byte the same chunks
-        // candle's qt.data() yielded, but arch-agnostic (see the GgufMeta note above).
-        const SLAB_CHUNKS: u64 = 1 << 16; // 2 MiB per read
-        let mut slab = vec![0u8; (SLAB_CHUNKS * 32) as usize];
-        // Live progress for the possession-index build (users reported "stuck at verifying/preparing
-        // forever" — this multi-minute chunk-hash pass had no output). Total chunks are known from the
-        // tensor sizes up front; log %, elapsed and ETA every ~10 s so the rig shows real progress.
+        // Stream canonical chunks into a 4 MiB slab (exact multiple of 32-byte chunks and batch_size)
+        // and hash + fold all complete level-K batches in parallel across CPU cores. Any trailing
+        // <batch_size chunks carry over cleanly into the next slab, keeping the output byte-identical
+        // to the single-threaded pass while cutting initial index build time 3-8x.
+        const SLAB_CHUNKS: usize = 1 << 17; // 4 MiB (4096 level-5 batches)
+        let mut slab = vec![0u8; SLAB_CHUNKS * 32];
+        let mut slab_chunks: usize = 0;
+        let low_ram = {
+            #[cfg(feature = "pom-cuda")]
+            { crate::pom_gpu::low_ram() }
+            #[cfg(not(feature = "pom-cuda"))]
+            { false }
+        };
+        let n_workers = if low_ram { 1 } else { num_cpus::get().clamp(1, 8) };
+        let mut out_nodes: Vec<[u8; 32]> = Vec::with_capacity(SLAB_CHUNKS / batch_size);
+
         let total_chunks: u64 = names.iter().map(|n| meta.tensors[n].nbytes / 32).sum();
         let idx_build_start = std::time::Instant::now();
         let mut last_idx_log = idx_build_start;
+
+        let flush_slab = |slab: &mut [u8],
+                          slab_chunks: &mut usize,
+                          out_nodes: &mut Vec<[u8; 32]>,
+                          writer: &mut BufWriter<File>,
+                          final_flush: bool|
+         -> candle_core::Result<()> {
+            let full_batches = *slab_chunks / batch_size;
+            if full_batches > 0 {
+                out_nodes.resize(full_batches, [0u8; 32]);
+                let raw = &slab[..full_batches * batch_size * 32];
+                if n_workers <= 1 || full_batches < n_workers * 4 {
+                    let mut leaves = vec![[0u8; 32]; batch_size];
+                    for b in 0..full_batches {
+                        let base = b * batch_size * 32;
+                        for c in 0..batch_size {
+                            leaves[c] = blake(&raw[base + c * 32..base + (c + 1) * 32]);
+                        }
+                        out_nodes[b] = fold_levels(&leaves, k);
+                    }
+                } else {
+                    let per = full_batches.div_ceil(n_workers);
+                    std::thread::scope(|scope| {
+                        for (wi, dst) in out_nodes.chunks_mut(per).enumerate() {
+                            let b_start = wi * per;
+                            let src = &raw[b_start * batch_size * 32..(b_start + dst.len()) * batch_size * 32];
+                            scope.spawn(move || {
+                                let mut leaves = vec![[0u8; 32]; batch_size];
+                                for (i, slot) in dst.iter_mut().enumerate() {
+                                    let base = i * batch_size * 32;
+                                    for c in 0..batch_size {
+                                        leaves[c] = blake(&src[base + c * 32..base + (c + 1) * 32]);
+                                    }
+                                    *slot = fold_levels(&leaves, k);
+                                }
+                            });
+                        }
+                    });
+                }
+                for node in out_nodes.iter() {
+                    writer.write_all(node).map_err(candle_core::Error::wrap)?;
+                }
+                let consumed = full_batches * batch_size;
+                let rem = *slab_chunks - consumed;
+                if rem > 0 {
+                    slab.copy_within(consumed * 32..*slab_chunks * 32, 0);
+                }
+                *slab_chunks = rem;
+            }
+            if final_flush && *slab_chunks > 0 {
+                let mut leaves = Vec::with_capacity(*slab_chunks);
+                for c in 0..*slab_chunks {
+                    leaves.push(blake(&slab[c * 32..(c + 1) * 32]));
+                }
+                writer.write_all(&fold_levels(&leaves, k)).map_err(candle_core::Error::wrap)?;
+                *slab_chunks = 0;
+            }
+            Ok(())
+        };
+
         for name in &names {
             let t = &meta.tensors[name];
             let file_off = meta.tensor_data_offset + t.offset;
@@ -1248,19 +1315,18 @@ impl WeightIndex {
             }
             let mut done: u64 = 0;
             while done < full {
-                let take = SLAB_CHUNKS.min(full - done);
-                let buf = &mut slab[..(take * 32) as usize];
-                read_exact_at(&file, buf, file_off + done * 32).map_err(candle_core::Error::wrap)?;
-                for c in 0..take as usize {
-                    let chunk = &buf[c * 32..c * 32 + 32];
-                    batch_buf.push(blake(chunk));
-                    n_chunks += 1;
-                    if batch_buf.len() == batch_size as usize {
-                        writer.write_all(&fold_levels(&batch_buf, k)).map_err(candle_core::Error::wrap)?;
-                        batch_buf.clear();
-                    }
-                }
+                let space = (SLAB_CHUNKS - slab_chunks) as u64;
+                let take = space.min(full - done);
+                let byte_start = slab_chunks * 32;
+                let byte_len = (take * 32) as usize;
+                read_exact_at(&file, &mut slab[byte_start..byte_start + byte_len], file_off + done * 32)
+                    .map_err(candle_core::Error::wrap)?;
+                slab_chunks += take as usize;
+                n_chunks += take;
                 done += take;
+                if slab_chunks == SLAB_CHUNKS {
+                    flush_slab(&mut slab, &mut slab_chunks, &mut out_nodes, &mut writer, false)?;
+                }
                 if last_idx_log.elapsed().as_secs() >= 10 {
                     last_idx_log = std::time::Instant::now();
                     let el = idx_build_start.elapsed().as_secs_f64();
@@ -1279,9 +1345,7 @@ impl WeightIndex {
                 }
             }
         }
-        if !batch_buf.is_empty() {
-            writer.write_all(&fold_levels(&batch_buf, k)).map_err(candle_core::Error::wrap)?;
-        }
+        flush_slab(&mut slab, &mut slab_chunks, &mut out_nodes, &mut writer, true)?;
         if n_chunks == 0 {
             return Err(candle_core::Error::Msg("PoM: model produced 0 chunks".into()));
         }
@@ -1358,17 +1422,33 @@ impl WeightIndex {
             return None; // integrity mismatch — never mine on a corrupt tree
         }
         // Upstream e69461d: authenticate the ENTIRE tree, not just the root — a tampered interior
-        // checkpoint level (valid root, wrong nodes) would otherwise produce bad Merkle paths. One
-        // sequential read of the tree at startup; over NFS this also detects a torn/partial mirror.
-        match crate::integrity::sha256_file(cache_path, |_, _| {}) {
-            Ok(digest) if digest == meta.tree_sha256 => {}
-            Ok(_) => {
-                log::warn!("PoM: cached tree SHA-256 mismatch — rebuilding.");
-                return None;
-            }
-            Err(e) => {
-                log::warn!("PoM: could not hash cached tree ({e}) — rebuilding.");
-                return None;
+        // checkpoint level (valid root, wrong nodes) would otherwise produce bad Merkle paths.
+        // Memoize verified (canonical path, len, mtime, expected sha256) in-process so self-test +
+        // multi-GPU bring-up do not re-read and re-hash the same 300-500 MB tree file over NFS.
+        static VERIFIED_TREES: OnceLock<Mutex<std::collections::HashSet<(PathBuf, u64, i64, [u8; 32])>>> =
+            OnceLock::new();
+        let canon_cache = std::fs::canonicalize(cache_path).unwrap_or_else(|_| cache_path.to_path_buf());
+        let verify_key = (canon_cache, cm.len(), pom_tree_mtime_secs(&cm), meta.tree_sha256);
+        let already_verified = VERIFIED_TREES
+            .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+            .lock()
+            .map(|s| s.contains(&verify_key))
+            .unwrap_or(false);
+        if !already_verified {
+            match crate::integrity::sha256_file(cache_path, |_, _| {}) {
+                Ok(digest) if digest == meta.tree_sha256 => {
+                    if let Ok(mut s) = VERIFIED_TREES.get_or_init(|| Mutex::new(std::collections::HashSet::new())).lock() {
+                        s.insert(verify_key);
+                    }
+                }
+                Ok(_) => {
+                    log::warn!("PoM: cached tree SHA-256 mismatch — rebuilding.");
+                    return None;
+                }
+                Err(e) => {
+                    log::warn!("PoM: could not hash cached tree ({e}) — rebuilding.");
+                    return None;
+                }
             }
         }
         let gguf = File::open(gguf_path).ok()?;
@@ -1630,7 +1710,7 @@ fn compute_checkpoint_offsets(n_chunks: u64) -> (Vec<StoredLevel>, u32) {
 /// → wrong checkpoint node (wrong R_T) for every non-power-of-two N. A batch fold must always land
 /// exactly `rounds` levels up.
 #[inline]
-fn fold_levels(batch: &[[u8; 32]], rounds: u32) -> [u8; 32] {
+pub(crate) fn fold_levels(batch: &[[u8; 32]], rounds: u32) -> [u8; 32] {
     debug_assert!(!batch.is_empty());
     let mut level = batch.to_vec();
     let mut len = level.len();

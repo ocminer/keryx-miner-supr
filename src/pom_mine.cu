@@ -405,10 +405,19 @@ extern "C" __global__ void pom_v5_pad_fill(
         c += d; b ^= c; b = v5_rotl(b, 63);
     }
     unsigned int* o = pad + i * 8ULL;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(o), "r"((unsigned int)a), "r"((unsigned int)(a >> 32)),
+                    "r"((unsigned int)b), "r"((unsigned int)(b >> 32)) : "memory");
+    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(o + 4), "r"((unsigned int)c), "r"((unsigned int)(c >> 32)),
+                    "r"((unsigned int)d), "r"((unsigned int)(d >> 32)) : "memory");
+#else
     o[0] = (unsigned int)a; o[1] = (unsigned int)(a >> 32);
     o[2] = (unsigned int)b; o[3] = (unsigned int)(b >> 32);
     o[4] = (unsigned int)c; o[5] = (unsigned int)(c >> 32);
     o[6] = (unsigned int)d; o[7] = (unsigned int)(d >> 32);
+#endif
 }
 
 // One 1 KB tile (32 canonical chunks) into shared, one chunk per lane.
@@ -438,6 +447,129 @@ __device__ __forceinline__ void b3_hash_row32(const unsigned int row[8], unsigne
     b3_compress(cv, m, 32, B3_CHUNK_START | B3_CHUNK_END | B3_ROOT);
     #pragma unroll
     for (int i = 0; i < 8; i++) out[i] = cv[i];
+}
+
+// Fast GPU BLAKE3 byte-gate verifier: hashes every 32-byte canonical chunk in VRAM and folds each
+// 4096-chunk (128 KiB) group up 12 Merkle levels (carrying duplicate-last on partial tails, bit-for-bit
+// identical to pom.rs::fold_levels(..., 12)). Host folds the tiny ~3 MiB level-12 output to R_T.
+__device__ __forceinline__ void b3_fold2_regs(const unsigned int a[8], const unsigned int b[8], unsigned int out[8]) {
+    unsigned int m[16];
+    #pragma unroll
+    for (int i = 0; i < 8; i++) m[i] = a[i];
+    #pragma unroll
+    for (int i = 0; i < 8; i++) m[8 + i] = b[i];
+    unsigned int cv[8];
+    #pragma unroll
+    for (int i = 0; i < 8; i++) cv[i] = B3_IV[i];
+    b3_compress(cv, m, 64, B3_CHUNK_START | B3_CHUNK_END | B3_ROOT);
+    #pragma unroll
+    for (int i = 0; i < 8; i++) out[i] = cv[i];
+}
+
+__device__ __forceinline__ void b3_load_hash_chunk(
+    const unsigned long long* __restrict__ bases,
+    const unsigned long long* __restrict__ prefix,
+    unsigned int n_tensors,
+    unsigned int& lo,
+    unsigned long long c,
+    unsigned int out[8]) {
+    while (lo + 1u < n_tensors && prefix[lo + 1u] <= c) lo++;
+    const uint4* ptr = (const uint4*)(bases[lo] + (c - prefix[lo]) * 32ULL);
+    const uint4 a = ptr[0], b = ptr[1];
+    unsigned int row[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    b3_hash_row32(row, out);
+}
+
+extern "C" __global__ void __launch_bounds__(512) pom_verify_level12_b3(
+    const unsigned long long* __restrict__ bases,
+    const unsigned long long* __restrict__ prefix,
+    unsigned int n_tensors,
+    unsigned long long n_chunks,
+    unsigned int* __restrict__ out_hashes) {
+    const unsigned long long group = (unsigned long long)blockIdx.x;
+    const unsigned long long base_c = group << 12;
+    if (base_c >= n_chunks) return;
+    const unsigned int count = (unsigned int)min(4096ULL, n_chunks - base_c);
+    const unsigned int tid = threadIdx.x; // 0..511
+    __shared__ unsigned int sh[512 * 8];  // 16 KiB
+
+    const unsigned long long c0 = base_c + (unsigned long long)tid * 8ULL;
+    const unsigned long long end_c = base_c + (unsigned long long)count;
+    if (c0 < end_c) {
+        unsigned int lo = 0, hi = n_tensors;
+        while (lo + 1u < hi) {
+            unsigned int mid = (lo + hi) >> 1;
+            if (prefix[mid] <= c0) lo = mid; else hi = mid;
+        }
+        const unsigned int live = (unsigned int)min(8ULL, end_c - c0);
+        unsigned int h0[8], h1[8], p0[8], p1[8], q0[8], q1[8];
+        if (live == 8u) {
+            b3_load_hash_chunk(bases, prefix, n_tensors, lo, c0 + 0u, h0);
+            b3_load_hash_chunk(bases, prefix, n_tensors, lo, c0 + 1u, h1);
+            b3_fold2_regs(h0, h1, p0);
+            b3_load_hash_chunk(bases, prefix, n_tensors, lo, c0 + 2u, h0);
+            b3_load_hash_chunk(bases, prefix, n_tensors, lo, c0 + 3u, h1);
+            b3_fold2_regs(h0, h1, p1);
+            b3_fold2_regs(p0, p1, q0);
+            b3_load_hash_chunk(bases, prefix, n_tensors, lo, c0 + 4u, h0);
+            b3_load_hash_chunk(bases, prefix, n_tensors, lo, c0 + 5u, h1);
+            b3_fold2_regs(h0, h1, p0);
+            b3_load_hash_chunk(bases, prefix, n_tensors, lo, c0 + 6u, h0);
+            b3_load_hash_chunk(bases, prefix, n_tensors, lo, c0 + 7u, h1);
+            b3_fold2_regs(h0, h1, p1);
+            b3_fold2_regs(p0, p1, q1);
+            b3_fold2_regs(q0, q1, p0);
+        } else {
+            // Partial tail (at most 1 thread in the entire model): duplicate-last carry across 3 levels.
+            unsigned int l1[4][8];
+            const unsigned int n1 = (live + 1u) >> 1;
+            for (unsigned int k = 0; k < n1; k++) {
+                b3_load_hash_chunk(bases, prefix, n_tensors, lo, c0 + 2u * k, h0);
+                if (2u * k + 1u < live) {
+                    b3_load_hash_chunk(bases, prefix, n_tensors, lo, c0 + 2u * k + 1u, h1);
+                    b3_fold2_regs(h0, h1, l1[k]);
+                } else {
+                    b3_fold2_regs(h0, h0, l1[k]);
+                }
+            }
+            const unsigned int n2 = (n1 + 1u) >> 1;
+            b3_fold2_regs(l1[0], (1u < n1) ? l1[1] : l1[0], q0);
+            if (n2 > 1u) {
+                b3_fold2_regs(l1[2], (3u < n1) ? l1[3] : l1[2], q1);
+                b3_fold2_regs(q0, q1, p0);
+            } else {
+                b3_fold2_regs(q0, q0, p0);
+            }
+        }
+        #pragma unroll
+        for (int w = 0; w < 8; w++) sh[tid * 8 + w] = p0[w];
+    }
+    __syncthreads();
+
+    unsigned int n = (count + 7u) >> 3;
+    for (int lvl = 3; lvl < 12; lvl++) {
+        const unsigned int out_n = (n + 1u) >> 1;
+        unsigned int cv[8];
+        if (tid < out_n) {
+            unsigned int m[16];
+            #pragma unroll
+            for (int w = 0; w < 8; w++) m[w] = sh[(2u * tid) * 8u + w];
+            const unsigned int r_idx = (2u * tid + 1u < n) ? (2u * tid + 1u) : (2u * tid);
+            #pragma unroll
+            for (int w = 0; w < 8; w++) m[8 + w] = sh[r_idx * 8u + w];
+            #pragma unroll
+            for (int w = 0; w < 8; w++) cv[w] = B3_IV[w];
+            b3_compress(cv, m, 64, B3_CHUNK_START | B3_CHUNK_END | B3_ROOT);
+        }
+        __syncthreads();
+        if (tid < out_n) {
+            #pragma unroll
+            for (int w = 0; w < 8; w++) sh[tid * 8u + w] = cv[w];
+        }
+        __syncthreads();
+        n = out_n;
+    }
+    if (tid < 8u) out_hashes[group * 8ULL + tid] = sh[tid];
 }
 
 // fold64(v4_state_root(S_K)); valid on thread 0 only.
@@ -1941,7 +2073,278 @@ extern "C" __global__ void __launch_bounds__(128) pom_mine_v5_inplace6_ldsm_seed
     const unsigned long long* h10_seeds, unsigned long long* winner) {
     v5ls_walk_ldsm<6, 4>(wbase, n_tiles, pbase, n_pad, K, p0, p1, p2, p3, t0, t1, t2, t3, n_nonces, inv_n, inv_p, k_pad, h10_seeds, winner);
 }
+
+// Host-RAM pinned PCIe prefix offload variant of v5ls_walk_ldsm (sm_80+).
+// Mirrors the first `host_tiles` weight tiles into zero-copy pinned host memory (`hbase`),
+// serving those random 1 KiB reads over PCIe in parallel with GDDR/HBM bandwidth.
+// Uses a warp-uniform bitmask (`host_mask`) so the hot MMA loop keeps 0 spills and 79 regs,
+// and overlaps the rare PCIe load with state_fold after VRAM cp.async issuance.
+__device__ __forceinline__ uint4 v5ls_ld_host_v4(const unsigned char* p) {
+    uint4 v;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+__device__ __forceinline__ void v5ls_st_smem_v4(unsigned int saddr, uint4 v) {
+    asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};"
+                 :: "r"(saddr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
+
+template <int NL, int WARPS>
+__device__ __forceinline__ void v5ls_walk_ldsm_host(
+    const unsigned char* __restrict__ wbase, unsigned long long n_tiles,
+    const unsigned char* __restrict__ pbase, unsigned long long n_pad,
+    const unsigned char* __restrict__ hbase, unsigned int host_tiles,
+    unsigned int K, unsigned long long p0, unsigned long long p1, unsigned long long p2, unsigned long long p3,
+    unsigned long long t0, unsigned long long t1, unsigned long long t2, unsigned long long t3,
+    unsigned long long n_nonces, unsigned long long inv_n, unsigned long long inv_p, unsigned int k_pad,
+    const unsigned long long* __restrict__ h10_seeds, unsigned long long* __restrict__ winner) {
+    extern __shared__ unsigned int s_shared[];
+    const unsigned int w = threadIdx.x >> 5, x = threadIdx.x & 31u;
+    const unsigned long long i0 = ((unsigned long long)blockIdx.x * (unsigned long long)WARPS + (unsigned long long)w) * (unsigned long long)NL;
+    if (i0 >= n_nonces) return;
+
+    unsigned int* s_w = s_shared + w * ((unsigned int)NL * 512u);
+    const unsigned int s_w_base = (unsigned int)__cvta_generic_to_shared(s_w);
+
+    const unsigned int r_ld = x & 15u, half_ld = x >> 4;
+    const unsigned int off_a0 = s_w_base + v5ls_sw(r_ld, half_ld * 4u) * 4u;
+    const unsigned int off_a1 = s_w_base + v5ls_sw(r_ld + 16u, half_ld * 4u) * 4u;
+    const unsigned int col0 = (x & 7u) + ((x >> 4) * 8u), bh = (x >> 3) & 1u;
+    const unsigned int off_b0 = s_w_base + (256u + v5ls_sw(col0, bh * 4u)) * 4u;
+    const unsigned int off_b1 = s_w_base + (256u + v5ls_sw(col0 + 16u, bh * 4u)) * 4u;
+
+    const unsigned int p_t0 = x, col_t0 = p_t0 >> 1, half_t0 = p_t0 & 1u;
+    const unsigned int off_t0 = s_w_base + (256u + col_t0 * 8u + ((half_t0 ^ ((col_t0 >> 2) & 1u)) * 4u)) * 4u;
+    const unsigned int p_t1 = x + 32u, col_t1 = p_t1 >> 1, half_t1 = p_t1 & 1u;
+    const unsigned int off_t1 = s_w_base + (256u + col_t1 * 8u + ((half_t1 ^ ((col_t1 >> 2) & 1u)) * 4u)) * 4u;
+    const unsigned int g_off0 = p_t0 * 16u, g_off1 = p_t1 * 16u;
+
+    const unsigned int gid = x >> 2, tig = x & 3u;
+    const unsigned int r0_0 = gid, r1_0 = gid + 8u, r0_1 = gid + 16u, r1_1 = gid + 24u;
+    const unsigned int lo_hi = tig & 1u, w0 = tig >> 1;
+    const unsigned int off_s_cg0 = s_w_base + (2u * v5ls_sw(r0_0, w0)      + lo_hi) * 2u;
+    const unsigned int off_s_cg2 = s_w_base + (2u * v5ls_sw(r0_0, w0 + 4u) + lo_hi) * 2u;
+    const unsigned int off_sf = s_w_base + v5ls_sw(x, 0) * 4u;
+    const unsigned int off_cur = s_w_base + (x * 512u + 256u) * 4u;
+
+    const unsigned long long my_seed = (x < (unsigned int)NL) ? h10_seeds[min(i0 + (unsigned long long)x, n_nonces - 1)] : 0ULL;
+    unsigned int my_off = (x < (unsigned int)NL)
+        ? (unsigned int)v4_barrett_mod(mix64(my_seed ^ V4_OFFSET_FIRST_SALT), n_tiles, inv_n)
+        : 0u;
+
+    #pragma unroll
+    for (int l = 0; l < NL; l++) {
+        const unsigned int off = __shfl_sync(0xffffffffu, my_off, l);
+        if (off < host_tiles) {
+            const unsigned char* src = hbase + (unsigned long long)off * 1024ULL;
+            v5ls_st_smem_v4(off_t0 + (unsigned int)l * 2048u, v5ls_ld_host_v4(src + g_off0));
+            v5ls_st_smem_v4(off_t1 + (unsigned int)l * 2048u, v5ls_ld_host_v4(src + g_off1));
+        } else {
+            const unsigned char* src = wbase + (unsigned long long)off * 1024ULL;
+            v5ls_cp_async16(off_t0 + (unsigned int)l * 2048u, src + g_off0);
+            v5ls_cp_async16(off_t1 + (unsigned int)l * 2048u, src + g_off1);
+        }
+    }
+    asm volatile("cp.async.commit_group;");
+
+    unsigned long long hs_mine = 0ULL;
+    #pragma unroll
+    for (int l = 0; l < NL; l++) {
+        unsigned int* st = s_w + (unsigned int)l * 512u;
+        const unsigned long long sd = __shfl_sync(0xffffffffu, my_seed, l);
+        unsigned long long h = mix64(sd ^ (V4_S0_ROW_SALT + (unsigned long long)x));
+        unsigned int row0 = 0u, row1 = 0u;
+        #pragma unroll
+        for (int k4 = 0; k4 < V4_D4; k4++) {
+            h = mix64(h);
+            const unsigned int v = (unsigned int)h;
+            st[v5ls_sw(x, k4)] = v;
+            if (k4 == 0) row0 = v;
+            if (k4 == 1) row1 = v;
+        }
+        const unsigned long long hs = v5_fast_state_fold(row0, row1, x);
+        if (x == (unsigned int)l) hs_mine = hs;
+    }
+    __syncwarp();
+
+    const unsigned int inv00 = r0_0 * 0xC2B2AE35u + (tig * 2u) * 0x85EBCA6Bu;
+    const unsigned int inv01 = r1_0 * 0xC2B2AE35u + (tig * 2u) * 0x85EBCA6Bu;
+    const unsigned int inv10 = r0_1 * 0xC2B2AE35u + (tig * 2u) * 0x85EBCA6Bu;
+    const unsigned int inv11 = r1_1 * 0xC2B2AE35u + (tig * 2u) * 0x85EBCA6Bu;
+
+    for (unsigned int step = 1u; step <= K; step++) {
+        asm volatile("cp.async.wait_group 0;");
+        __syncwarp();
+        const bool has_next = (step < K);
+        const bool pad = has_next && v5_fast_is_pad_step(step + 1u, K, k_pad);
+        const unsigned char* base_ptr = pad ? pbase : wbase;
+        if (has_next && x < (unsigned int)NL) {
+            uint4 q0, q1;
+            asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(q0.x), "=r"(q0.y), "=r"(q0.z), "=r"(q0.w) : "r"(off_cur));
+            asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(q1.x), "=r"(q1.y), "=r"(q1.z), "=r"(q1.w) : "r"(off_cur + 16u));
+            unsigned long long sf = mix64((unsigned long long)q0.x);
+            sf = mix64(sf ^ (unsigned long long)q0.y); sf = mix64(sf ^ (unsigned long long)q0.z); sf = mix64(sf ^ (unsigned long long)q0.w);
+            sf = mix64(sf ^ (unsigned long long)q1.x); sf = mix64(sf ^ (unsigned long long)q1.y); sf = mix64(sf ^ (unsigned long long)q1.z); sf = mix64(sf ^ (unsigned long long)q1.w);
+            const unsigned long long raw = mix64(my_seed ^ (unsigned long long)(step + 1u) * V4_OFFSET_STEP_SALT ^ sf ^ hs_mine);
+            my_off = pad ? (unsigned int)v4_barrett_mod(raw, n_pad, inv_p) : (unsigned int)v4_barrett_mod(raw, n_tiles, inv_n);
+        }
+        const unsigned int host_mask = (has_next && !pad)
+            ? (__ballot_sync(0xffffffffu, my_off < host_tiles) & ((1u << NL) - 1u))
+            : 0u;
+
+        const unsigned int step_base = step * 0x9E3779B9u;
+        const unsigned int base00 = step_base + inv00, base01 = step_base + inv01;
+        const unsigned int base10 = step_base + inv10, base11 = step_base + inv11;
+
+        #pragma unroll
+        for (int l = 0; l < NL; l++) {
+            const unsigned int off = __shfl_sync(0xffffffffu, my_off, l);
+            const unsigned char* next_src = base_ptr + (unsigned long long)off * 1024ULL;
+            const unsigned int l_off = (unsigned int)l * 2048u;
+
+            unsigned int a[2][4], bs[4][2];
+            v5ls_ldm_x4(a[0][0], a[0][1], a[0][2], a[0][3], off_a0 + l_off);
+            v5ls_ldm_x4(a[1][0], a[1][1], a[1][2], a[1][3], off_a1 + l_off);
+            v5ls_ldm_x4(bs[0][0], bs[0][1], bs[1][0], bs[1][1], off_b0 + l_off);
+            v5ls_ldm_x4(bs[2][0], bs[2][1], bs[3][0], bs[3][1], off_b1 + l_off);
+            __syncwarp();
+            if (has_next && ((host_mask & (1u << l)) == 0u)) {
+                v5ls_cp_async16(off_t0 + l_off, next_src + g_off0);
+                v5ls_cp_async16(off_t1 + l_off, next_src + g_off1);
+            }
+
+            #pragma unroll
+            for (unsigned int cg = 0; cg < 4; cg++) {
+                int c0 = 0, c1 = 0, c2 = 0, c3 = 0, d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                             : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
+                             : "r"(a[0][0]), "r"(a[0][1]), "r"(a[0][2]), "r"(a[0][3]), "r"(bs[cg][0]), "r"(bs[cg][1]));
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                             : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+                             : "r"(a[1][0]), "r"(a[1][1]), "r"(a[1][2]), "r"(a[1][3]), "r"(bs[cg][0]), "r"(bs[cg][1]));
+                const unsigned int j0 = (cg * 8u) * 0x85EBCA6Bu, j1 = j0 + 0x85EBCA6Bu;
+                unsigned int z0 = (unsigned int)c0 ^ (base00 + j0), z1 = (unsigned int)c1 ^ (base00 + j1);
+                unsigned int z2 = (unsigned int)c2 ^ (base01 + j0), z3 = (unsigned int)c3 ^ (base01 + j1);
+                unsigned int z4 = (unsigned int)d0 ^ (base10 + j0), z5 = (unsigned int)d1 ^ (base10 + j1);
+                unsigned int z6 = (unsigned int)d2 ^ (base11 + j0), z7 = (unsigned int)d3 ^ (base11 + j1);
+                z0 *= 0x9E3779B9u; z1 *= 0x9E3779B9u; z2 *= 0x9E3779B9u; z3 *= 0x9E3779B9u;
+                z4 *= 0x9E3779B9u; z5 *= 0x9E3779B9u; z6 *= 0x9E3779B9u; z7 *= 0x9E3779B9u;
+                z0 ^= z0 >> 16; z1 ^= z1 >> 16; z2 ^= z2 >> 16; z3 ^= z3 >> 16;
+                z4 ^= z4 >> 16; z5 ^= z5 >> 16; z6 ^= z6 >> 16; z7 ^= z7 >> 16;
+                z0 *= 0x85EBCA6Bu; z1 *= 0x85EBCA6Bu; z2 *= 0x85EBCA6Bu; z3 *= 0x85EBCA6Bu;
+                z4 *= 0x85EBCA6Bu; z5 *= 0x85EBCA6Bu; z6 *= 0x85EBCA6Bu; z7 *= 0x85EBCA6Bu;
+                z0 ^= z0 >> 13; z1 ^= z1 >> 13; z2 ^= z2 >> 13; z3 ^= z3 >> 13;
+                z4 ^= z4 >> 13; z5 ^= z5 >> 13; z6 ^= z6 >> 13; z7 ^= z7 >> 13;
+                const unsigned int sb = ((cg < 2u) ? off_s_cg0 : off_s_cg2) + l_off + ((cg & 1u) * 8u);
+                v5ls_st_s16(sb,        __byte_perm(z0, z1, 0x0040u));
+                v5ls_st_s16(sb + 256u, __byte_perm(z2, z3, 0x0040u));
+                v5ls_st_s16(sb + 512u, __byte_perm(z4, z5, 0x0040u));
+                v5ls_st_s16(sb + 768u, __byte_perm(z6, z7, 0x0040u));
+            }
+            __syncwarp();
+        }
+        asm volatile("cp.async.commit_group;");
+        if (has_next) {
+            if (host_mask != 0u) {
+                unsigned int m = host_mask;
+                const unsigned int l0 = __ffs(m) - 1u;
+                m &= m - 1u;
+                const unsigned int off0 = __shfl_sync(0xffffffffu, my_off, l0);
+                const unsigned char* hsrc0 = hbase + (unsigned long long)off0 * 1024ULL;
+                const uint4 hq0 = v5ls_ld_host_v4(hsrc0 + g_off0);
+                const uint4 hq1 = v5ls_ld_host_v4(hsrc0 + g_off1);
+                #pragma unroll
+                for (int l = 0; l < NL; l++) {
+                    uint2 v;
+                    asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "r"(off_sf + (unsigned int)l * 2048u));
+                    const unsigned long long hs = v5_fast_state_fold(v.x, v.y, x);
+                    if (x == (unsigned int)l) hs_mine = hs;
+                }
+                v5ls_st_smem_v4(off_t0 + l0 * 2048u, hq0);
+                v5ls_st_smem_v4(off_t1 + l0 * 2048u, hq1);
+                while (m != 0u) {
+                    const unsigned int lk = __ffs(m) - 1u;
+                    m &= m - 1u;
+                    const unsigned int offk = __shfl_sync(0xffffffffu, my_off, lk);
+                    const unsigned char* hsrck = hbase + (unsigned long long)offk * 1024ULL;
+                    v5ls_st_smem_v4(off_t0 + lk * 2048u, v5ls_ld_host_v4(hsrck + g_off0));
+                    v5ls_st_smem_v4(off_t1 + lk * 2048u, v5ls_ld_host_v4(hsrck + g_off1));
+                }
+            } else {
+                #pragma unroll
+                for (int l = 0; l < NL; l++) {
+                    uint2 v;
+                    asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "r"(off_sf + (unsigned int)l * 2048u));
+                    const unsigned long long hs = v5_fast_state_fold(v.x, v.y, x);
+                    if (x == (unsigned int)l) hs_mine = hs;
+                }
+            }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;");
+    __syncwarp();
+    #pragma unroll
+    for (int l = 0; l < NL; l++) {
+        unsigned int* st = s_w + (unsigned int)l * 512u;
+        unsigned int row4[V4_D4];
+        #pragma unroll
+        for (int k4 = 0; k4 < V4_D4; k4++) row4[k4] = st[v5ls_sw(x, k4)];
+        b3_hash_row32(row4, st + 256u + x * 8u);
+    }
+    __syncwarp();
+    unsigned int src_off = 256u, dst_off = 0u;
+    for (unsigned int n = 32u; n > 1; n >>= 1) {
+        const unsigned int parents = n / 2;
+        for (unsigned int j = x; j < (unsigned int)NL * parents; j += 32u) {
+            const unsigned int l = j / parents, node = j % parents;
+            unsigned int* st = s_w + l * 512u;
+            b3_hash_pair(st + src_off + node * 16u, st + dst_off + node * 8u);
+        }
+        __syncwarp();
+        unsigned int temp = src_off; src_off = dst_off; dst_off = temp;
+    }
+    if (x < (unsigned int)NL && i0 + (unsigned long long)x < n_nonces) {
+        unsigned int* src = s_w + x * 512u + src_off;
+        const unsigned long long fin = (unsigned long long)src[0] | ((unsigned long long)src[1] << 32);
+        unsigned long long pv[4]; pom_pow_fold(fin, p0, p1, p2, p3, pv);
+        if (pom_le_leq(pv, t0, t1, t2, t3)) atomicMin(winner, i0 + (unsigned long long)x);
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(64) pom_mine_v5_inplace2_ldsm_w2_host_seeded(
+    const unsigned char* wbase, unsigned long long n_tiles, const unsigned char* pbase, unsigned long long n_pad,
+    const unsigned char* hbase, unsigned int host_tiles,
+    unsigned int K, unsigned long long p0, unsigned long long p1, unsigned long long p2, unsigned long long p3,
+    unsigned long long t0, unsigned long long t1, unsigned long long t2, unsigned long long t3,
+    unsigned long long n_nonces, unsigned long long inv_n, unsigned long long inv_p, unsigned int k_pad,
+    const unsigned long long* h10_seeds, unsigned long long* winner) {
+    v5ls_walk_ldsm_host<2, 2>(wbase, n_tiles, pbase, n_pad, hbase, host_tiles, K, p0, p1, p2, p3, t0, t1, t2, t3, n_nonces, inv_n, inv_p, k_pad, h10_seeds, winner);
+}
+extern "C" __global__ void __launch_bounds__(128) pom_mine_v5_inplace3_ldsm_w4_host_seeded(
+    const unsigned char* wbase, unsigned long long n_tiles, const unsigned char* pbase, unsigned long long n_pad,
+    const unsigned char* hbase, unsigned int host_tiles,
+    unsigned int K, unsigned long long p0, unsigned long long p1, unsigned long long p2, unsigned long long p3,
+    unsigned long long t0, unsigned long long t1, unsigned long long t2, unsigned long long t3,
+    unsigned long long n_nonces, unsigned long long inv_n, unsigned long long inv_p, unsigned int k_pad,
+    const unsigned long long* h10_seeds, unsigned long long* winner) {
+    v5ls_walk_ldsm_host<3, 4>(wbase, n_tiles, pbase, n_pad, hbase, host_tiles, K, p0, p1, p2, p3, t0, t1, t2, t3, n_nonces, inv_n, inv_p, k_pad, h10_seeds, winner);
+}
 #else
+extern "C" __global__ void pom_mine_v5_inplace2_ldsm_w2_host_seeded(
+    const unsigned char*, unsigned long long, const unsigned char*, unsigned long long,
+    const unsigned char*, unsigned int,
+    unsigned int, unsigned long long, unsigned long long, unsigned long long, unsigned long long,
+    unsigned long long, unsigned long long, unsigned long long, unsigned long long,
+    unsigned long long, unsigned long long, unsigned long long, unsigned int,
+    const unsigned long long*, unsigned long long*) {}
+extern "C" __global__ void pom_mine_v5_inplace3_ldsm_w4_host_seeded(
+    const unsigned char*, unsigned long long, const unsigned char*, unsigned long long,
+    const unsigned char*, unsigned int,
+    unsigned int, unsigned long long, unsigned long long, unsigned long long, unsigned long long,
+    unsigned long long, unsigned long long, unsigned long long, unsigned long long,
+    unsigned long long, unsigned long long, unsigned long long, unsigned int,
+    const unsigned long long*, unsigned long long*) {}
 extern "C" __global__ void pom_mine_v5_lockstep_seeded(
     const unsigned char*, unsigned long long, const unsigned char*, unsigned long long,
     unsigned int, unsigned long long, unsigned long long, unsigned long long, unsigned long long,

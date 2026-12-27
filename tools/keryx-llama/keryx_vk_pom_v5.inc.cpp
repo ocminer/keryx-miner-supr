@@ -106,16 +106,23 @@ static bool keryx_vk_pad_ensure(KeryxLlama* h, const uint64_t seed[4], uint64_t 
     update_descriptor_pages(h);
     if (!p.address) { keryx_vk_pad_release(h); return false; }
     const uint64_t entries = tiles * 32;
-    // Small bounded dispatches keep Windows TDR and older AMD devices responsive.
+    // Small bounded dispatches keep Windows TDR responsive; Linux handles large slices without
+    // incurring thousands of per-MiB command-buffer + fence roundtrips.
+#ifdef _WIN32
     constexpr uint32_t slice = 32768;
-    for (uint64_t first = 0; first < entries; first += slice) {
-        const uint32_t n = (uint32_t)std::min<uint64_t>(slice, entries - first);
+#else
+    constexpr uint32_t slice = 8388608; // 256 MiB per submission (stays within a 1-GiB shard)
+#endif
+    for (uint64_t first = 0; first < entries;) {
         const uint64_t byte = first * 32;
+        const uint64_t shard_rem = (KERYX_VK_ALLOC_BYTES - (byte % KERYX_VK_ALLOC_BYTES)) / 32;
+        const uint32_t n = (uint32_t)std::min<uint64_t>({(uint64_t)slice, entries - first, shard_rem});
         PushPadFill pf{addresses[byte / KERYX_VK_ALLOC_BYTES] + byte % KERYX_VK_ALLOC_BYTES,
                        first, {seed[0], seed[1], seed[2], seed[3]}, n, 1920};
         if (!run_dispatch(h, p.fill_pipe, p.fill_pl, h->walk_ds, &pf, sizeof(pf), (n + 63) / 64, VK_NULL_HANDLE)) {
             keryx_vk_pad_release(h); return false;
         }
+        first += n;
     }
     p.tiles = tiles;
     memcpy(p.seed, seed, 32);

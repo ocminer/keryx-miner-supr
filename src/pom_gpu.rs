@@ -438,6 +438,126 @@ pub struct PomGpuMiner {
     /// Outcome of the one-time cross-check of the lock-step walk against the established fast v5
     /// kernel on this card and blob (winners over several easy-target batches must be identical).
     v5_lockstep_ok: OnceLock<u64>,
+    /// Optional zero-copy pinned host-RAM mirror of the first `active_tiles` weight tiles,
+    /// enabling PCIe reads in parallel with VRAM bandwidth on PoM v5 lock-step walks.
+    v5_host_prefix: Mutex<Option<V5HostPrefix>>,
+}
+
+/// Zero-copy pinned host memory mapped into the CUDA device address space (`CU_MEMHOSTALLOC_DEVICEMAP`).
+/// Holds the first `cap_tiles` canonical weight tiles (`cap_tiles * 1024` bytes); `active_tiles` is the
+/// runtime-tuned cutoff (`0..=cap_tiles`) passed to `pom_mine_v5_inplace*_ldsm_*_host_seeded`.
+struct V5HostPrefix {
+    host_ptr: *mut std::ffi::c_void,
+    dev_ptr: u64,
+    _cap_tiles: u32,
+    active_tiles: u32,
+    stream: Arc<CudaStream>,
+}
+
+// SAFETY: `host_ptr` is page-locked CUDA host memory owned exclusively by this struct and only freed in Drop.
+unsafe impl Send for V5HostPrefix {}
+unsafe impl Sync for V5HostPrefix {}
+
+impl V5HostPrefix {
+    fn allocate_and_copy(stream: &Arc<CudaStream>, wbase: u64, tiles: u32) -> Option<(Self, f64)> {
+        use candle_core::cuda_backend::cudarc::driver::sys;
+        if tiles == 0 {
+            return None;
+        }
+        let bytes = (tiles as usize).checked_mul(crate::pom_v4::POM_V4_TILE_BYTES)?;
+        let _ = bind_device_ctx(stream);
+        let mut host_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let rc = unsafe { sys::cuMemHostAlloc(&mut host_ptr, bytes, sys::CU_MEMHOSTALLOC_DEVICEMAP) };
+        if rc != sys::CUresult::CUDA_SUCCESS || host_ptr.is_null() {
+            return None;
+        }
+        let mut dev_ptr: sys::CUdeviceptr = 0;
+        let rc2 = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev_ptr, host_ptr, 0) };
+        if rc2 != sys::CUresult::CUDA_SUCCESS || dev_ptr == 0 {
+            unsafe { let _ = sys::cuMemFreeHost(host_ptr); }
+            return None;
+        }
+        let guard = Self {
+            host_ptr,
+            dev_ptr: dev_ptr as u64,
+            _cap_tiles: tiles,
+            active_tiles: tiles,
+            stream: Arc::clone(stream),
+        };
+        let t0 = std::time::Instant::now();
+        let rc3 = unsafe { sys::cuMemcpyDtoH_v2(guard.host_ptr, wbase as sys::CUdeviceptr, bytes) };
+        if rc3 != sys::CUresult::CUDA_SUCCESS {
+            return None; // `guard` drops and frees `host_ptr`
+        }
+        let secs = t0.elapsed().as_secs_f64().max(1e-6);
+        let gbs = (bytes as f64) / secs / 1e9;
+        Some((guard, gbs))
+    }
+}
+
+impl Drop for V5HostPrefix {
+    fn drop(&mut self) {
+        use candle_core::cuda_backend::cudarc::driver::sys;
+        if !self.host_ptr.is_null() {
+            let _ = bind_device_ctx(&self.stream);
+            unsafe {
+                let _ = sys::cuMemFreeHost(self.host_ptr);
+            }
+            self.host_ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Available host RAM in bytes (Linux `/proc/meminfo` `MemAvailable:`), used to bound pinned host
+/// allocations safely on multi-GPU rigs.
+fn available_host_ram_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb.saturating_mul(1024));
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// RAII page-locked staging buffer for overlapped `load_raw` HtoD uploads.
+struct PinnedStaging {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl PinnedStaging {
+    fn alloc(len: usize) -> Option<Self> {
+        use candle_core::cuda_backend::cudarc::driver::sys;
+        let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+        let rc = unsafe { sys::cuMemHostAlloc(&mut raw, len, 0) };
+        if rc == sys::CUresult::CUDA_SUCCESS && !raw.is_null() {
+            Some(Self { ptr: raw as *mut u8, len })
+        } else {
+            None
+        }
+    }
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for PinnedStaging {
+    fn drop(&mut self) {
+        use candle_core::cuda_backend::cudarc::driver::sys;
+        if !self.ptr.is_null() {
+            unsafe { let _ = sys::cuMemFreeHost(self.ptr as *mut std::ffi::c_void); }
+            self.ptr = std::ptr::null_mut();
+        }
+    }
 }
 
 // Discard the incomplete final tile even when it spans several tensors.
@@ -704,6 +824,7 @@ impl PomGpuMiner {
             v4_tile_addrs: Mutex::new(None),
             v5_contig_base: OnceLock::new(),
             v5_lockstep_ok: OnceLock::new(),
+            v5_host_prefix: Mutex::new(None),
             _tensors: tensors,
             _shared: Vec::new(),
             _uploads: Vec::new(),
@@ -743,27 +864,78 @@ impl PomGpuMiner {
         let blob = unsafe { stream.alloc::<u8>((n_total_chunks * CHUNK_BYTES as u64) as usize) }
             .map_err(candle_core::Error::wrap)?;
         let blob_ptr = blob.device_ptr(&stream).0 as u64;
-        let mut bases: Vec<u64> = Vec::new();
-        let mut prefix: Vec<u64> = vec![0];
-        let mut host_buf: Vec<u8> = Vec::new();
-        for name in &names {
-            let t = &meta.tensors[name];
-            let chunks = t.nbytes / CHUNK_BYTES as u64;
-            if chunks == 0 {
-                continue;
+        let mut bases: Vec<u64> = Vec::with_capacity(names.len());
+        let mut prefix: Vec<u64> = Vec::with_capacity(names.len() + 1);
+        prefix.push(0);
+        // Double-buffered pinned host staging overlaps disk/page-cache reads with async PCIe HtoD DMA
+        // and eliminates ~300-600 per-tensor stream.synchronize() stalls on multi-GPU rigs.
+        const STAGE_BYTES: usize = 16 * 1024 * 1024;
+        let pinned_pair = if !low_ram() {
+            match (PinnedStaging::alloc(STAGE_BYTES), PinnedStaging::alloc(STAGE_BYTES)) {
+                (Some(a), Some(b)) => Some([a, b]),
+                _ => None,
             }
-            let len = (chunks * CHUNK_BYTES as u64) as usize;
-            host_buf.resize(t.nbytes as usize, 0);
-            crate::pom::read_exact_at(&file, &mut host_buf, meta.tensor_data_offset + t.offset)
+        } else {
+            None
+        };
+        if let Some(mut bufs) = pinned_pair {
+            use candle_core::cuda_backend::cudarc::driver::{result, sys};
+            let mut inflight: [Option<candle_core::cuda_backend::cudarc::driver::CudaEvent>; 2] = [None, None];
+            let mut slot = 0usize;
+            for name in &names {
+                let t = &meta.tensors[name];
+                let chunks = t.nbytes / CHUNK_BYTES as u64;
+                if chunks == 0 {
+                    continue;
+                }
+                let tensor_bytes = chunks * CHUNK_BYTES as u64;
+                let tensor_dst = blob_ptr + *prefix.last().unwrap() * CHUNK_BYTES as u64;
+                let mut copied: u64 = 0;
+                while copied < tensor_bytes {
+                    let take = ((tensor_bytes - copied) as usize).min(STAGE_BYTES);
+                    if let Some(ev) = inflight[slot].take() {
+                        ev.synchronize().map_err(candle_core::Error::wrap)?;
+                    }
+                    let slice = &mut bufs[slot].as_mut_slice()[..take];
+                    crate::pom::read_exact_at(&file, slice, meta.tensor_data_offset + t.offset + copied)
+                        .map_err(candle_core::Error::wrap)?;
+                    unsafe {
+                        result::memcpy_htod_async(tensor_dst + copied, slice, stream.cu_stream())
+                    }
+                    .map_err(candle_core::Error::wrap)?;
+                    inflight[slot] = Some(
+                        stream
+                            .record_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING))
+                            .map_err(candle_core::Error::wrap)?,
+                    );
+                    slot ^= 1;
+                    copied += take as u64;
+                }
+                bases.push(tensor_dst);
+                prefix.push(prefix.last().unwrap() + chunks);
+            }
+            stream.synchronize().map_err(candle_core::Error::wrap)?;
+        } else {
+            let mut host_buf: Vec<u8> = Vec::new();
+            for name in &names {
+                let t = &meta.tensors[name];
+                let chunks = t.nbytes / CHUNK_BYTES as u64;
+                if chunks == 0 {
+                    continue;
+                }
+                let len = (chunks * CHUNK_BYTES as u64) as usize;
+                host_buf.resize(len, 0);
+                crate::pom::read_exact_at(&file, &mut host_buf, meta.tensor_data_offset + t.offset)
+                    .map_err(candle_core::Error::wrap)?;
+                let at = blob_ptr + *prefix.last().unwrap() * CHUNK_BYTES as u64;
+                unsafe {
+                    candle_core::cuda_backend::cudarc::driver::result::memcpy_htod_async(at, &host_buf[..len], stream.cu_stream())
+                }
                 .map_err(candle_core::Error::wrap)?;
-            let at = blob_ptr + *prefix.last().unwrap() * CHUNK_BYTES as u64;
-            unsafe {
-                candle_core::cuda_backend::cudarc::driver::result::memcpy_htod_async(at, &host_buf[..len], stream.cu_stream())
+                stream.synchronize().map_err(candle_core::Error::wrap)?; // host_buf is reused for the next tensor
+                bases.push(at);
+                prefix.push(prefix.last().unwrap() + chunks);
             }
-            .map_err(candle_core::Error::wrap)?;
-            stream.synchronize().map_err(candle_core::Error::wrap)?; // host_buf is reused for the next tensor
-            bases.push(at);
-            prefix.push(prefix.last().unwrap() + chunks);
         }
         let uploads: Vec<CudaSlice<u8>> = vec![blob];
         info!(
@@ -789,6 +961,7 @@ impl PomGpuMiner {
             v4_tile_addrs: Mutex::new(None),
             v5_contig_base: OnceLock::new(),
             v5_lockstep_ok: OnceLock::new(),
+            v5_host_prefix: Mutex::new(None),
             _tensors: Vec::new(),
             _shared: Vec::new(),
             _uploads: uploads,
@@ -876,6 +1049,7 @@ impl PomGpuMiner {
             v4_tile_addrs: Mutex::new(None),
             v5_contig_base: OnceLock::new(),
             v5_lockstep_ok: OnceLock::new(),
+            v5_host_prefix: Mutex::new(None),
             _tensors: raw,
             _shared: kept_shared,
             _uploads: Vec::new(),
@@ -950,7 +1124,6 @@ impl PomGpuMiner {
                             candle_core::cuda_backend::cudarc::driver::result::memcpy_dtod_async(at, *p, len, stream.cu_stream())
                         }
                         .map_err(candle_core::Error::wrap)?;
-                        stream.synchronize().map_err(candle_core::Error::wrap)?;
                         at
                     }
                     _ => *p,
@@ -966,7 +1139,6 @@ impl PomGpuMiner {
                             candle_core::cuda_backend::cudarc::driver::result::memcpy_htod_async(at, &host[..len], stream.cu_stream())
                         }
                         .map_err(candle_core::Error::wrap)?;
-                        stream.synchronize().map_err(candle_core::Error::wrap)?;
                         at
                     } else {
                         let dev = stream.clone_htod(host).map_err(candle_core::Error::wrap)?;
@@ -977,20 +1149,17 @@ impl PomGpuMiner {
                 }
                 GatherSource::FromIndex => {
                     // llama repacked this tensor — upload its canonical bytes from the possession
-                    // index. `start` is this tensor's canonical chunk offset (prefix accumulates in
-                    // canonical order), so read_chunk_bytes(start + i) yields the right canonical chunk.
+                    // index in bulk (one pread per overlapped tensor instead of per 32 B chunk).
                     let idx = idx_ref.unwrap();
                     let start = *prefix.last().unwrap();
                     let mut buf = vec![0u8; chunks as usize * CHUNK_BYTES];
-                    for i in 0..chunks as usize {
-                        buf[i * CHUNK_BYTES..][..CHUNK_BYTES].copy_from_slice(&idx.read_chunk_bytes(start + i as u64));
-                    }
+                    idx.read_chunks_into(start, &mut buf);
                     if let Some(at) = canon_at(start) {
                         unsafe {
                             candle_core::cuda_backend::cudarc::driver::result::memcpy_htod_async(at, buf.as_slice(), stream.cu_stream())
                         }
                         .map_err(candle_core::Error::wrap)?;
-                        stream.synchronize().map_err(candle_core::Error::wrap)?;
+                        stream.synchronize().map_err(candle_core::Error::wrap)?; // `buf` drops at end of arm
                         at
                     } else {
                         let dev = stream.clone_htod(buf.as_slice()).map_err(candle_core::Error::wrap)?;
@@ -1003,6 +1172,8 @@ impl PomGpuMiner {
             bases.push(base);
             prefix.push(prefix.last().unwrap() + chunks);
         }
+        // Drain any async DevicePtr/HostPtr canonical hole copies before validating the gather.
+        stream.synchronize().map_err(candle_core::Error::wrap)?;
         let n_total_chunks = *prefix.last().unwrap();
         if n_total_chunks == 0 {
             return Err(candle_core::Error::Msg("PoM GPU: llama engine produced 0 chunks".into()));
@@ -1020,53 +1191,105 @@ impl PomGpuMiner {
             },
             n_total_chunks
         );
-        // BYTE GATE (consensus safety): the pool does not deep-verify every share, so a wrong
-        // gather would mine garbage silently. Validate the ENTIRE walked byte stream, not a sparse
-        // sample: a repacked tensor can differ between two sample points and would otherwise mine
-        // invalid proofs until a full block happened to expose it. Work one modest slab at a time so
-        // this costs a single sequential device/host pass without allocating another model copy.
-        // Tensor bases need not be adjacent, hence each transfer remains inside one canonical tensor.
-        if let Some(idx) = idx_ref {
-            if idx.n_chunks == n_total_chunks {
-                use candle_core::cuda_backend::cudarc::driver::result as cures;
-                const GATE_SLAB_CHUNKS: u64 = (8 * 1024 * 1024 / CHUNK_BYTES) as u64;
-                let mut got = vec![0u8; (GATE_SLAB_CHUNKS * CHUNK_BYTES as u64) as usize];
-                let mut want = vec![0u8; got.len()];
-                for j in 0..bases.len() {
-                    let mut off = prefix[j];
-                    while off < prefix[j + 1] {
-                        let chunks = GATE_SLAB_CHUNKS.min(prefix[j + 1] - off);
-                        let bytes = (chunks * CHUNK_BYTES as u64) as usize;
-                        let dev_addr = bases[j] + (off - prefix[j]) * CHUNK_BYTES as u64;
-                        unsafe {
-                            cures::memcpy_dtoh_sync(&mut got[..bytes], dev_addr).map_err(candle_core::Error::wrap)?
-                        };
-                        idx.read_chunks_into(off, &mut want[..bytes]);
-                        if got[..bytes] != want[..bytes] {
-                            let byte = got[..bytes].iter().zip(&want[..bytes]).position(|(a, b)| a != b).unwrap_or(0);
-                            let bad_chunk = off + (byte / CHUNK_BYTES) as u64;
-                            return Err(candle_core::Error::Msg(format!(
-                                "PoM llama byte gate FAILED at chunk {bad_chunk} — llama-resident bytes differ from the GGUF; refusing to mine"
-                            )));
-                        }
-                        off += chunks;
-                    }
-                }
-                info!(
-                    "PoM llama byte gate: all {} canonical chunks match the host index byte-for-byte.",
-                    n_total_chunks
-                );
-            }
-        }
         let bases_dev = stream.clone_htod(&bases).map_err(candle_core::Error::wrap)?;
         let prefix_dev = stream.clone_htod(&prefix).map_err(candle_core::Error::wrap)?;
+        let t_count = bases.len() as u32;
+        // BYTE GATE (consensus safety): validate the ENTIRE walked byte stream against the host
+        // possession index. Fast path: hash every 32 B chunk in VRAM on the GPU (`pom_verify_level12_b3`)
+        // and fold the level-12 hashes to `gpu_r_t == idx.r_t` (~30-50 ms, zero disk re-read, zero
+        // multi-GiB DtoH transfer). Any mismatch (or older fatbin without the kernel) falls back to
+        // the slab-by-slab byte compare to pinpoint the exact bad chunk.
+        if let Some(idx) = idx_ref {
+            if idx.n_chunks == n_total_chunks {
+                let mut gpu_verified = false;
+                if n_total_chunks > 4096 {
+                    if let Ok(verify_fn) = load_walk_func(&cuda, "pom_verify_level12_b3") {
+                        let t_gate = std::time::Instant::now();
+                        let n_groups = n_total_chunks.div_ceil(4096);
+                        if let Ok(out_dev) = unsafe { stream.alloc::<u32>((n_groups * 8) as usize) } {
+                            let mut b = verify_fn.builder();
+                            b.arg(&bases_dev)
+                                .arg(&prefix_dev)
+                                .arg(&t_count)
+                                .arg(&n_total_chunks)
+                                .arg(&out_dev);
+                            let launched = unsafe {
+                                b.launch(LaunchConfig {
+                                    grid_dim: (n_groups as u32, 1, 1),
+                                    block_dim: (512, 1, 1),
+                                    shared_mem_bytes: 0,
+                                })
+                            };
+                            if launched.is_ok() {
+                                if let Ok(words) = stream.clone_dtoh(&out_dev) {
+                                    let level12: Vec<[u8; 32]> = words
+                                        .chunks_exact(8)
+                                        .map(|w| {
+                                            let mut h = [0u8; 32];
+                                            for (k, &v) in w.iter().enumerate() {
+                                                h[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                                            }
+                                            h
+                                        })
+                                        .collect();
+                                    let height = idx.total_levels.saturating_sub(1);
+                                    let gpu_r_t = crate::pom::fold_levels(&level12, height.saturating_sub(12));
+                                    if gpu_r_t == idx.r_t {
+                                        gpu_verified = true;
+                                        info!(
+                                            "PoM llama byte gate (GPU BLAKE3): all {} canonical chunks match R_T in {:.0} ms.",
+                                            n_total_chunks,
+                                            t_gate.elapsed().as_secs_f64() * 1000.0
+                                        );
+                                    } else {
+                                        log::warn!(
+                                            "PoM llama GPU BLAKE3 byte gate root mismatch — running byte-by-byte compare to pinpoint bad chunk…"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !gpu_verified {
+                    use candle_core::cuda_backend::cudarc::driver::result as cures;
+                    const GATE_SLAB_CHUNKS: u64 = (8 * 1024 * 1024 / CHUNK_BYTES) as u64;
+                    let mut got = vec![0u8; (GATE_SLAB_CHUNKS * CHUNK_BYTES as u64) as usize];
+                    let mut want = vec![0u8; got.len()];
+                    for j in 0..bases.len() {
+                        let mut off = prefix[j];
+                        while off < prefix[j + 1] {
+                            let chunks = GATE_SLAB_CHUNKS.min(prefix[j + 1] - off);
+                            let bytes = (chunks * CHUNK_BYTES as u64) as usize;
+                            let dev_addr = bases[j] + (off - prefix[j]) * CHUNK_BYTES as u64;
+                            unsafe {
+                                cures::memcpy_dtoh_sync(&mut got[..bytes], dev_addr).map_err(candle_core::Error::wrap)?
+                            };
+                            idx.read_chunks_into(off, &mut want[..bytes]);
+                            if got[..bytes] != want[..bytes] {
+                                let byte = got[..bytes].iter().zip(&want[..bytes]).position(|(a, b)| a != b).unwrap_or(0);
+                                let bad_chunk = off + (byte / CHUNK_BYTES) as u64;
+                                return Err(candle_core::Error::Msg(format!(
+                                    "PoM llama byte gate FAILED at chunk {bad_chunk} — llama-resident bytes differ from the GGUF; refusing to mine"
+                                )));
+                            }
+                            off += chunks;
+                        }
+                    }
+                    info!(
+                        "PoM llama byte gate: all {} canonical chunks match the host index byte-for-byte.",
+                        n_total_chunks
+                    );
+                }
+            }
+        }
         let _ = load_walk_func(&cuda, "pom_mine_v4_seeded")?;
         Ok(Self {
             cuda,
             stream,
             bases_dev,
             prefix_dev,
-            t_count: bases.len() as u32,
+            t_count,
             n_total_chunks,
             v4_ncf_lut: OnceLock::new(),
             v5_pad: Mutex::new(None),
@@ -1074,6 +1297,7 @@ impl PomGpuMiner {
             v4_tile_addrs: Mutex::new(None),
             v5_contig_base: OnceLock::new(),
             v5_lockstep_ok: OnceLock::new(),
+            v5_host_prefix: Mutex::new(None),
             _tensors: Vec::new(),
             _shared: Vec::new(),
             _uploads: uploads,
@@ -1170,7 +1394,7 @@ impl PomGpuMiner {
         let u32_len = (n_pad * crate::pom_v4::POM_V4_TILE_BYTES as u64 / 4) as usize;
         let need_mib = (u32_len as u64 * 4) >> 20;
         let free_mib = free_vram_mib();
-        let pad_buf = self.stream.alloc_zeros::<u32>(u32_len).map_err(|e| {
+        let pad_buf = unsafe { self.stream.alloc::<u32>(u32_len) }.map_err(|e| {
             candle_core::Error::Msg(format!("{PAD_ALLOC_ERR}: needs {need_mib} MiB, {free_mib} MiB free ({e})"))
         })?;
         // Fill on the GPU — byte-exact mirror of pom_v5::pad_entry_into, one thread per 32-byte entry.
@@ -1295,16 +1519,27 @@ impl PomGpuMiner {
         nl: u64,
     ) -> candle_core::Result<()> {
         use candle_core::cuda_backend::cudarc::driver::{sys, DevicePtr};
-        let (kernel, nonces_per_block, block_threads, shared_mem_bytes, max_smem_carveout) = match nl {
-            2 => ("pom_mine_v5_lockstep2_seeded", 2u64, 32u32, 2u32 * 3 * 1024, false),
-            4 => ("pom_mine_v5_lockstep_seeded", 4u64, 32u32, 4u32 * 3 * 1024, false),
-            18 => ("pom_mine_v5_inplace2_seeded", 2u64, 32u32, 2u32 * 2 * 1024, false),
-            20 => ("pom_mine_v5_inplace4_seeded", 4u64, 32u32, 4u32 * 2 * 1024, false),
-            21 => ("pom_mine_v5_inplace5_ldsm_seeded", 20u64, 128u32, 40u32 * 1024, true),
-            22 => ("pom_mine_v5_inplace6_ldsm_seeded", 24u64, 128u32, 48u32 * 1024, true),
-            34 => ("pom_mine_v5_inplace2_ldsm_w2_seeded", 4u64, 64u32, 8u32 * 1024, true),
-            35 => ("pom_mine_v5_inplace3_ldsm_w4_seeded", 12u64, 128u32, 24u32 * 1024, true),
+        let (kernel, nonces_per_block, block_threads, shared_mem_bytes, max_smem_carveout, uses_host) = match nl {
+            2 => ("pom_mine_v5_lockstep2_seeded", 2u64, 32u32, 2u32 * 3 * 1024, false, false),
+            4 => ("pom_mine_v5_lockstep_seeded", 4u64, 32u32, 4u32 * 3 * 1024, false, false),
+            18 => ("pom_mine_v5_inplace2_seeded", 2u64, 32u32, 2u32 * 2 * 1024, false, false),
+            20 => ("pom_mine_v5_inplace4_seeded", 4u64, 32u32, 4u32 * 2 * 1024, false, false),
+            21 => ("pom_mine_v5_inplace5_ldsm_seeded", 20u64, 128u32, 40u32 * 1024, true, false),
+            22 => ("pom_mine_v5_inplace6_ldsm_seeded", 24u64, 128u32, 48u32 * 1024, true, false),
+            34 => ("pom_mine_v5_inplace2_ldsm_w2_seeded", 4u64, 64u32, 8u32 * 1024, true, false),
+            35 => ("pom_mine_v5_inplace3_ldsm_w4_seeded", 12u64, 128u32, 24u32 * 1024, true, false),
+            66 => ("pom_mine_v5_inplace2_ldsm_w2_host_seeded", 4u64, 64u32, 8u32 * 1024, true, true),
+            67 => ("pom_mine_v5_inplace3_ldsm_w4_host_seeded", 12u64, 128u32, 24u32 * 1024, true, true),
             _ => candle_core::bail!("invalid PoM v5 launch variant {nl}"),
+        };
+        let (hbase, host_tiles): (u64, u32) = if uses_host {
+            let guard = self.v5_host_prefix.lock().unwrap_or_else(|p| p.into_inner());
+            match guard.as_ref() {
+                Some(hp) => (hp.dev_ptr, hp.active_tiles),
+                None => candle_core::bail!("PoM v5 host variant {nl} requires resident host prefix"),
+            }
+        } else {
+            (0, 0)
         };
         let walk = load_walk_func(&self.cuda, kernel)?;
         if max_smem_carveout {
@@ -1331,8 +1566,11 @@ impl PomGpuMiner {
         b.arg(&wbase)
             .arg(&n_tiles)
             .arg(&pbase)
-            .arg(&pad.n_pad)
-            .arg(&k)
+            .arg(&pad.n_pad);
+        if uses_host {
+            b.arg(&hbase).arg(&host_tiles);
+        }
+        b.arg(&k)
             .arg(&p[0])
             .arg(&p[1])
             .arg(&p[2])
@@ -1636,12 +1874,131 @@ impl PomGpuMiner {
                             log::info!("PoM v5[gpu{}]: x{} {} tile layout cross-checked, {:.3} ms per batch of {}",ord,variant & 15,label,t*1e3,batch);
                             if t.is_finite() && t > 0.0 && t < best.1 { best = (variant,t); }
                         }
+                        // Host-RAM pinned PCIe prefix offload auto-tune: mirrors a small slice of weight
+                        // tiles in zero-copy pinned host RAM (`CU_MEMHOSTALLOC_DEVICEMAP`) so PCIe adds
+                        // parallel bandwidth above the VRAM ceiling on Gen3/4/5 x8/x16 links. Skipped
+                        // automatically on --low-ram, low host RAM, or slow PCIe x1 risers, and adopted
+                        // only when verified exact and >= +0.25% faster than pure-VRAM in a warm A/B race.
+                        let host_enabled = !low_ram()
+                            && std::env::var("KERYX_POM_V5_HOST_PREFIX").as_deref() != Ok("0")
+                            && u32_tile_ok
+                            && forced_var.map_or(true, |fv| fv == 66 || fv == 67);
+                        let host_base_var = match forced_var {
+                            Some(66) => Some(66u64),
+                            Some(67) => Some(67u64),
+                            None if best.0 == 34 => Some(66u64),
+                            None if best.0 == 35 => Some(67u64),
+                            _ => None,
+                        };
+                        if host_enabled && best.0 != 0 && best.1.is_finite() && best.1 > 0.0 {
+                            if let Some(hvar) = host_base_var {
+                                let n_gpus = walk_devices().len().max(1) as u64;
+                                let ram_cap_bytes = available_host_ram_bytes()
+                                    .map(|avail| (avail / 10) / n_gpus)
+                                    .unwrap_or(128 * 1024 * 1024);
+                                let cap_bytes = ram_cap_bytes.min(512 * 1024 * 1024);
+                                let max_tiles = (cap_bytes / crate::pom_v4::POM_V4_TILE_BYTES as u64)
+                                    .min((n_tiles * 8) / 100)
+                                    .min(u32::MAX as u64) as u32;
+                                let manual_pct = std::env::var("KERYX_POM_V5_HOST_PCT")
+                                    .ok()
+                                    .and_then(|v| v.trim().parse::<f64>().ok())
+                                    .filter(|p| p.is_finite() && *p > 0.0 && *p <= 25.0);
+                                let alloc_tiles = if let Some(pct) = manual_pct {
+                                    (((n_tiles as f64) * pct / 100.0).round() as u64)
+                                        .min((cap_bytes / crate::pom_v4::POM_V4_TILE_BYTES as u64).min(n_tiles))
+                                        .min(u32::MAX as u64) as u32
+                                } else {
+                                    max_tiles
+                                };
+                                if alloc_tiles >= 4096 {
+                                    if let Some((hp, pcie_gbs)) = V5HostPrefix::allocate_and_copy(&self.stream, wbase, alloc_tiles) {
+                                        let weight_steps = (crate::pom_v4::POM_V4_K as u32).saturating_sub(pad.k_pad).max(1) as f64;
+                                        let weight_bw_gbs = (batch as f64 / best.1) * weight_steps * 1024.0 / 1e9;
+                                        let est_frac = (0.85 * pcie_gbs / weight_bw_gbs.max(1.0))
+                                            .clamp(0.0, alloc_tiles as f64 / n_tiles as f64);
+                                        if manual_pct.is_some() || est_frac >= 0.004 {
+                                            let trial_tiles: Vec<u32> = if manual_pct.is_some() {
+                                                vec![alloc_tiles]
+                                            } else {
+                                                let mut v = Vec::with_capacity(4);
+                                                for mul in [0.75f64, 0.92, 1.05, 1.18] {
+                                                    let t = ((n_tiles as f64 * est_frac * mul).round() as u64)
+                                                        .clamp(2048, alloc_tiles as u64) as u32;
+                                                    if !v.contains(&t) { v.push(t); }
+                                                }
+                                                v
+                                            };
+                                            *self.v5_host_prefix.lock().unwrap_or_else(|p| p.into_inner()) = Some(hp);
+                                            let mut keep_host = false;
+                                            if self.v5_lockstep_selfcheck(wbase, n_tiles, pad, &p, &s, timestamp, hvar) {
+                                                let mut vram_sum = 0.0f64;
+                                                let mut host_sums = vec![0.0f64; trial_tiles.len()];
+                                                for round in 0..3 {
+                                                    if round & 1 == 0 {
+                                                        vram_sum += self.time_v5_lockstep(wbase, n_tiles, pad, &p, batch, &h10_seeds, &mut winner, best.0).unwrap_or(f64::INFINITY);
+                                                    }
+                                                    for (ti, &ht) in trial_tiles.iter().enumerate() {
+                                                        if let Some(ref mut g) = *self.v5_host_prefix.lock().unwrap_or_else(|p| p.into_inner()) {
+                                                            g.active_tiles = ht;
+                                                        }
+                                                        host_sums[ti] += self.time_v5_lockstep(wbase, n_tiles, pad, &p, batch, &h10_seeds, &mut winner, hvar).unwrap_or(f64::INFINITY);
+                                                    }
+                                                    if round & 1 == 1 {
+                                                        vram_sum += self.time_v5_lockstep(wbase, n_tiles, pad, &p, batch, &h10_seeds, &mut winner, best.0).unwrap_or(f64::INFINITY);
+                                                    }
+                                                }
+                                                let vram_t = vram_sum / 3.0;
+                                                let mut best_host = (0u32, f64::INFINITY);
+                                                for (&ht, sum) in trial_tiles.iter().zip(host_sums.iter()) {
+                                                    let t = *sum / 3.0;
+                                                    if t.is_finite() && t > 0.0 && t < best_host.1 {
+                                                        best_host = (ht, t);
+                                                    }
+                                                }
+                                                let threshold = if manual_pct.is_some() || forced_var.is_some() { 1.05 } else { 0.9975 };
+                                                if best_host.0 > 0 && best_host.1 < vram_t * threshold {
+                                                    if let Some(ref mut g) = *self.v5_host_prefix.lock().unwrap_or_else(|p| p.into_inner()) {
+                                                        g.active_tiles = best_host.0;
+                                                    }
+                                                    log::info!(
+                                                        "PoM v5[gpu{}]: PCIe host-RAM prefix active ({} MiB / {:.2}%, PCIe {:.1} GB/s): {:.3} ms vs {:.3} ms VRAM ({:+.2}%)",
+                                                        ord,
+                                                        best_host.0 / 1024,
+                                                        best_host.0 as f64 * 100.0 / n_tiles as f64,
+                                                        pcie_gbs,
+                                                        best_host.1 * 1e3,
+                                                        vram_t * 1e3,
+                                                        (vram_t / best_host.1 - 1.0) * 100.0,
+                                                    );
+                                                    best = (hvar, best_host.1);
+                                                    keep_host = true;
+                                                } else {
+                                                    log::info!(
+                                                        "PoM v5[gpu{}]: PCIe host-RAM prefix skipped (PCIe {:.1} GB/s, best {:.3} ms vs {:.3} ms VRAM)",
+                                                        ord,
+                                                        pcie_gbs,
+                                                        best_host.1 * 1e3,
+                                                        vram_t * 1e3,
+                                                    );
+                                                }
+                                            }
+                                            if !keep_host {
+                                                self.v5_host_prefix.lock().unwrap_or_else(|p| p.into_inner()).take();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if best.0 == 0 {
                             log::warn!("PoM v5[gpu{}]: lock-step walk REJECTED by cross-check, staying on the established kernel", ord);
                         } else {
                             let label = match best.0 {
                                 34 => "in-place-ldsm-w2",
                                 35 => "in-place-ldsm-w4",
+                                66 => "in-place-ldsm-w2-host",
+                                67 => "in-place-ldsm-w4-host",
                                 21 | 22 => "in-place-ldsm-w4",
                                 v if v & 16 != 0 => "in-place",
                                 _ => "double-buffer",
@@ -2736,11 +3093,19 @@ pub fn walk_devices() -> Vec<u32> {
     v
 }
 
-// Guards the one-time shared host index build. All workers may race into PoM activation, but the
-// heavy GGUF -> WeightIndex build must happen exactly once for the process.
-fn index_build_lock() -> &'static Mutex<()> {
-    static INDEX_BUILD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    INDEX_BUILD_LOCK.get_or_init(|| Mutex::new(()))
+// Guards the one-time host index build per canonical GGUF path (so mixed-model multi-GPU rigs
+// validate/build distinct models in parallel while cards sharing a model still deduplicate).
+// Under `--low-ram`, falls back to one global lock to keep peak host RAM bounded to one model.
+fn index_build_lock_for(gguf: &str) -> Arc<Mutex<()>> {
+    static GLOBAL_LOCK: OnceLock<Arc<Mutex<()>>> = OnceLock::new();
+    if low_ram() {
+        return Arc::clone(GLOBAL_LOCK.get_or_init(|| Arc::new(Mutex::new(()))));
+    }
+    static PER_MODEL: OnceLock<Mutex<HashMap<std::path::PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = std::fs::canonicalize(gguf).unwrap_or_else(|_| std::path::PathBuf::from(gguf));
+    let map = PER_MODEL.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = map.lock().unwrap_or_else(|p| p.into_inner());
+    Arc::clone(g.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
 }
 
 /// Install the GPU miner for a specific CUDA device.
@@ -5472,7 +5837,8 @@ fn ensure_installed_inner(device_id: u32, daa: u64) -> bool {
     // Build the possession index (host, heavy) the first time PoM activates — deferred from boot so
     // the pre-PoM legacy phase starts immediately and keeps host/GPU free.
     if !index_ready {
-        let _guard = match index_build_lock().lock() {
+        let model_lock = index_build_lock_for(&gguf);
+        let _guard = match model_lock.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
@@ -6378,6 +6744,7 @@ impl PomGpuMiner {
             v4_tile_addrs: Mutex::new(None),
             v5_contig_base: OnceLock::new(),
             v5_lockstep_ok: OnceLock::new(),
+            v5_host_prefix: Mutex::new(None),
             _tensors: Vec::new(),
             _shared: Vec::new(),
             _uploads: uploads,
@@ -7706,5 +8073,128 @@ mod oom_withdrawal_tests {
         assert!(!model_active_on_other_device(healthy_card, &model));
         installing_devices().lock().unwrap().retain(|d, _| *d != oom_card && *d != healthy_card);
         device_models().lock().unwrap().retain(|d, _| *d != oom_card && *d != healthy_card);
+    }
+
+    /// GPU BLAKE3 byte-gate exactness on exact-multiple, odd, and multi-segment chunk layouts,
+    /// plus 1-bit flip detection. Run with:
+    /// `cargo test --release --features pom-cuda --lib -- --ignored v5_gpu_b3_byte_gate_exact_and_catches_flip`
+    #[test]
+    #[ignore]
+    fn v5_gpu_b3_byte_gate_exact_and_catches_flip() {
+        use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+        let device = Device::new_cuda(0).expect("CUDA GPU required");
+        let cuda = match device {
+            Device::Cuda(c) => c,
+            _ => unreachable!(),
+        };
+        let stream = cuda.cuda_stream();
+        bind_device_ctx(&stream).unwrap();
+        let verify_fn = load_walk_func(&cuda, "pom_verify_level12_b3").expect("pom_verify_level12_b3");
+
+        for &n_chunks in &[5000u64, 8192u64, 8193u64, 12295u64] {
+            let mut data = vec![0u8; (n_chunks * 32) as usize];
+            let mut st = 0x1234_5678_9abc_def0u64 ^ n_chunks;
+            for b in data.chunks_exact_mut(8) {
+                st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                b.copy_from_slice(&st.to_le_bytes());
+            }
+            let idx = crate::pom::index_from_ram(data.clone());
+            // Split across 3 separate device allocations to exercise multi-tensor prefix traversal.
+            let c1 = (n_chunks / 3) as usize;
+            let c2 = (n_chunks / 3) as usize;
+            let d0 = stream.clone_htod(&data[..c1 * 32]).unwrap();
+            let d1 = stream.clone_htod(&data[c1 * 32..(c1 + c2) * 32]).unwrap();
+            let d2 = stream.clone_htod(&data[(c1 + c2) * 32..]).unwrap();
+            let bases = vec![
+                d0.device_ptr(&stream).0 as u64,
+                d1.device_ptr(&stream).0 as u64,
+                d2.device_ptr(&stream).0 as u64,
+            ];
+            let prefix = vec![0u64, c1 as u64, (c1 + c2) as u64, n_chunks];
+            let bases_dev = stream.clone_htod(&bases).unwrap();
+            let prefix_dev = stream.clone_htod(&prefix).unwrap();
+            let t_count = 3u32;
+            let n_groups = n_chunks.div_ceil(4096);
+            let out_dev = unsafe { stream.alloc::<u32>((n_groups * 8) as usize) }.unwrap();
+            let mut b = verify_fn.builder();
+            b.arg(&bases_dev).arg(&prefix_dev).arg(&t_count).arg(&n_chunks).arg(&out_dev);
+            unsafe {
+                b.launch(LaunchConfig { grid_dim: (n_groups as u32, 1, 1), block_dim: (512, 1, 1), shared_mem_bytes: 0 })
+            }
+            .unwrap();
+            let words = stream.clone_dtoh(&out_dev).unwrap();
+            let level12: Vec<[u8; 32]> = words
+                .chunks_exact(8)
+                .map(|w| {
+                    let mut h = [0u8; 32];
+                    for (k, &v) in w.iter().enumerate() {
+                        h[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    h
+                })
+                .collect();
+            let height = idx.total_levels.saturating_sub(1);
+            let gpu_r_t = crate::pom::fold_levels(&level12, height.saturating_sub(12));
+            assert_eq!(gpu_r_t, idx.r_t, "GPU BLAKE3 byte-gate root mismatch for n_chunks={n_chunks}");
+
+            // Flip 1 bit in the final chunk and verify detection.
+            let mut bad_tail = data[(c1 + c2) * 32..].to_vec();
+            *bad_tail.last_mut().unwrap() ^= 0x01;
+            let d2_bad = stream.clone_htod(&bad_tail).unwrap();
+            let bases_bad = vec![bases[0], bases[1], d2_bad.device_ptr(&stream).0 as u64];
+            let bases_bad_dev = stream.clone_htod(&bases_bad).unwrap();
+            let mut b2 = verify_fn.builder();
+            b2.arg(&bases_bad_dev).arg(&prefix_dev).arg(&t_count).arg(&n_chunks).arg(&out_dev);
+            unsafe {
+                b2.launch(LaunchConfig { grid_dim: (n_groups as u32, 1, 1), block_dim: (512, 1, 1), shared_mem_bytes: 0 })
+            }
+            .unwrap();
+            let words_bad = stream.clone_dtoh(&out_dev).unwrap();
+            let level12_bad: Vec<[u8; 32]> = words_bad
+                .chunks_exact(8)
+                .map(|w| {
+                    let mut h = [0u8; 32];
+                    for (k, &v) in w.iter().enumerate() {
+                        h[k * 4..k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    h
+                })
+                .collect();
+            let gpu_bad_r_t = crate::pom::fold_levels(&level12_bad, height.saturating_sub(12));
+            assert_ne!(gpu_bad_r_t, idx.r_t, "GPU BLAKE3 byte-gate missed 1-bit flip for n_chunks={n_chunks}");
+        }
+    }
+
+    /// Host-RAM PCIe prefix kernels (`66` = 2x2-host, `67` = 3x4-host) match the established
+    /// fast v5 kernel under heavy host-prefix hit rate (50% of tiles in host RAM, exercising
+    /// both single-hit and multi-hit-per-warp paths).
+    #[test]
+    #[ignore]
+    fn v5_host_prefix_layouts_match_ref() {
+        let n_tiles = 256usize;
+        let mut data = vec![0u8; n_tiles * crate::pom_v4::POM_V4_TILE_BYTES];
+        let mut st = 0xfeed_face_cafe_babeu64;
+        for b in data.chunks_exact_mut(8) {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+            b.copy_from_slice(&st.to_le_bytes());
+        }
+        let miner = PomGpuMiner::load_test_segments(0, vec![data]).expect("CUDA GPU required");
+        let wbase = miner.v5_contiguous_base().expect("contiguous test blob");
+        let pad_seed = [0x42u8; 32];
+        let n_pad = 64u64;
+        let k_pad = crate::pom_v5::v5_pad_steps(n_tiles as u64, n_pad) as u32;
+        let pad = miner.v5_pad(&pad_seed, n_pad, k_pad).unwrap();
+        let (hp, _gbs) = V5HostPrefix::allocate_and_copy(&miner.stream, wbase, (n_tiles / 2) as u32)
+            .expect("pinned host prefix");
+        *miner.v5_host_prefix.lock().unwrap() = Some(hp);
+        let pph = [0x33u8; 32];
+        let p = crate::pom::pph_words_for_era(&pph, true);
+        let s = crate::pom::pph_words(&pph);
+        for variant in [66u64, 67u64] {
+            assert!(
+                miner.v5_lockstep_selfcheck(wbase, n_tiles as u64, &pad, &p, &s, 1_700_000_000, variant),
+                "host-prefix variant {variant} failed 6-round exactness selfcheck"
+            );
+        }
     }
 }

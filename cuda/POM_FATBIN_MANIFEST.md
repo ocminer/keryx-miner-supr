@@ -18,12 +18,12 @@ disables them. All earlier entry points (including `pom_mine_v5_ncf_fast_seeded`
 with its SM80/SM86 cached asynchronous tile loads) are retained unchanged in
 behavior and remain the fallback.
 
-- Compiler: NVIDIA CUDA 13.4, `nvcc V13.4.92`
+- Compiler: NVIDIA CUDA 13.3, `nvcc V13.3.73`
 - Source: `src/pom_mine.cu`
-- Source SHA-256: `4e38cb90bb58f555544ff3761e984dceed90d883bacc206b32d9b7a5ef84a766`
+- Source SHA-256: `cfc3af0ccf1f5eb54cf83932b1b46f7591c0b76ca7ff1a4b201b08362ee44b96`
 - Artifact: `cuda/pom_mine.fatbin`
-- Artifact SHA-256: `e04dca29c23a94f25df86fe644a93168b1d7e6d3207628661eeae437002d7171`
-- Artifact size: 15603872 bytes
+- Artifact SHA-256: `698a53207c5bf144ed8adb65a305c33cfa9d3c7d929899567c8f043d12cf79d1`
+- Artifact size: 22406368 bytes
 - Native SASS: sm_75, sm_80, sm_86, sm_87, sm_88, sm_89, sm_90, sm_100, sm_103, sm_110,
   sm_120, sm_121
 - Forward-compatible PTX: compute_75 and compute_80

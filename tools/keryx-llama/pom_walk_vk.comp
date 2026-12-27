@@ -1012,7 +1012,8 @@ void main() {
             }
             [[unroll]] for (uint k = 0u; k < 8u; ++k) z[k] *= 0x9E3779B9u;
             [[unroll]] for (uint k = 0u; k < 8u; ++k) z[k] ^= z[k] >> 16;
-            [[unroll]] for (uint k = 0u; k < 8u; ++k) z[k] *= 0x85EBCA6Bu;
+            // Only bits 0..20 contribute to (z ^ (z >> 13)) & 0xff, so exact 24-bit v_mul_u32_u24 applies.
+            [[unroll]] for (uint k = 0u; k < 8u; ++k) z[k] = (z[k] & 0x1FFFFFu) * 0x0BCA6Bu;
             [[unroll]] for (uint k = 0u; k < 8u; ++k) z[k] ^= z[k] >> 13;
             half4[blk * 2u]      = (z[0] & 0xffu) | ((z[1] & 0xffu) << 8) | ((z[2] & 0xffu) << 16) | ((z[3] & 0xffu) << 24);
             half4[blk * 2u + 1u] = (z[4] & 0xffu) | ((z[5] & 0xffu) << 8) | ((z[6] & 0xffu) << 16) | ((z[7] & 0xffu) << 24);
