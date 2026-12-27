@@ -348,9 +348,46 @@ pub struct Opt {
 
     #[clap(
         long = "api-bind",
-        help = "Serve a JSON stats HTTP API at host:port (e.g. 127.0.0.1:4067). Endpoints: / or /stats (generic), /mmpos (mmpOS format). For HiveOS/mmpos/dashboards. Disabled if unset."
+        help = "Serve a JSON stats HTTP API at host:port (e.g. 127.0.0.1:4067). Endpoints: / or /stats (generic), /mmpos (mmpOS format). For HiveOS/mmpos/dashboards. Disabled if unset.",
+        help_heading = "Monitoring"
     )]
     pub api_bind: Option<String>,
+
+    #[clap(
+        long = "suprrigs-host",
+        value_name = "HOST[:PORT]",
+        help = "Report to a SuprRigs fleet master at HOST[:PORT] (default port 8421). Skips local network discovery.",
+        help_heading = "Monitoring"
+    )]
+    pub suprrigs_host: Option<String>,
+
+    #[clap(
+        long = "no-discover",
+        help = "Do not listen for a SuprRigs master on the local network (default: auto-discover on the LAN).",
+        help_heading = "Monitoring"
+    )]
+    pub no_discover: bool,
+
+    #[clap(
+        long = "allow-master-control",
+        help = "Allow the paired SuprRigs master to start, stop, restart, switch jobs, or apply card settings on this rig.",
+        help_heading = "Monitoring"
+    )]
+    pub allow_master_control: bool,
+
+    #[clap(
+        long = "idle",
+        help = "Start in SuprRigs idle mode: do not mine yet; wait to be started from the paired SuprRigs master (requires --allow-master-control).",
+        help_heading = "Monitoring"
+    )]
+    pub idle: bool,
+
+    #[clap(
+        long = "master-relearn",
+        help = "Forget the previously paired SuprRigs master key so this rig can pair with a new master.",
+        help_heading = "Monitoring"
+    )]
+    pub master_relearn: bool,
 
     #[clap(
         long = "disable-gpu",
@@ -658,5 +695,25 @@ mod escrow_dir_tests {
         use clap::Parser;
         let opt = Opt::try_parse_from(["keryx-miner", "--no-tui"]).expect("--no-tui must be a valid flag");
         assert!(opt.no_tui);
+    }
+
+    #[test]
+    fn suprrigs_flags_are_exposed_and_parsed() {
+        use clap::Parser;
+        let opt = Opt::try_parse_from([
+            "keryx-miner",
+            "--suprrigs-host",
+            "192.168.15.111:8421",
+            "--no-discover",
+            "--allow-master-control",
+            "--idle",
+            "--master-relearn",
+        ])
+        .expect("SuprRigs flags must parse cleanly");
+        assert_eq!(opt.suprrigs_host.as_deref(), Some("192.168.15.111:8421"));
+        assert!(opt.no_discover);
+        assert!(opt.allow_master_control);
+        assert!(opt.idle);
+        assert!(opt.master_relearn);
     }
 }

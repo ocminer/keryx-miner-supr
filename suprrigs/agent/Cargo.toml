@@ -1,0 +1,13 @@
+# Copy of ocminer/suprrigs crates/agent at a6fc778: change it there, then run tools/sync-to-suprminer.sh
+[package]
+name = "suprrigs-agent"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+suprrigs-proto = { path = "../proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"
+socket2 = { version = "0.6", features = ["all"] }
+libc = "0.2"

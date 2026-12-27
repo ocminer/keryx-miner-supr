@@ -879,6 +879,13 @@ pub fn worker_memory_mib() -> std::collections::HashMap<usize, u64> {
     }).collect()
 }
 
+/// Short PCI bus address (`bb:dd.f`) for an OpenCL worker ordinal, used by SuprRigs telemetry.
+pub fn worker_pci_bus(gpu: usize) -> Option<String> {
+    let id = worker_device(gpu)?;
+    let (_, bus, device, function) = device_pci_full(id)?;
+    Some(format!("{bus:02x}:{device:02x}.{function:x}"))
+}
+
 pub fn vulkan_device_for_worker(gpu: usize) -> Result<i32, String> {
     let id = worker_device(gpu).ok_or_else(|| format!("no selected OpenCL GPU at worker ordinal {gpu}"))?;
     let pci = device_pci_full(id).ok_or_else(|| format!("worker {gpu} exposes no PCI identity; refusing ambiguous Vulkan placement"))?;

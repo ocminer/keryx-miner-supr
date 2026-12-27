@@ -34,6 +34,7 @@ mod keryxd_messages;
 mod metal_worker;
 mod miner;
 mod pow;
+mod suprrigs_link;
 mod target;
 mod tui;
 mod tui_driver;
@@ -1191,6 +1192,25 @@ async fn run() -> Result<(), Error> {
     let matches = app.get_matches();
 
     let mut opt: Opt = Opt::from_arg_matches(&matches)?;
+    // SuprRigs with master control: this process supervises the miner as a child so the paired
+    // master can start, stop, restart, switch Keryx jobs, or apply card settings cleanly.
+    if opt.idle && !opt.allow_master_control && !suprrigs_link::is_child() {
+        eprintln!("Error: --idle waits for a start from SuprRigs, so it needs --allow-master-control as well");
+        exit_process(1);
+    }
+    if opt.allow_master_control
+        && (opt.mining_address.is_some() || opt.idle)
+        && !opt.recover_escrow
+        && !suprrigs_link::is_child()
+    {
+        let o = suprrigs_link::Options {
+            host: opt.suprrigs_host.clone(),
+            discover: !opt.no_discover,
+            control: true,
+            relearn: opt.master_relearn,
+        };
+        std::process::exit(suprrigs_link::supervise(&o, opt.idle, opt.mining_address.is_some()));
+    }
     // Select the complete consensus gate table before any model or mining state is built.
     // Keep the existing environment selector for scripted staging runs.
     if opt.testnet {
@@ -1265,6 +1285,20 @@ async fn run() -> Result<(), Error> {
     if let Some(bind) = opt.api_bind.clone() {
         tokio::spawn(api::serve(bind, Arc::clone(&miner_stats), env!("CARGO_PKG_VERSION").to_string()));
     }
+    if !opt.recover_escrow {
+        let worker = suprrigs_link::extract_worker(opt.mining_address.as_deref());
+        if suprrigs_link::is_child() {
+            suprrigs_link::start_child(worker);
+        } else if opt.suprrigs_host.is_some() || !opt.no_discover {
+            let o = suprrigs_link::Options {
+                host: opt.suprrigs_host.clone(),
+                discover: !opt.no_discover,
+                control: false,
+                relearn: opt.master_relearn,
+            };
+            suprrigs_link::start(&o, worker);
+        }
+    }
 
     // Register OS signal handlers synchronously before the dashboard can put the terminal in raw
     // mode. Constructing these streams installs Tokio's process handler immediately; a signal that
@@ -1282,11 +1316,15 @@ async fn run() -> Result<(), Error> {
                 None
             }
         };
-        let terminate = match signal(SignalKind::terminate()) {
-            Ok(stream) => Some(stream),
-            Err(error) => {
-                log::error!("SIGTERM handler install failed ({error}).");
-                None
+        let terminate = if suprrigs_link::is_child() {
+            None
+        } else {
+            match signal(SignalKind::terminate()) {
+                Ok(stream) => Some(stream),
+                Err(error) => {
+                    log::error!("SIGTERM handler install failed ({error}).");
+                    None
+                }
             }
         };
         (interrupt, terminate)
@@ -1302,7 +1340,8 @@ async fn run() -> Result<(), Error> {
     };
 
     #[cfg(unix)]
-    let terminal_shutdown_is_safe = shutdown_signals.0.is_some() && shutdown_signals.1.is_some();
+    let terminal_shutdown_is_safe =
+        shutdown_signals.0.is_some() && (suprrigs_link::is_child() || shutdown_signals.1.is_some());
     #[cfg(windows)]
     let terminal_shutdown_is_safe = shutdown_ctrl_c.is_some();
     #[cfg(not(any(unix, windows)))]
