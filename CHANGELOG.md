@@ -1,3 +1,33 @@
+# Keryx Miner Supr v0.19.4 — Faster on GTX 10 series, CMP 170HX and A100
+
+Speed release on top of v0.19.3. Full H19 "First Contact" compatibility as before; the inference
+engines are those of v0.19.3.
+
+## Highlights
+
+All figures: tier 0, on the pool, the same card with the same power limit and clocks, v0.19.3
+against v0.19.4.
+
+- **GTX 10 series (`legacy` package):** GTX 1080 Ti `361 -> 587 kH/s` at 250 W (+63 %),
+  `314 -> 505 kH/s` at 180 W (+61 %), `183 -> 239 kH/s` at 125 W (+31 %). The same kernel serves
+  GTX 16, RTX 20 and Tesla V100 cards.
+- **CMP 170HX:** `2.10 -> 2.54 MH/s` (+21 %) at the same core clock.
+- **A100 80GB:** `3.83 -> 4.05 MH/s` (+5.7 %) at 300 W.
+- **RTX 30 / 40 / 50:** the same speed as v0.19.3. Cards in a full x16 slot now reach their best
+  start-up setting on every start (RTX 4070 Ti SUPER: 2.52 MH/s).
+- **Checked on your card before use:** every new kernel is compared with the established one on
+  the live job when the miner starts, and it is used only when it gives the same results and is
+  faster. The miner log names the choice.
+
+## Notes
+
+- Which package: `modern` = RTX 20 series and newer (driver 575 or newer), `legacy` = GTX 10 series,
+  Tesla V100 and newer (driver 550 or newer), `amd` = AMD cards. AMD mining is unchanged.
+- The first start after the update tunes once more (about a minute).
+- Tested on the pool: GTX 1080 Ti, RTX 3060 Ti, RTX 3070, RTX 4070 Ti SUPER, RTX 5070 Ti, RTX 5080,
+  CMP 170HX, A100 80GB, RX 7900 XTX, RX 9070 XT. Not tested: GTX 16, RTX 20 and Tesla V100 cards,
+  H100 / H200, Windows on hardware.
+
 # Keryx Miner Supr v0.19.3 — HiveOS, SMOS and mmpOS packages that say why a rig does not start
 
 Packaging release on top of v0.19.2. The miner, its kernels and its inference engines are built
