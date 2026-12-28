@@ -596,6 +596,19 @@ struct V5Pad {
     folds_checked: Mutex<Option<bool>>,
 }
 
+/// Lock-step layouts that passed their cross-check on a card (by CUDA ordinal). `add` records one; the list is returned.
+fn v5_lockstep_passed(ord: u32, add: Option<u64>) -> Vec<u64> {
+    static PASSED: OnceLock<Mutex<std::collections::HashMap<u32, Vec<u64>>>> = OnceLock::new();
+    let mut m = PASSED.get_or_init(|| Mutex::new(std::collections::HashMap::new())).lock().unwrap_or_else(|p| p.into_inner());
+    let v = m.entry(ord).or_default();
+    if let Some(a) = add {
+        if !v.contains(&a) {
+            v.push(a);
+        }
+    }
+    v.clone()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum V4Backend {
     Classic,
@@ -1525,9 +1538,25 @@ impl PomGpuMiner {
         nl: u64,
     ) -> candle_core::Result<()> {
         use candle_core::cuda_backend::cudarc::driver::{sys, DevicePtr};
-        // A table layout runs only over a table that was checked entry by entry; otherwise its twin without the table.
+        // A table layout runs only over a table that was checked entry by entry. Without one (a new pad whose table
+        // cannot be built or does not verify) it is replaced by a layout that passed its own cross-check on this card:
+        // its twin without the table, else an established layout.
         let folds = if matches!(nl, 82 | 83 | 84 | 85 | 86) { self.v5_lockstep_folds(wbase, n_tiles, pad) } else { None };
-        let nl = if matches!(nl, 82 | 83 | 84 | 85 | 86) && folds.is_none() { nl - 32 } else { nl };
+        let nl = if matches!(nl, 82 | 83 | 84 | 85 | 86) && folds.is_none() {
+            let passed = v5_lockstep_passed(self.stream.context().ordinal() as u32, None);
+            match [nl - 32, 35, 34, 21, 22, 20, 18, 4, 2].into_iter().find(|v| passed.contains(v)) {
+                Some(v) => {
+                    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        log::warn!("PoM v5: no checked fold table for this pad; layout {} runs as layout {}", nl, v);
+                    }
+                    v
+                }
+                None => candle_core::bail!("PoM v5 layout {nl} has no checked fold table and no cross-checked layout to replace it"),
+            }
+        } else {
+            nl
+        };
         let (kernel, nonces_per_block, block_threads, shared_mem_bytes, max_smem_carveout, uses_host) = match nl {
             2 => ("pom_mine_v5_lockstep2_seeded", 2u64, 32u32, 2u32 * 3 * 1024, false, false),
             4 => ("pom_mine_v5_lockstep_seeded", 4u64, 32u32, 4u32 * 3 * 1024, false, false),
@@ -1875,6 +1904,7 @@ impl PomGpuMiner {
                                 || !self.v5_lockstep_selfcheck(wbase, n_tiles, pad, &p, &s, timestamp, variant) {
                                 continue;
                             }
+                            v5_lockstep_passed(ord as u32, Some(variant));
                             candidates.push((variant, 0.0f64));
                         }
                         // Warm up long enough (~0.75 s) for TDP-capped cards to reach working clock
@@ -1917,11 +1947,14 @@ impl PomGpuMiner {
                         }
                         // On a card that is bound by its memory all layouts tie within the timing noise, and the winner used to
                         // be a matter of luck; only layouts 34 / 35 can add the host-memory channel below. So: a layout with a
-                        // host twin is taken when it is within 0.75 % of the fastest established one, and a new layout only when
-                        // it is at least 1 % faster than that choice.
+                        // host twin is taken when it is within 0.75 % of the fastest established one (and the host channel is not
+                        // switched off), and a new layout only when it is at least 1 % faster than the fastest established one.
+                        let host_possible = !low_ram()
+                            && std::env::var("KERYX_POM_V5_HOST_PREFIX").as_deref() != Ok("0")
+                            && u32_tile_ok;
                         let mut best = best_est;
-                        if best_host.1 <= best_est.1 * 1.0075 { best = best_host; }
-                        if best_new.1 < best.1 * 0.99 { best = best_new; }
+                        if host_possible && best_host.1 <= best_est.1 * 1.0075 { best = best_host; }
+                        if best_new.1 < best_est.1 * 0.99 { best = best_new; }
                         // Host-RAM pinned PCIe prefix offload auto-tune: mirrors a small slice of weight
                         // tiles in zero-copy pinned host RAM (`CU_MEMHOSTALLOC_DEVICEMAP`) so PCIe adds
                         // parallel bandwidth above the VRAM ceiling on Gen3/4/5 x8/x16 links. Skipped
@@ -7409,10 +7442,16 @@ mod v4_kernel_tests {
                 assert_eq!(crate::pom_v5::verify_proof_v5(seed, &proof, &index.r_t, index.n_chunks, &pad_seed, n_pad).unwrap(), fs);
                 pows.push(crate::pom::pom_pow_value(fs, &PPH, true));
             }
-            for fast in [18u64, 20, 21, 22] {
+            for fast in [18u64, 20, 21, 22, 34, 35, 50, 51, 52, 53, 54, 82, 83, 84, 85, 86] {
                 let miner = PomGpuMiner::load_test_segments(0, vec![data.clone()]).unwrap();
                 miner.v5_lockstep_ok.set(fast).unwrap();
                 let pad = miner.v5_pad(&pad_seed,n_pad,k_pad).unwrap();
+                if fast >= 82 {
+                    // The table layouts must run over their checked table here, not as a replacement layout.
+                    let wbase = miner.v5_contiguous_base().expect("test blob is contiguous");
+                    assert!(miner.v5_lockstep_folds(wbase, n_tiles, &pad).is_some(), "fold table not verified: fast={fast} pad={n_pad}");
+                    assert_eq!(*pad.folds_checked.lock().unwrap(), Some(true));
+                }
                 for (i, pow) in pows.iter().enumerate() {
                     let nonce = BASE + i as u64;
                     assert_eq!(miner.mine_v4_impl(&PPH, TS, pow, nonce, 1, true, true, Some(&*pad)).unwrap(), Some(nonce), "exact target: fast={fast} pad={n_pad} nonce={nonce}");
