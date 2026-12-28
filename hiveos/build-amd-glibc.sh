@@ -47,7 +47,7 @@ docker run --rm \
     echo "Acquire::ForceIPv4 \"true\";" > /etc/apt/apt.conf.d/99force-ipv4
     apt-get update -qq
     apt-get install -y -qq curl ca-certificates build-essential pkg-config \
-        protobuf-compiler cmake libssl-dev ocl-icd-opencl-dev libvulkan1 >/dev/null
+        protobuf-compiler cmake libssl-dev ocl-icd-opencl-dev libvulkan1 libgomp1 >/dev/null
     if ! command -v cargo >/dev/null; then
         export RUSTUP_HOME=/tmp/rustup
         curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -74,6 +74,10 @@ docker run --rm \
     # Stock HiveOS may have an AMD Vulkan ICD but no loader package. Bundle the loader built for
     # this same glibc floor; the vendor ICD itself remains a required host-driver component.
     cp -a /usr/lib/x86_64-linux-gnu/libvulkan.so.1*    /src/hiveos/dist-amd/
+    # The OpenMP runtime of the Vulkan inference engines, as a LAST-resort copy for rigs whose image
+    # has none (lib/fallback is the last entry of the launchers library path).
+    mkdir -p /src/hiveos/dist-amd/lib/fallback
+    cp -L /usr/lib/x86_64-linux-gnu/libgomp.so.1 /src/hiveos/dist-amd/lib/fallback/libgomp.so.1
     chmod -R a+rX /src/hiveos/dist-amd
 '
 

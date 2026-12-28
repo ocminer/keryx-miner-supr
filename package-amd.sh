@@ -46,7 +46,7 @@ cat > "$DEST/run.sh" <<'SH'
 #!/usr/bin/env bash
 set -e
 HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-export LD_LIBRARY_PATH="$HERE${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$HERE${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}:$HERE/lib/fallback"
 exec "$HERE/keryx-miner-supr" "$@"
 SH
 chmod +x "$DEST/$NAME" "$DEST/run.sh"

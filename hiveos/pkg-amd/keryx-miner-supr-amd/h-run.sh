@@ -25,7 +25,8 @@ LOG="$CUSTOM_LOG_BASENAME.log"
 
 # Dynamic, CUDA-free AMD build: the binary dlopens ./libkeryxopencl.so (shipped
 # next to it). libOpenCL.so.1 comes from the AMD/ROCm driver on the HiveOS rig.
-export LD_LIBRARY_PATH="$(pwd):/opt/rocm/lib:/opt/rocm/lib64:/opt/amdgpu-pro/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# lib/fallback (libgomp.so.1 for images without one) comes last, so a rig's own copy wins.
+export LD_LIBRARY_PATH="$(pwd):/opt/rocm/lib:/opt/rocm/lib64:/opt/amdgpu-pro/lib/x86_64-linux-gnu:/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}:$(pwd)/lib/fallback"
 
 # Raise the AMD OpenCL single-buffer allocation cap so the post-H5 tier blob (Qwen3-8B ~4.8 GB in
 # ONE cl_mem) fits. Polaris (RX 580) defaults CL_DEVICE_MAX_MEM_ALLOC_SIZE to ~25% of VRAM / ~4 GB —

@@ -224,6 +224,13 @@ keryx_require_amd_inference_route() {
         return 1
     }
 
+    # Both engines need libgomp.so.1. It is shipped as a last-resort copy (lib/fallback, searched
+    # last by the launchers) for system images that have none.
+    [[ -s "$dir/lib/fallback/libgomp.so.1" ]] && readelf -h "$dir/lib/fallback/libgomp.so.1" >/dev/null 2>&1 || {
+        echo "ERROR: $dir/lib/fallback/libgomp.so.1 missing; rebuild with hiveos/build-amd-glibc.sh" >&2
+        return 1
+    }
+
     # An optional subprocess fallback must also be internally complete; never ship a binary which
     # can be selected but cannot resolve its colocated llama/ggml libraries.
     if [[ -e "$dir/llama-server" ]]; then
@@ -243,6 +250,7 @@ keryx_copy_amd_inference_route() {
     cp -P "$src/libkeryx-llama-vk.so" "$src/libkeryx-llama-vk.so.manifest" "$dest/"
     cp -P "$src/libkeryx-llama-vk-noavx.so" "$src/libkeryx-llama-vk-noavx.so.manifest" "$dest/"
     cp -P "$src"/libvulkan.so.1* "$dest/"
+    mkdir -p "$dest/lib/fallback" && cp -L "$src/lib/fallback/libgomp.so.1" "$dest/lib/fallback/" || return 1
 
     if [[ -e "$src/llama-server" ]]; then
         cp -P "$src/llama-server" "$dest/"

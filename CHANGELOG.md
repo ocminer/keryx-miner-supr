@@ -14,7 +14,7 @@ before.
   need the `amd` package), less than 8 GB of free disk space for the models. The lines only
   inform; the miner is started in every case.
 - **`HOME` is set** when the mining OS starts the miner without one.
-- **`libgomp.so.1` is included** in the Linux NVIDIA packages (`lib/fallback/`) for system images
+- **`libgomp.so.1` is included** in the Linux packages (`lib/fallback/`) for system images
   that do not have it. It is searched last, so a rig's own copy is used when there is one.
 - **Flight-sheet guide:** a table "The rig does not start: what to check first"
   (`hiveos/FLIGHT_SHEET.md`), including the steps when coming from the official keryx-miner package.

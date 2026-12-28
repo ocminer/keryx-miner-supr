@@ -11,7 +11,8 @@ cd "$(dirname "$(realpath "$0")")"
 # Resolve the bundled libs from THIS package dir first (the Vulkan loader libvulkan.so.1 + the
 # ggml/llama .so we ship next to the binary), then the system dirs for the AMD OpenCL ICD loader
 # (libOpenCL.so.1). We've already cd'd here, so "$(pwd)" is the package dir.
-export LD_LIBRARY_PATH="$(pwd):/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# lib/fallback (libgomp.so.1 for images without one) comes last, so a rig's own copy wins.
+export LD_LIBRARY_PATH="$(pwd):/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}:$(pwd)/lib/fallback"
 
 # Raise the AMD OpenCL single-buffer alloc cap so the post-H5 tier blob (Qwen3-8B ~4.8 GB in ONE
 # cl_mem) fits — Polaris (RX 580) defaults it to ~25% of VRAM / ~4 GB, and a partial buffer makes the

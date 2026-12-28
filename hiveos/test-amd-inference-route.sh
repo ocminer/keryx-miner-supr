@@ -39,11 +39,38 @@ F(keryx_llama_pom_pci)
 F(keryx_vk_picker_abi)
 F(keryx_vk_pick_discrete_device)
 F(keryx_vk_device_pci)
+F(keryx_llama_pom_v5_abi)
+F(keryx_llama_pom_mine_v5)
+F(keryx_llama_pom_release_pad)
+F(keryx_llama_pom_pad_read)
+F(keryx_llama_vk_trace_abi)
+F(keryx_llama_vk_trace_identity)
+F(keryx_llama_trace_configure)
+F(keryx_llama_trace_leaf_count)
+F(keryx_llama_trace_read)
+F(keryx_llama_generate_traced)
+F(keryx_llama_replay_multi)
+F(keryx_llama_vk_sequence_configure)
+F(keryx_llama_vk_sequence_state)
+F(keryx_llama_tokenize)
+F(keryx_llama_trace_tokens)
+F(keryx_llama_decision_rows)
+F(keryx_llama_last_logits)
+F(keryx_llama_vk_sequence_state_range)
+F(keryx_llama_vk_sequence_windowed)
+F(keryx_llama_vk_replay_sequence)
+F(keryx_llama_vk_lse_read)
+F(keryx_llama_vk_recurrent_read)
+F(keryx_llama_vk_batch_callback)
+F(keryx_llama_last_error)
 F(vkGetInstanceProcAddr)
 C
 cc -shared -fPIC -Wl,-rpath,'$ORIGIN' "$TMP/engine.c" -o "$SRC/libkeryx-llama-vk.so"
 cc -shared -fPIC -Wl,-rpath,'$ORIGIN' "$TMP/engine.c" -o "$SRC/libkeryx-llama-vk-noavx.so"
 cc -shared -fPIC -Wl,-soname,libvulkan.so.1 "$TMP/engine.c" -o "$SRC/libvulkan.so.1"
+# The last-resort OpenMP runtime every AMD package carries (lib/fallback, searched last).
+mkdir -p "$SRC/lib/fallback"
+cc -shared -fPIC -Wl,-soname,libgomp.so.1 "$TMP/engine.c" -o "$SRC/lib/fallback/libgomp.so.1"
 keryx_write_amd_engine_manifest "$SRC/libkeryx-llama-vk.so" avx
 keryx_write_amd_engine_manifest "$SRC/libkeryx-llama-vk-noavx.so" noavx
 
@@ -54,6 +81,12 @@ keryx_copy_amd_inference_route "$SRC" "$DST"
 [[ -f "$DST/libkeryx-llama-vk-noavx.so" ]]
 [[ -f "$DST/libkeryx-llama-vk-noavx.so.manifest" ]]
 [[ -f "$DST/libvulkan.so.1" ]]
+[[ -f "$DST/lib/fallback/libgomp.so.1" ]]
+
+NO_GOMP="$TMP/no-gomp"
+cp -a "$SRC" "$NO_GOMP"
+rm "$NO_GOMP/lib/fallback/libgomp.so.1"
+expect_rejected "$NO_GOMP" "route without the fallback libgomp.so.1"
 
 expect_rejected "$EMPTY" "missing inference route"
 
