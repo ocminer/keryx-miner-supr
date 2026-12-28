@@ -1,3 +1,32 @@
+# Keryx Miner Supr v0.19.3 — HiveOS, SMOS and mmpOS packages that say why a rig does not start
+
+Packaging release on top of v0.19.2. The miner, its kernels and its inference engines are built
+from the sources of v0.19.2; mining speed is unchanged. Full H19 "First Contact" compatibility as
+before.
+
+## Highlights
+
+- **The package works under any folder name.** The HiveOS / SMOS scripts find their own folder
+  instead of relying on `/hive/miners/custom/<miner name>`.
+- **Plain start-up lines** on the miner screen and in the miner log, before the miner's own output:
+  an NVIDIA driver older than the package line was built for (modern: 575, legacy: 550), GTX 10
+  series or Tesla V100 cards on the `modern` package (they need `legacy`), no NVIDIA card (AMD rigs
+  need the `amd` package), less than 8 GB of free disk space for the models. The lines only
+  inform; the miner is started in every case.
+- **`HOME` is set** when the mining OS starts the miner without one.
+- **`libgomp.so.1` is included** in the Linux NVIDIA packages (`lib/fallback/`) for system images
+  that do not have it. It is searched last, so a rig's own copy is used when there is one.
+- **Flight-sheet guide:** a table "The rig does not start: what to check first"
+  (`hiveos/FLIGHT_SHEET.md`), including the steps when coming from the official keryx-miner package.
+
+## Notes
+
+- Which package: `modern` = RTX 20 series and newer (driver 575 or newer), `legacy` = GTX 10 series,
+  Tesla V100 and newer (driver 550 or newer), `amd` = AMD cards.
+- Tested: the HiveOS scripts under the usual and under a renamed folder, without `HOME`, with a
+  simulated old driver and card list, and with the real miner on an RTX 3060 Ti (pool shares and
+  an AI request accepted). Not tested: a real HiveOS image and a driver older than 575.
+
 # Keryx Miner Supr v0.19.2 — Faster startup, NVIDIA speedups, and SuprRigs support
 
 Performance and fleet-management release on top of v0.19.1. Retains full H19

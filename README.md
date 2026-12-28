@@ -2,6 +2,8 @@
 
 Suprnova fork of the [keryx-labs/keryx-miner](https://github.com/keryx-labs/keryx-miner) GPU miner.
 
+**v0.19.3 packaging:** the HiveOS, SMOS and mmpOS packages work under any folder name, set `HOME` when it is missing, include `libgomp.so.1` as a fallback and print plain start-up lines when the NVIDIA driver is older than the package line (modern 575, legacy 550), when GTX 10 / Tesla V100 cards meet the `modern` package or when the disk is nearly full; see [the flight-sheet guide](hiveos/FLIGHT_SHEET.md). The miner itself is that of v0.19.2 (SuprRigs reporting, faster start, NVIDIA +0.4 % to +1 %).
+
 **v0.19.1 faster AMD & NVIDIA mining:** performance update on top of v0.19.0 with full **H19 "First Contact"** hard-fork compatibility (mandatory before mainnet DAA **189,350,000**). Live-pool speedups vs v0.19.0 (`--very-light`): AMD **+9.9% to +31.2%** (RX 9070 XT `1.425 → 1.870 MH/s`, RX 7600 XT `525.5 → 654.4 kH/s`, RX 7900 XTX `1.415 → 1.705 MH/s`, Instinct MI50 `548.2 → 602.6 kH/s`), NVIDIA **+0.6% to +5.4%** (A100 80GB `3.638 → 3.835 MH/s`, RTX 3070 `1.570 → 1.594 MH/s`, RTX 5060 Ti `1.585 → 1.607 MH/s`, RTX 5080 `3.400 → 3.440 MH/s`, RTX 5090 `6.273 → 6.344 MH/s`, RTX 5070 Ti `3.118 → 3.147 MH/s`, RTX 4070 Ti SUPER `2.426 → 2.440 MH/s`), and up to **5.4x** faster share proof construction on x86_64. AMD users must install every file from the package (updated Vulkan libraries are required); NVIDIA CUDA inference engines are unchanged from v0.19.0. [Details](CHANGELOG.md).
 
 **v0.19.0 H19 "First Contact" upgrade:** compatible with keryx-node **v1.7.0**; mandatory before
