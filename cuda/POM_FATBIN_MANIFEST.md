@@ -18,12 +18,20 @@ disables them. All earlier entry points (including `pom_mine_v5_ncf_fast_seeded`
 with its SM80/SM86 cached asynchronous tile loads) are retained unchanged in
 behavior and remain the fallback.
 
+0.19.4 additions: `pom_mine_v4_classic_sf_seeded` and the check kernels `pom_check_v4_seeded` /
+`pom_check_v4_classic_sf_seeded` (walk for cards without int8 tensor cores; the legacy package
+compiles them from source), the lock-step layouts `pom_mine_v5_inplace{2_ldsm_w2,3_ldsm_w4,4_ldsm_w4,5_ldsm,6_ldsm}_{ms,msf}_seeded`
+and `pom_check_v5_folds`. Every new kernel gives the results of the established ones; the host
+compares them on the live job before use (the classic one on every nonce of its first batch, the
+fold table entry by entry) and times them per card. All earlier entry points keep their sm_80
+machine code (checked by `cuda/regenerate-pom-fatbin.sh` against the 0.19.3 image).
+
 - Compiler: NVIDIA CUDA 13.4, `nvcc V13.4.92`
 - Source: `src/pom_mine.cu`
-- Source SHA-256: `cfc3af0ccf1f5eb54cf83932b1b46f7591c0b76ca7ff1a4b201b08362ee44b96`
+- Source SHA-256: `db6a884389cc4be7951e7a783853773992d47202185ef15fd70a5869bdd962dc`
 - Artifact: `cuda/pom_mine.fatbin`
-- Artifact SHA-256: `3f5f8710becacb8633472f9116189ddbe0320dbc5a1a4981a54e2654d5f1adc2`
-- Artifact size: 22412640 bytes
+- Artifact SHA-256: `18fd07eb91a7f6cf09e094d24e2a3ccdaf1375b13251b018a6fdc023325cc6a5`
+- Artifact size: 37848584 bytes
 - Native SASS: sm_75, sm_80, sm_86, sm_87, sm_88, sm_89, sm_90, sm_100, sm_103, sm_110,
   sm_120, sm_121
 - Forward-compatible PTX: compute_75 and compute_80

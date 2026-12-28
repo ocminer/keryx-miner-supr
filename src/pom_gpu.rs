@@ -588,6 +588,12 @@ struct V5Pad {
     /// must cover the pad segment's chunk range too), for the chaseless (ncf) v5 walk.
     lut: Arc<CudaSlice<u16>>,
     lut_sh: u32,
+    /// Snippet folds of the weight tiles AND of this pad's tiles (one u64 per tile of the extended
+    /// map), built lazily for the classic-class walk. It lives and dies with the pad, so a new pad
+    /// seed or a new model never meets an old table.
+    folds: Mutex<Option<Arc<CudaSlice<u64>>>>,
+    /// Result of the whole-table check against the contiguous tile bytes (lock-step "msf" layouts); None = not run yet.
+    folds_checked: Mutex<Option<bool>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1462,7 +1468,7 @@ impl PomGpuMiner {
         let bases_dev = self.stream.clone_htod(&bases).map_err(candle_core::Error::wrap)?;
         let prefix_dev = self.stream.clone_htod(&prefix).map_err(candle_core::Error::wrap)?;
         let inv_p = u64::MAX / n_pad;
-        let pad = Arc::new(V5Pad { seed: *pad_seed, _pad_buf: pad_buf, bases_dev, prefix_dev, t_count, n_pad, k_pad, inv_p, lut, lut_sh: sh });
+        let pad = Arc::new(V5Pad { seed: *pad_seed, _pad_buf: pad_buf, bases_dev, prefix_dev, t_count, n_pad, k_pad, inv_p, lut, lut_sh: sh, folds: Mutex::new(None), folds_checked: Mutex::new(None) });
         log::info!("PoM v5: {} MiB context pad filled ({} tiles, {} pad steps)", need_mib, n_pad, k_pad);
         *slot = Some(Arc::clone(&pad));
         Ok(pad)
@@ -1519,6 +1525,9 @@ impl PomGpuMiner {
         nl: u64,
     ) -> candle_core::Result<()> {
         use candle_core::cuda_backend::cudarc::driver::{sys, DevicePtr};
+        // A table layout runs only over a table that was checked entry by entry; otherwise its twin without the table.
+        let folds = if matches!(nl, 82 | 83 | 84 | 85 | 86) { self.v5_lockstep_folds(wbase, n_tiles, pad) } else { None };
+        let nl = if matches!(nl, 82 | 83 | 84 | 85 | 86) && folds.is_none() { nl - 32 } else { nl };
         let (kernel, nonces_per_block, block_threads, shared_mem_bytes, max_smem_carveout, uses_host) = match nl {
             2 => ("pom_mine_v5_lockstep2_seeded", 2u64, 32u32, 2u32 * 3 * 1024, false, false),
             4 => ("pom_mine_v5_lockstep_seeded", 4u64, 32u32, 4u32 * 3 * 1024, false, false),
@@ -1528,6 +1537,18 @@ impl PomGpuMiner {
             22 => ("pom_mine_v5_inplace6_ldsm_seeded", 24u64, 128u32, 48u32 * 1024, true, false),
             34 => ("pom_mine_v5_inplace2_ldsm_w2_seeded", 4u64, 64u32, 8u32 * 1024, true, false),
             35 => ("pom_mine_v5_inplace3_ldsm_w4_seeded", 12u64, 128u32, 24u32 * 1024, true, false),
+            // Same layouts as 34 / 35 / 21 / 22 with the scramble's last stage as two products ("ms": 50 / 51 / 53 / 54)
+            // and, in addition, the snippet fold from the per-tile table ("msf": 82 / 83 / 85 / 86, one more argument).
+            50 => ("pom_mine_v5_inplace2_ldsm_w2_ms_seeded", 4u64, 64u32, 8u32 * 1024, true, false),
+            51 => ("pom_mine_v5_inplace3_ldsm_w4_ms_seeded", 12u64, 128u32, 24u32 * 1024, true, false),
+            52 => ("pom_mine_v5_inplace4_ldsm_w4_ms_seeded", 16u64, 128u32, 32u32 * 1024, true, false),
+            53 => ("pom_mine_v5_inplace5_ldsm_ms_seeded", 20u64, 128u32, 40u32 * 1024, true, false),
+            54 => ("pom_mine_v5_inplace6_ldsm_ms_seeded", 24u64, 128u32, 48u32 * 1024, true, false),
+            82 => ("pom_mine_v5_inplace2_ldsm_w2_msf_seeded", 4u64, 64u32, 8u32 * 1024, true, false),
+            83 => ("pom_mine_v5_inplace3_ldsm_w4_msf_seeded", 12u64, 128u32, 24u32 * 1024, true, false),
+            84 => ("pom_mine_v5_inplace4_ldsm_w4_msf_seeded", 16u64, 128u32, 32u32 * 1024, true, false),
+            85 => ("pom_mine_v5_inplace5_ldsm_msf_seeded", 20u64, 128u32, 40u32 * 1024, true, false),
+            86 => ("pom_mine_v5_inplace6_ldsm_msf_seeded", 24u64, 128u32, 48u32 * 1024, true, false),
             66 => ("pom_mine_v5_inplace2_ldsm_w2_host_seeded", 4u64, 64u32, 8u32 * 1024, true, true),
             67 => ("pom_mine_v5_inplace3_ldsm_w4_host_seeded", 12u64, 128u32, 24u32 * 1024, true, true),
             _ => candle_core::bail!("invalid PoM v5 launch variant {nl}"),
@@ -1585,6 +1606,10 @@ impl PomGpuMiner {
             .arg(&pad.k_pad)
             .arg(h10_seeds)
             .arg(winner);
+        // "msf" layouts read the snippet folds of the pad-extended map.
+        if let Some(f) = folds.as_ref() {
+            b.arg(&**f);
+        }
         unsafe { b.launch(cfg) }.map_err(candle_core::Error::wrap)?;
         Ok(())
     }
@@ -1833,9 +1858,16 @@ impl PomGpuMiner {
                         let inplace = std::env::var("KERYX_POM_V5_INPLACE").unwrap_or_default();
                         let u32_tile_ok = n_tiles <= u32::MAX as u64 && pad.n_pad <= u32::MAX as u64;
                         let mut candidates = Vec::new();
-                        for variant in [4u64, 2, 20, 18, 34, 35, 21, 22] {
+                        // 50..54 ("ms") and 82..86 ("msf"): their kernels assume K = 256. KERYX_POM_V5_MS=0 leaves them out,
+                        // KERYX_POM_V5_FOLD_TABLE=0 leaves the table layouts out.
+                        let ms_ok = crate::pom_v4::POM_V4_K == 256 && std::env::var("KERYX_POM_V5_MS").as_deref() != Ok("0");
+                        let msf_ok = ms_ok && std::env::var("KERYX_POM_V5_FOLD_TABLE").as_deref() != Ok("0");
+                        for variant in [4u64, 2, 20, 18, 34, 35, 21, 22, 50, 51, 52, 53, 54, 82, 83, 84, 85, 86] {
                             let is_inplace = variant >= 16;
                             if (variant >= 21 && !u32_tile_ok)
+                                || (matches!(variant, 50 | 51 | 52 | 53 | 54) && !ms_ok)
+                                || (matches!(variant, 82 | 83 | 84 | 85 | 86)
+                                    && (!msf_ok || self.v5_lockstep_folds(wbase, n_tiles, pad).is_none()))
                                 || forced_var.is_some_and(|fv| fv != variant)
                                 || forced.is_some_and(|f| f != (variant & 15))
                                 || (is_inplace && inplace == "0")
@@ -1861,19 +1893,35 @@ impl PomGpuMiner {
                                 *sum += self.time_v5_lockstep(wbase,n_tiles,pad,&p,batch,&h10_seeds,&mut winner,*variant).unwrap_or(f64::INFINITY);
                             }
                         }
-                        let mut best: (u64, f64) = (0, f64::INFINITY);
+                        // Fastest established layout, fastest of the two that have a host-memory twin (34, 35), fastest new one.
+                        let (mut best_est, mut best_host, mut best_new) = ((0u64, f64::INFINITY), (0u64, f64::INFINITY), (0u64, f64::INFINITY));
                         for (variant, sum) in candidates {
                             let t = sum / 4.0;
                             let label = match variant {
                                 34 => "in-place-ldsm-w2",
                                 35 => "in-place-ldsm-w4",
                                 21 | 22 => "in-place-ldsm-w4",
+                                50 => "in-place-ldsm-w2-ms",
+                                51 | 52 | 53 | 54 => "in-place-ldsm-w4-ms",
+                                82 => "in-place-ldsm-w2-msf",
+                                83 | 84 | 85 | 86 => "in-place-ldsm-w4-msf",
                                 v if v & 16 != 0 => "in-place",
                                 _ => "double-buffer",
                             };
                             log::info!("PoM v5[gpu{}]: x{} {} tile layout cross-checked, {:.3} ms per batch of {}",ord,variant & 15,label,t*1e3,batch);
-                            if t.is_finite() && t > 0.0 && t < best.1 { best = (variant,t); }
+                            if t.is_finite() && t > 0.0 {
+                                let slot = if matches!(variant, 50..=54 | 82..=86) { &mut best_new } else { &mut best_est };
+                                if t < slot.1 { *slot = (variant, t); }
+                                if matches!(variant, 34 | 35) && t < best_host.1 { best_host = (variant, t); }
+                            }
                         }
+                        // On a card that is bound by its memory all layouts tie within the timing noise, and the winner used to
+                        // be a matter of luck; only layouts 34 / 35 can add the host-memory channel below. So: a layout with a
+                        // host twin is taken when it is within 0.75 % of the fastest established one, and a new layout only when
+                        // it is at least 1 % faster than that choice.
+                        let mut best = best_est;
+                        if best_host.1 <= best_est.1 * 1.0075 { best = best_host; }
+                        if best_new.1 < best.1 * 0.99 { best = best_new; }
                         // Host-RAM pinned PCIe prefix offload auto-tune: mirrors a small slice of weight
                         // tiles in zero-copy pinned host RAM (`CU_MEMHOSTALLOC_DEVICEMAP`) so PCIe adds
                         // parallel bandwidth above the VRAM ceiling on Gen3/4/5 x8/x16 links. Skipped
@@ -2000,6 +2048,10 @@ impl PomGpuMiner {
                                 66 => "in-place-ldsm-w2-host",
                                 67 => "in-place-ldsm-w4-host",
                                 21 | 22 => "in-place-ldsm-w4",
+                                50 => "in-place-ldsm-w2-ms",
+                                51 | 52 | 53 | 54 => "in-place-ldsm-w4-ms",
+                                82 => "in-place-ldsm-w2-msf",
+                                83 | 84 | 85 | 86 => "in-place-ldsm-w4-msf",
                                 v if v & 16 != 0 => "in-place",
                                 _ => "double-buffer",
                             };
@@ -2399,35 +2451,158 @@ impl PomGpuMiner {
                     Some(p) => (&p.bases_dev, &p.prefix_dev, p.t_count, p.n_pad, p.k_pad),
                     None => (&self.bases_dev, &self.prefix_dev, self.t_count, 0, 0),
                 };
-            let func = load_walk_func(&self.cuda, "pom_mine_v4_seeded")?;
-            let mut b = func.builder();
-            b.arg(wbases)
-                .arg(wprefix)
-                .arg(&wt_count)
-                .arg(&n_tiles)
-                .arg(&k)
-                .arg(&p[0])
-                .arg(&p[1])
-                .arg(&p[2])
-                .arg(&p[3])
-                .arg(&s[0])
-                .arg(&s[1])
-                .arg(&s[2])
-                .arg(&s[3])
-                .arg(&timestamp)
-                .arg(&t[0])
-                .arg(&t[1])
-                .arg(&t[2])
-                .arg(&t[3])
-                .arg(&start)
-                .arg(&batch)
-                .arg(&*h10_seeds)
-                .arg(&h10)
-                .arg(&*winner)
-                .arg(&v5_n_pad)
-                .arg(&v5_k_pad);
-            unsafe {
-                b.launch(cfg).map_err(candle_core::Error::wrap)?;
+            // Cards without int8 tensor cores (Pascal, Volta, Turing): the classic walk with the
+            // next-offset arithmetic made cheap (pom_mine_v4_classic_sf_seeded: snippet fold of a
+            // weight tile from the per-tile table, reciprocal modulo, pad schedule without
+            // divisions). Same offsets and results; cross-checked against pom_mine_v4_seeded on this
+            // very batch and timed against it once per card before it is used.
+            // KERYX_POM_V4_CLASSIC_SF=0 keeps the plain classic kernel.
+            let inv_n = u64::MAX / n_tiles;
+            let inv_p = if v5_n_pad != 0 { u64::MAX / v5_n_pad } else { 0 };
+            // Entries in the fold table: all tiles of the map in use (weights, and the pad under v5).
+            let n_fold: u64 = n_tiles + v5_n_pad;
+            // Bucket table of the segment map in use (pad-extended under v5), for the segment search.
+            let sf_lut_pair: Option<(Arc<CudaSlice<u16>>, u32)> = match v5 {
+                Some(p) => Some((p.lut.clone(), p.lut_sh)),
+                None => self.v4_ncf_lut().ok(),
+            };
+            let (sf_lut, sf_lut_sh) = match sf_lut_pair.as_ref() {
+                Some((l, sh)) => (l.clone(), *sh),
+                None => (Arc::new(self.stream.clone_htod(&[0u16]).map_err(candle_core::Error::wrap)?), 0u32),
+            };
+            let launch_classic = |name: &str,
+                                  folds: Option<&CudaSlice<u64>>,
+                                  tgt: &[u64; 4],
+                                  win: &CudaSlice<u64>|
+             -> candle_core::Result<()> {
+                let func = load_walk_func(&self.cuda, name)?;
+                let mut b = func.builder();
+                b.arg(wbases)
+                    .arg(wprefix)
+                    .arg(&wt_count)
+                    .arg(&n_tiles)
+                    .arg(&k)
+                    .arg(&p[0])
+                    .arg(&p[1])
+                    .arg(&p[2])
+                    .arg(&p[3])
+                    .arg(&s[0])
+                    .arg(&s[1])
+                    .arg(&s[2])
+                    .arg(&s[3])
+                    .arg(&timestamp)
+                    .arg(&tgt[0])
+                    .arg(&tgt[1])
+                    .arg(&tgt[2])
+                    .arg(&tgt[3])
+                    .arg(&start)
+                    .arg(&batch)
+                    .arg(&*h10_seeds)
+                    .arg(&h10)
+                    .arg(win)
+                    .arg(&v5_n_pad)
+                    .arg(&v5_k_pad);
+                if let Some(f) = folds {
+                    b.arg(f).arg(&inv_n).arg(&inv_p).arg(&*sf_lut).arg(&sf_lut_sh).arg(&n_fold);
+                }
+                unsafe {
+                    b.launch(cfg).map_err(candle_core::Error::wrap)?;
+                }
+                Ok(())
+            };
+            // The decision belongs to one card, one model layout and one mode (with or without pad).
+            static CLASSIC_SF: OnceLock<Mutex<std::collections::HashMap<(u32, u64, u64), bool>>> = OnceLock::new();
+            let sf_cache = CLASSIC_SF.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+            let dev = ord as u32;
+            let sf_key = (dev, n_tiles, v5_n_pad);
+            let mut sf_state = sf_cache.lock().ok().and_then(|m| m.get(&sf_key).copied());
+            // The kernel's modulo keeps 32 bits of the remainder: both tile counts must be <= 2^31.
+            let sf_allowed = std::env::var("KERYX_POM_V4_CLASSIC_SF").ok().as_deref().map(str::trim) != Some("0")
+                && n_tiles <= 1u64 << 31
+                && v5_n_pad <= 1u64 << 31;
+            let folds = if sf_allowed && sf_lut_pair.is_some() && sf_state != Some(false) {
+                match v5 {
+                    Some(p) => self.v5_classic_folds(p, n_tiles).ok(),
+                    None => self.v4_snippet_folds().ok(),
+                }
+            } else {
+                None
+            }
+            .filter(|f| f.len() as u64 == n_fold);
+
+            if let (Some(f), None) = (folds.as_ref(), sf_state) {
+                if batch >= 4096 {
+                    // Six rounds with easy targets (one nonce in 32 .. 256 wins): both kernels must name
+                    // the same first winner each time, and the last five rounds are timed in turn.
+                    let probe = || -> candle_core::Result<Option<(f64, f64)>> {
+                        // Every nonce of this batch: the final value of both walks must be equal.
+                        {
+                            let fa = unsafe { self.stream.alloc::<u64>(batch as usize) }.map_err(candle_core::Error::wrap)?;
+                            let fb = unsafe { self.stream.alloc::<u64>(batch as usize) }.map_err(candle_core::Error::wrap)?;
+                            launch_classic("pom_check_v4_seeded", None, &t, &fa)?;
+                            launch_classic("pom_check_v4_classic_sf_seeded", Some(&**f), &t, &fb)?;
+                            let a = self.stream.clone_dtoh(&fa).map_err(candle_core::Error::wrap)?;
+                            let r = self.stream.clone_dtoh(&fb).map_err(candle_core::Error::wrap)?;
+                            let differ = a.iter().zip(r.iter()).filter(|(x, y)| x != y).count();
+                            if differ != 0 || a.len() != batch as usize {
+                                log::warn!("PoM[gpu{}]: classic walk with tile table: {} of {} nonces differ from the plain kernel", dev, differ, batch);
+                                return Ok(None);
+                            }
+                        }
+                        let mut wa = self.stream.clone_htod(&[u64::MAX]).map_err(candle_core::Error::wrap)?;
+                        let mut wb = self.stream.clone_htod(&[u64::MAX]).map_err(candle_core::Error::wrap)?;
+                        let (mut ta, mut tb) = (f64::MAX, f64::MAX);
+                        for (round, bits) in [5u32, 6, 7, 8, 6, 7].into_iter().enumerate() {
+                            let easy = [u64::MAX, u64::MAX, u64::MAX, u64::MAX >> bits];
+                            self.stream.memcpy_htod(&[u64::MAX], &mut wa).map_err(candle_core::Error::wrap)?;
+                            self.stream.memcpy_htod(&[u64::MAX], &mut wb).map_err(candle_core::Error::wrap)?;
+                            let t0 = std::time::Instant::now();
+                            launch_classic("pom_mine_v4_seeded", None, &easy, &wa)?;
+                            let a = self.stream.clone_dtoh(&wa).map_err(candle_core::Error::wrap)?;
+                            let t1 = std::time::Instant::now();
+                            launch_classic("pom_mine_v4_classic_sf_seeded", Some(&**f), &easy, &wb)?;
+                            let r = self.stream.clone_dtoh(&wb).map_err(candle_core::Error::wrap)?;
+                            let t2 = std::time::Instant::now();
+                            if a != r || a[0] == u64::MAX {
+                                log::warn!("PoM[gpu{}]: classic walk with tile table: cross-check round {round} differs ({:?} against {:?})", dev, r, a);
+                                return Ok(None);
+                            }
+                            if round >= 1 {
+                                ta = ta.min((t1 - t0).as_secs_f64());
+                                tb = tb.min((t2 - t1).as_secs_f64());
+                            }
+                        }
+                        Ok(Some((ta, tb)))
+                    };
+                    let ok = match probe() {
+                        Ok(Some((ta, tb))) => {
+                            let take = tb < ta * 0.99;
+                            log::info!(
+                                "PoM[gpu{}]: classic walk with tile table: all {3} nonces of the batch equal to the plain kernel; {:.2} ms against {:.2} ms per batch of {} -> {}",
+                                dev,
+                                tb * 1e3,
+                                ta * 1e3,
+                                batch,
+                                if take { "used" } else { "not faster here, plain classic kept" }
+                            );
+                            take
+                        }
+                        Ok(None) => false,
+                        Err(e) => {
+                            log::warn!("PoM[gpu{}]: classic walk with tile table: probe did not run ({e}); plain classic kept", dev);
+                            false
+                        }
+                    };
+                    if let Ok(mut m) = sf_cache.lock() {
+                        m.insert(sf_key, ok);
+                    }
+                    sf_state = Some(ok);
+                    reset_winner(&mut winner)?;
+                }
+            }
+            match (folds.as_ref(), sf_state) {
+                (Some(f), Some(true)) => launch_classic("pom_mine_v4_classic_sf_seeded", Some(&**f), &t, &winner)?,
+                _ => launch_classic("pom_mine_v4_seeded", None, &t, &winner)?,
             }
         }
         let mut w = [u64::MAX; 1];
@@ -2694,6 +2869,86 @@ dp4a kernel.",
         );
         *slot = Some(folds.clone());
         Ok(folds)
+    }
+
+    /// Snippet folds over the pad-extended map: entries [0, n_tiles) are the weight tiles, entries
+    /// [n_tiles, n_tiles + n_pad) the pad tiles, each read through the same map and bucket table the
+    /// walk uses. Built once per pad (`V5Pad::folds`).
+    fn v5_classic_folds(&self, pad: &V5Pad, n_tiles: u64) -> candle_core::Result<Arc<CudaSlice<u64>>> {
+        let mut slot =
+            pad.folds.lock().map_err(|_| candle_core::Error::Msg("PoM v5 pad folds mutex poisoned".into()))?;
+        if let Some(folds) = slot.as_ref() {
+            return Ok(folds.clone());
+        }
+        let total = n_tiles + pad.n_pad;
+        if n_tiles == 0 || total > u32::MAX as u64 {
+            return Err(candle_core::Error::Msg("PoM v5 pad folds: tile count out of range".into()));
+        }
+        let build = load_walk_func(&self.cuda, "pom_build_v4_snippet_folds_lut")?;
+        let folds = Arc::new(unsafe { self.stream.alloc::<u64>(total as usize) }.map_err(candle_core::Error::wrap)?);
+        const THREADS: u64 = 256;
+        let mut b = build.builder();
+        b.arg(&pad.bases_dev).arg(&pad.prefix_dev).arg(&pad.t_count).arg(&total).arg(&*pad.lut).arg(&pad.lut_sh).arg(&*folds);
+        unsafe {
+            b.launch(LaunchConfig {
+                grid_dim: (((total + THREADS - 1) / THREADS) as u32, 1, 1),
+                block_dim: (THREADS as u32, 1, 1),
+                shared_mem_bytes: 0,
+            })
+            .map_err(candle_core::Error::wrap)?;
+        }
+        log::info!(
+            "PoM[gpu{}]: snippet folds of {} weight and {} pad tiles built, {:.1} MiB.",
+            self.stream.context().ordinal(),
+            n_tiles,
+            pad.n_pad,
+            total as f64 * 8.0 / (1024.0 * 1024.0)
+        );
+        *slot = Some(folds.clone());
+        Ok(folds)
+    }
+
+    /// Fold table for the lock-step "msf" layouts: built once per pad and then compared, entry by entry, with the
+    /// fold of the tile bytes at the contiguous bases the walk reads. `None` when it cannot be built or one entry
+    /// differs; the caller then uses the same layout without the table.
+    fn v5_lockstep_folds(&self, wbase: u64, n_tiles: u64, pad: &V5Pad) -> Option<Arc<CudaSlice<u64>>> {
+        use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+        let mut checked = pad.folds_checked.lock().ok()?;
+        if let Some(ok) = *checked {
+            return if ok { pad.folds.lock().ok()?.clone() } else { None };
+        }
+        let run = || -> candle_core::Result<Option<Arc<CudaSlice<u64>>>> {
+            let folds = self.v5_classic_folds(pad, n_tiles)?;
+            let total = n_tiles + pad.n_pad;
+            if folds.len() as u64 != total {
+                return Ok(None);
+            }
+            let check = load_walk_func(&self.cuda, "pom_check_v5_folds")?;
+            let mut bad = self.stream.clone_htod(&[0u32]).map_err(candle_core::Error::wrap)?;
+            let pbase = pad._pad_buf.device_ptr(&self.stream).0 as u64;
+            const THREADS: u64 = 256;
+            let mut b = check.builder();
+            b.arg(&wbase).arg(&n_tiles).arg(&pbase).arg(&pad.n_pad).arg(&*folds).arg(&mut bad);
+            unsafe {
+                b.launch(LaunchConfig {
+                    grid_dim: (((total + THREADS - 1) / THREADS) as u32, 1, 1),
+                    block_dim: (THREADS as u32, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+                .map_err(candle_core::Error::wrap)?;
+            }
+            let n = self.stream.clone_dtoh(&bad).map_err(candle_core::Error::wrap)?[0];
+            let ord = self.stream.context().ordinal();
+            if n != 0 {
+                log::warn!("PoM v5[gpu{}]: fold table: {} of {} entries differ from the tile bytes; table layouts stay off", ord, n, total);
+                return Ok(None);
+            }
+            log::info!("PoM v5[gpu{}]: fold table checked: all {} entries equal the fold of their tile", ord, total);
+            Ok(Some(folds))
+        };
+        let got = run().unwrap_or(None);
+        *checked = Some(got.is_some());
+        got
     }
 
     fn v4_release_snippet_folds(&self) {
