@@ -15,7 +15,10 @@
 #   * uptime emitted as a JSON number (HiveOS expects numeric), algo=keryxhash, ver from manifest
 #   * iGPU off-by-one guard (separate miner_dev counter that advances only for mining-brand cards)
 
-. /hive/miners/custom/keryx-miner-supr/h-manifest.conf
+# The manifest beside this script (HiveOS sources h-stats.sh; the package may sit under any folder name).
+__KD="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")" 2>/dev/null && pwd)"
+[[ -n "$__KD" && -f "$__KD/h-manifest.conf" ]] || __KD=/hive/miners/custom/keryx-miner-supr/
+. "$__KD/h-manifest.conf"
 
 # Read the tail of the log ONCE and derive everything below from this in-memory copy, instead of
 # re-reading the whole log file once per GPU (cheap on big rigs). tr -d '\000' guards stray NULs.

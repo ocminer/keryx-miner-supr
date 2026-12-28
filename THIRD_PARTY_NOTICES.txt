@@ -20658,3 +20658,23 @@ LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
 ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+========================================================================
+GNU OpenMP runtime library (libgomp)
+Used by:
+lib/fallback/libgomp.so.1 of the Linux NVIDIA packages (HiveOS, SMOS, mmpOS, generic Linux)
+------------------------------------------------------------------------
+libgomp is part of GCC, the GNU Compiler Collection. The file is the unmodified
+libgomp.so.1 of the toolchain the inference engines of the package were built
+with (GCC 10, Ubuntu 20.04 package libgomp1). It is shipped only as a fallback
+for systems that have no libgomp.so.1 of their own; the launch scripts search
+it last.
+
+Copyright (C) Free Software Foundation, Inc.
+Licence: GNU General Public License, version 3 or (at your option) any later
+version, with the GCC Runtime Library Exception, version 3.1.
+  https://www.gnu.org/licenses/gpl-3.0.html
+  https://www.gnu.org/licenses/gcc-exception-3.1.html
+Source code: https://gcc.gnu.org/ (releases: https://ftp.gnu.org/gnu/gcc/) and
+the Ubuntu source package gcc-10: https://launchpad.net/ubuntu/+source/gcc-10

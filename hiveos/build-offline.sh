@@ -297,6 +297,12 @@ docker run --rm --network none \
 
     L=$KCUDA/targets/x86_64-linux/lib
     for f in libcudart.so.12 libcublas.so.12 libcublasLt.so.12 libcurand.so.10; do cp -L "$L/$f" "$O/lib/"; done
+    # The OpenMP runtime the engines above were linked against, as a LAST-resort copy for rigs whose
+    # image has none (lib/fallback is the last entry of the launchers library path).
+    mkdir -p "$O/lib/fallback"
+    GOMP=$(gcc -print-file-name=libgomp.so.1)
+    [ -s "$GOMP" ] || { echo "ERROR: the builder has no libgomp.so.1" >&2; exit 1; }
+    cp -L "$GOMP" "$O/lib/fallback/libgomp.so.1"
     chmod -R a+rX "$O"
   '
 echo ">> done. static fallback=$(strings "$OUT/keryx-miner-supr" 2>/dev/null | grep -c KERYX_FORCE_GPU_INFER_FAIL) glibc=$(objdump -T "$OUT/keryx-miner-supr" 2>/dev/null | grep -oE 'GLIBC_[0-9.]+' | sort -V | tail -1)"
@@ -316,6 +322,8 @@ done
 for runtime in libcudart.so.12 libcublas.so.12 libcublasLt.so.12 libcurand.so.10; do
   check_glibc_ceiling "$OUT/lib/$runtime" GLIBC_2.31
 done
+[[ -s "$OUT/lib/fallback/libgomp.so.1" ]] || { echo "ERROR: lib/fallback/libgomp.so.1 was not produced" >&2; exit 1; }
+check_glibc_ceiling "$OUT/lib/fallback/libgomp.so.1" GLIBC_2.31
 for engine in libkeryx-llama.so libkeryx-llama-noavx.so; do
   [[ -s "$OUT/$engine" ]] || { echo "ERROR: required inference engine was not produced: $OUT/$engine" >&2; exit 1; }
   ENGINE_SYMS=$(nm -D "$OUT/$engine" 2>/dev/null | grep -c keryx_llama || true)
@@ -359,6 +367,7 @@ PLUGIN_SHA=$(sha256sum "$OUT/libkeryxcuda.so" | awk '{print $1}')
   for runtime in libcudart.so.12 libcublas.so.12 libcublasLt.so.12 libcurand.so.10; do
     printf 'runtime_%s_sha256=%s\n' "$runtime" "$(sha256sum "$OUT/lib/$runtime" | awk '{print $1}')"
   done
+  printf 'fallback_libgomp.so.1_sha256=%s\n' "$(sha256sum "$OUT/lib/fallback/libgomp.so.1" | awk '{print $1}')"
 } > "$OUT/NVIDIA_BUILD_MANIFEST"
 rm -f "$OUT/.cuda-release"
 echo ">> wrote release provenance: $OUT/NVIDIA_BUILD_MANIFEST"

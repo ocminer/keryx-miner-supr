@@ -2,9 +2,13 @@
 # Launch keryx-miner-supr (AMD/OpenCL) for HiveOS. Runs in the FOREGROUND and
 # tees output to $CUSTOM_LOG_BASENAME.log — h-stats.sh parses that log, and the
 # HiveOS agent does NOT capture our stdout otherwise.
+# HiveOS can start a miner without HOME. Programs the miner starts and the place where it keeps
+# small state files need one; a real HOME is never changed.
+export HOME="${HOME:-/root}"
+
 cd "$(dirname "$(realpath "$0")")"
 
-. h-manifest.conf
+. ./h-manifest.conf
 
 # The HiveOS agent runs h-config.sh (with the flight-sheet CUSTOM_* vars in scope,
 # %WAL%/%WORKER_NAME% already substituted) BEFORE us, and writes

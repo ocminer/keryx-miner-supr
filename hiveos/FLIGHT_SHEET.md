@@ -99,3 +99,22 @@ Expected first-run sequence: model prefetch → GPU inference residency → opti
   `stratum+tcp://` (or `stratum+ssl://`) prefix.
 - **Worker on the wrong difficulty** — krx.suprnova.cc offers several stratum
   ports; pick the one for your difficulty per the pool site.
+
+## The rig does not start: what to check first
+
+`miner log` (or the miner screen) shows plain lines from the start script before the miner's own
+output. The usual causes:
+
+| What you see | Cause | What to do |
+|---|---|---|
+| `WARNING: the NVIDIA driver is ...; this 'modern' package was built for driver 575 or newer` | driver older than the package line | update the driver (`nvidia-driver-update`) or install `keryx-miner-supr-legacy` (driver 550 or newer) |
+| `WARNING: this rig has ... GTX 10xx / Tesla V100 ...` | the `modern` package runs RTX 20 series and newer only | install `keryx-miner-supr-legacy` |
+| `NOTE: nvidia-smi shows no NVIDIA card` | an AMD rig with the NVIDIA package | install `keryx-miner-supr-amd` |
+| `WARNING: only N GB free ...` | the model does not fit on the disk | free space; the smallest tier needs 5 GB |
+| the miner ends at once with `unexpected argument` | an extra argument of another miner is still in the flight sheet | remove it; the options are listed above |
+| nothing at all, "Miner screen is not running" | the miner name of the flight sheet is not the folder of the package | let HiveOS fill the name from the URL (`keryx-miner-supr-modern`, `-legacy` or `-amd`) and install again |
+
+Coming from the official keryx-miner package: use a new flight sheet (other miner name, the pool URL
+with `stratum+tcp://` or `stratum+ssl://` in front, wallet field `%WAL%.%WORKER_NAME%`), and leave the
+extra arguments empty for the first start. The scripts of this package find their own folder and set
+`HOME` when HiveOS starts them without one.

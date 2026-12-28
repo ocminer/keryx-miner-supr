@@ -6,7 +6,8 @@ cd "$(dirname "$(realpath "$0")")"
 
 # candle needs cuBLAS/cuBLASLt/cuRAND at load; they are bundled in ./lib. The
 # NVIDIA driver provides libcuda at runtime.
-export LD_LIBRARY_PATH="$(pwd)/lib:/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# lib/fallback (libgomp.so.1 for images without one) comes last, so a rig's own copy wins.
+export LD_LIBRARY_PATH="$(pwd)/lib:/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}:$(pwd)/lib/fallback"
 
 EXEC="./keryx-miner-supr"
 CONF_FILE="mmp-external.conf"

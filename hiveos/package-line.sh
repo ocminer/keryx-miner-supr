@@ -65,7 +65,12 @@ LIBS=(libcudart.so.12 libcublas.so.12 libcublasLt.so.12 libcurand.so.10)
 for runtime in "${LIBS[@]}"; do
   [[ -s "$D/lib/$runtime" ]] || { echo "ERROR: required CUDA runtime missing: $D/lib/$runtime"; exit 1; }
 done
-mklib(){ mkdir -p "$1/lib"; for l in "${LIBS[@]}"; do cp -L "$D/lib/$l" "$1/lib/"; done; }
+# lib/fallback/libgomp.so.1: the OpenMP runtime both inference engines need. Most images have it; a rig
+# that does not would fail with "no inference = no mining". The launchers put lib/fallback LAST in
+# the library path, so a rig's own copy wins. It comes from the builder image (build-offline.sh).
+GOMP="$D/lib/fallback/libgomp.so.1"
+[[ -s "$GOMP" ]] || { echo "ERROR: $GOMP missing — rebuild this line with hiveos/build-offline.sh" >&2; exit 1; }
+mklib(){ mkdir -p "$1/lib/fallback"; for l in "${LIBS[@]}"; do cp -L "$D/lib/$l" "$1/lib/"; done; cp -L "$GOMP" "$1/lib/fallback/"; }
 # Both in-process llama.cpp engines are release-critical: libkeryx-llama.so is the normal
 # CUDA engine, while libkeryx-llama-noavx.so keeps that same GPU route usable on rig CPUs that
 # cannot safely load the AVX2 build. H6 has no non-llama GPU fallback, and CPU inference is a
@@ -100,6 +105,11 @@ for runtime in "${LIBS[@]}"; do
     exit 1
   }
 done
+[[ -n "$(meta_value fallback_libgomp.so.1_sha256)" && \
+   "$(sha256sum "$GOMP" | awk '{print $1}')" == "$(meta_value fallback_libgomp.so.1_sha256)" ]] || {
+  echo "ERROR: lib/fallback/libgomp.so.1 does not match $META" >&2
+  exit 1
+}
 
 bundle_llama(){
   cp "$REPO/LICENSE" "$REPO/LICENSING.md" "$REPO/NOTICE" "$REPO/README.md" \
@@ -116,7 +126,12 @@ hrename(){ # $1=dir of h-* files  $2=new miner name
          -e "s|/hive/miners/custom/keryx-miner-supr/|/hive/miners/custom/$2/|g" \
          -e "s|/var/log/miner/keryx-miner-supr/|/var/log/miner/$2/|g" \
          "$1"/h-manifest.conf "$1"/h-config.sh "$1"/h-run.sh "$1"/h-stats.sh
+  # The line and its driver floor, for the plain start-up messages of h-run.sh.
+  sed -i -e "s|^KERYX_LINE=.*|KERYX_LINE=$LABEL|" -e "s|^KERYX_DRIVER_FLOOR=.*|KERYX_DRIVER_FLOOR=$DRIVER_FLOOR|" "$1"/h-manifest.conf
+  grep -q "^KERYX_LINE=$LABEL\$" "$1"/h-manifest.conf && grep -q "^KERYX_DRIVER_FLOOR=$DRIVER_FLOOR\$" "$1"/h-manifest.conf || {
+    echo "ERROR: h-manifest.conf has no KERYX_LINE / KERYX_DRIVER_FLOOR line to set" >&2; exit 1; }
 }
+case "$LABEL" in legacy) DRIVER_FLOOR=550 ;; modern) DRIVER_FLOOR=575 ;; esac
 S=$(mktemp -d -p "${KERYX_BUILD_TMP:-${TMPDIR:-/tmp}}"); trap 'rm -rf "$S"' EXIT
 
 # mmpOS support files (mmp-external.conf, mmp-launch.sh + mmp-launcher.sh compat alias,
@@ -164,7 +179,7 @@ cp "$D/libkeryxcuda.so" "$LX/"; bundle_llama "$LX"; bundle_mmp "$LX" "$LXN"; mkl
 cat > "$LX/run.sh" <<'SH'
 #!/usr/bin/env bash
 cd "$(dirname "$(realpath "$0")")"
-export LD_LIBRARY_PATH="$PWD:$PWD/lib:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$PWD:$PWD/lib:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}:$PWD/lib/fallback"
 exec ./keryx-miner-supr "$@"
 SH
 chmod +x "$LX/run.sh"

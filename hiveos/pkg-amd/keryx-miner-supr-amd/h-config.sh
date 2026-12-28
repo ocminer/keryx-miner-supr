@@ -17,7 +17,13 @@
 
 [[ -t 1 ]] || exec 2>/dev/null   # quiet when run by the agent
 
-. /hive/miners/custom/keryx-miner-supr-amd/h-manifest.conf 2>/dev/null
+# The folder this file lies in. HiveOS unpacks the package to /hive/miners/custom/<miner name>, but the
+# scripts must not depend on that name: a flight sheet copied from another miner, a renamed folder
+# or a versioned folder would otherwise end in "config not found" with nothing on the screen.
+# No cd and no exit here: HiveOS sources this file.
+__KD="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]:-$0}")")" 2>/dev/null && pwd)"
+[[ -n "$__KD" && -f "$__KD/h-manifest.conf" ]] || __KD=/hive/miners/custom/keryx-miner-supr-amd
+. "$__KD/h-manifest.conf" 2>/dev/null
 
 # Ensure the stratum scheme is present — without it the miner falls back to gRPC.
 url="$CUSTOM_URL"
