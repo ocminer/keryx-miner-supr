@@ -61,6 +61,7 @@ docker run --rm --network host \
     glslc --target-env=vulkan1.3 -O -DPOM_V5=1 -DPOM_V5_CM_TR8=1 -mfmt=c -o $G/pom_walk_v5_cm_tr8_vk.spv.inc /repo/tools/keryx-llama/pom_walk_vk.comp
     glslc --target-env=vulkan1.2 -O -DPOM_V5=1 -DPOM_V5_REDUCE=1 -DUSE_DOT=1 -mfmt=c -o $G/pom_walk_v5_reduce_vk.spv.inc /repo/tools/keryx-llama/pom_walk_vk.comp
     glslc --target-env=vulkan1.2 -O -DPOM_V5=1 -DPOM_V5_RED1N=1 -DUSE_DOT=1 -mfmt=c -o $G/pom_walk_v5_red1n_vk.spv.inc /repo/tools/keryx-llama/pom_walk_vk.comp
+    glslc --target-env=vulkan1.2 -O -DPOM_V5=1 -DPOM_V5_REDN=2 -DUSE_DOT=1 -mfmt=c -o $G/pom_walk_v5_red2n_vk.spv.inc /repo/tools/keryx-llama/pom_walk_vk.comp
     glslc --target-env=vulkan1.2 -O -mfmt=c -o $G/pom_seed_v5_vk.spv.inc /repo/tools/keryx-llama/pom_seed_v5_vk.comp
     glslc --target-env=vulkan1.2 -O -mfmt=c -o $G/pom_v5_pad_fill_vk.spv.inc /repo/tools/keryx-llama/pom_v5_pad_fill_vk.comp
     glslc --target-env=vulkan1.2 -O -DPOM_CHASE=1 -mfmt=c -o $G/pom_chase_vk.spv.inc /repo/tools/keryx-llama/pom_walk_vk.comp

@@ -83,6 +83,10 @@ static const uint32_t WALK_V5_CM_TR8_SPV[] =
 static const uint32_t WALK_V5_RED1N_SPV[] =
 #include "pom_walk_v5_red1n_vk.spv.inc"
 ;
+// Two nonces per wave64: every lane owns one state row (Vega 20 class; timed against the others per card).
+static const uint32_t WALK_V5_RED2N_SPV[] =
+#include "pom_walk_v5_red2n_vk.spv.inc"
+;
 static const uint32_t PAD_V5_FILL_SPV[] =
 #include "pom_v5_pad_fill_vk.spv.inc"
 ;

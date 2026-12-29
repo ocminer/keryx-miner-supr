@@ -226,8 +226,11 @@ static bool keryx_vk_tune_v5(KeryxLlama* h, PushWalkV5& job) {
         }
         if (keryx_vk_integer_dot_product(h->gpu) && (subgroup.subgroupSize==32 || subgroup.subgroupSize==64)) {
             add(WALK_V5_REDUCE_SPV,sizeof(WALK_V5_REDUCE_SPV),subgroup.subgroupSize,8,"subgroup-dot");
-            if (subgroup.subgroupSize == 64 || (control.minSubgroupSize <= 64 && control.maxSubgroupSize >= 64))
+            if (subgroup.subgroupSize == 64 || (control.minSubgroupSize <= 64 && control.maxSubgroupSize >= 64)) {
                 add(WALK_V5_RED1N_SPV,sizeof(WALK_V5_RED1N_SPV),64,1,"subgroup-dot-1n",true);
+                // Two nonces per wave: exact like every candidate here, cross-checked and timed on the card.
+                add(WALK_V5_RED2N_SPV,sizeof(WALK_V5_RED2N_SPV),64,2,"subgroup-dot-2n",true);
+            }
         }
     }
     auto dispose = [&](Choice& c) {
@@ -307,7 +310,8 @@ static bool keryx_vk_tune_v5(KeryxLlama* h, PushWalkV5& job) {
          (strcmp(mode,"cm-pipe")==0 && strcmp(choices[i].name,"matrix-pipe")==0) ||
          (strcmp(mode,"tr8")==0 && strcmp(choices[i].name,"matrix-rdna4-tr8")==0) ||
          (strcmp(mode,"reduce")==0 && strcmp(choices[i].name,"subgroup-dot")==0) ||
-         (strcmp(mode,"red1n")==0 && strcmp(choices[i].name,"subgroup-dot-1n")==0))) best=i;
+         (strcmp(mode,"red1n")==0 && strcmp(choices[i].name,"subgroup-dot-1n")==0) ||
+         (strcmp(mode,"red2n")==0 && strcmp(choices[i].name,"subgroup-dot-2n")==0))) best=i;
     // Tune bounded sub-dispatches on this card/model as well. Small fixed
     // batches can leave a large GPU underfilled and spend unnecessary CPU time
     // submitting fences. Keep WDDM below 20 ms and Linux below 45 ms (matching CUDA).
