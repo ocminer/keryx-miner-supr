@@ -1,3 +1,31 @@
+# Keryx Miner Supr v0.19.5 — AMD rigs with an integrated GPU or more than eight cards start mining at once
+
+Fix release for AMD rigs on top of v0.19.4. NVIDIA mining, the kernels and the inference engines are
+those of v0.19.4; mining speed is unchanged. Full H19 "First Contact" compatibility as before.
+
+## Highlights
+
+- **Integrated GPUs are left out by themselves.** On a rig whose CPU has its own graphics (APU /
+  iGPU), the miner now takes only the discrete cards when `--opencl-device` is not given, and says
+  which device it skipped. Before, the integrated GPU could decide the model tier for the whole rig
+  or keep the rig waiting. A machine with nothing but an integrated GPU still uses it.
+- **`--wait-ready` no longer waits for a card that can never start.** A card without a matching
+  Vulkan device was holding back all other cards for 15 to 45 minutes. Now the miner names that card
+  once, leaves it out, and starts mining with the cards that are ready. It still waits if no card at
+  all is ready.
+- **Rigs with more than eight AMD cards:** Mesa older than 24.1 shows only eight cards to Vulkan. The
+  miner now says so and tells you to update Mesa to 24.1 or newer (or use AMDVLK) to mine on every
+  card.
+
+## Notes
+
+- Which package: `modern` = RTX 20 series and newer (driver 575 or newer), `legacy` = GTX 10 series,
+  Tesla V100 and newer (driver 550 or newer), `amd` = AMD cards.
+- NVIDIA users on v0.19.4 do not need this update.
+- Tested on the pool with the release packages: RX 7900 XTX + RX 9070 XT in one process, RTX 3060 Ti,
+  RTX 3070, RTX 5070 Ti, RTX 5080, GTX 1080 Ti. Not tested on hardware: a rig with an integrated GPU,
+  a rig with more than eight AMD cards, Windows.
+
 # Keryx Miner Supr v0.19.4 — Faster on GTX 10 series, CMP 170HX and A100
 
 Speed release on top of v0.19.3. Full H19 "First Contact" compatibility as before; the inference

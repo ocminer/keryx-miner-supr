@@ -2,6 +2,8 @@
 
 Suprnova fork of the [keryx-labs/keryx-miner](https://github.com/keryx-labs/keryx-miner) GPU miner.
 
+**v0.19.5 AMD fix:** rigs with an integrated GPU or with more than eight AMD cards start mining at once; a card that cannot start no longer holds back the others with `--wait-ready`. NVIDIA unchanged.
+
 **v0.19.4 speed:** GTX 1080 Ti 361 -> 587 kH/s at 250 W (legacy package; the same kernel serves GTX 16, RTX 20 and Tesla V100), CMP 170HX 2.10 -> 2.54 MH/s, A100 80GB 3.83 -> 4.05 MH/s, all on the pool at tier 0 against v0.19.3 on the same card and settings. RTX 30 / 40 / 50 keep their speed and reach their best start-up setting on every start.
 
 **v0.19.3 packaging:** the HiveOS, SMOS and mmpOS packages work under any folder name, set `HOME` when it is missing, include `libgomp.so.1` as a fallback and print plain start-up lines when the NVIDIA driver is older than the package line (modern 575, legacy 550), when GTX 10 / Tesla V100 cards meet the `modern` package or when the disk is nearly full; see [the flight-sheet guide](hiveos/FLIGHT_SHEET.md). The miner itself is that of v0.19.2 (SuprRigs reporting, faster start, NVIDIA +0.4 % to +1 %).
