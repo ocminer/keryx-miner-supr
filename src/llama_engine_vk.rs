@@ -340,6 +340,36 @@ pub fn ggml_device_for_pci(wanted: (u32, u32, u32, u32)) -> Option<i32> {
     (0..64).find(|&device| ggml_device_pci(device) == Some(wanted))
 }
 
+/// Whether the bundled `libkeryx-llama-vk` sidecar library is present on disk (independent of
+/// whether a model has been loaded on the current GPU yet).
+pub fn sidecar_available() -> bool {
+    so_path().is_some()
+}
+
+/// Number of Vulkan devices exposed by ggml with a readable PCI identity.
+pub fn ggml_device_count() -> usize {
+    (0..64).filter(|&device| ggml_device_pci(device).is_some()).count()
+}
+
+/// Whether ggml Vulkan `device` is a discrete GPU (not an integrated GPU or CPU). Returns `None`
+/// when the sidecar is unavailable or predates `keryx_vk_ggml_index_to_discrete_ordinal`.
+pub fn ggml_device_is_discrete(device: i32) -> Option<bool> {
+    if device < 0 {
+        return Some(false);
+    }
+    let so = so_path()?;
+    let _setup = NATIVE_SETUP.lock().ok()?;
+    unsafe {
+        let lib = sidecar_lib(&so)?;
+        if !install_native_log_bridge(lib) && crate::tui_active() {
+            return None;
+        }
+        type DiscreteOrdFn = unsafe extern "C" fn(c_int) -> c_int;
+        let to_discrete: DiscreteOrdFn = sym(lib, "keryx_vk_ggml_index_to_discrete_ordinal")?;
+        Some(to_discrete(device) >= 0)
+    }
+}
+
 pub fn ensure_loaded(gguf: &str, gpu: usize) -> bool {
     let _selection = select_gpu(gpu);
     let mut g = match engine().lock() {
@@ -876,8 +906,7 @@ impl MiningWalk {
         if !unsafe { install_native_log_bridge(lib) } && crate::tui_active() {
             return Err("Vulkan sidecar cannot coordinate dashboard logging".into());
         }
-        let gpu = (0..16)
-            .find(|&i| ggml_device_pci(i) == Some(wanted_pci))
+        let gpu = ggml_device_for_pci(wanted_pci)
             .ok_or("no Vulkan device matches this mining worker's full PCI identity")?;
         let _setup = NATIVE_SETUP.lock().map_err(|_| "Vulkan setup mutex poisoned")?;
         unsafe {

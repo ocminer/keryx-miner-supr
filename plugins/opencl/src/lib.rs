@@ -2,7 +2,7 @@ use clap::{ArgMatches, FromArgMatches};
 use keryx_miner::declare_plugin;
 use keryx_miner::{Plugin, Worker, WorkerSpec};
 use log::{info, warn, LevelFilter, Log, Metadata, Record};
-use opencl3::device::{Device, CL_DEVICE_TYPE_ALL};
+use opencl3::device::{Device, CL_DEVICE_TYPE_ALL, CL_DEVICE_TYPE_GPU};
 use opencl3::platform::{get_platforms, Platform};
 use opencl3::types::cl_device_id;
 use std::error::Error as StdError;
@@ -88,6 +88,35 @@ pub extern "C" fn keryx_plugin_enable_raw_nonce_v1() -> u64 {
     worker::enable_raw_nonce_output_v1()
 }
 
+/// Auto-select mining devices when the operator did not pass `--opencl-device`.
+///
+/// Prefers discrete GPUs (`CL_DEVICE_TYPE_GPU` with `CL_DEVICE_HOST_UNIFIED_MEMORY == false`) so
+/// an integrated CPU/APU GPU on the same platform does not poison VRAM tier sizing or stall
+/// startup waiting for a Vulkan inference route. Falls back to all GPUs (e.g. an APU-only host)
+/// and finally to all devices when no discrete GPU exists.
+fn filter_auto_devices<T: Copy>(devices: &[(T, bool, bool)]) -> Vec<T> {
+    let discrete: Vec<T> = devices
+        .iter()
+        .filter_map(|&(id, is_gpu, unified_mem)| (is_gpu && !unified_mem).then_some(id))
+        .collect();
+    if !discrete.is_empty() {
+        return discrete;
+    }
+    let any_gpu: Vec<T> = devices.iter().filter_map(|&(id, is_gpu, _)| is_gpu.then_some(id)).collect();
+    if !any_gpu.is_empty() {
+        return any_gpu;
+    }
+    devices.iter().map(|&(id, _, _)| id).collect()
+}
+
+fn platform_has_discrete_gpu(platform: &Platform) -> bool {
+    platform
+        .get_devices(CL_DEVICE_TYPE_GPU)
+        .unwrap_or_default()
+        .into_iter()
+        .any(|id| Device::new(id).host_unified_memory().map(|u| !u).unwrap_or(true))
+}
+
 pub struct OpenCLPlugin {
     specs: Vec<OpenCLWorkerSpec>,
     _enabled: bool,
@@ -157,7 +186,10 @@ impl Plugin for OpenCLPlugin {
                 }
                 amd
             }
-            None => &platforms[0],
+            None => platforms
+                .iter()
+                .find(|p| platform_has_discrete_gpu(p))
+                .unwrap_or(&platforms[0]),
         };
         if self._enabled {
             info!(
@@ -172,7 +204,40 @@ impl Plugin for OpenCLPlugin {
                     self._enabled = true;
                     dev.iter().map(|d| device_ids[*d as usize]).collect::<Vec<cl_device_id>>()
                 }
-                None => device_ids,
+                None => {
+                    let classified: Vec<(cl_device_id, bool, bool)> = device_ids
+                        .iter()
+                        .copied()
+                        .map(|id| {
+                            let dev = Device::new(id);
+                            let is_gpu = dev.dev_type().map(|ty| ty & CL_DEVICE_TYPE_GPU != 0).unwrap_or(false);
+                            let unified = dev.host_unified_memory().unwrap_or(false);
+                            (id, is_gpu, unified)
+                        })
+                        .collect();
+                    let selected = filter_auto_devices(&classified);
+                    if selected.len() < device_ids.len() {
+                        for (idx, &(id, is_gpu, unified)) in classified.iter().enumerate() {
+                            if !selected.contains(&id) {
+                                let name = Device::new(id)
+                                    .board_name_amd()
+                                    .or_else(|_| Device::new(id).name())
+                                    .unwrap_or_else(|_| "Unknown Device".into());
+                                let kind = if !is_gpu {
+                                    "non-GPU OpenCL device"
+                                } else if unified {
+                                    "integrated GPU (unified host memory)"
+                                } else {
+                                    "device"
+                                };
+                                info!(
+                                    "Skipping OpenCL device #{idx} ({name}): {kind} — discrete GPUs are present (pass --opencl-device to select explicitly)."
+                                );
+                            }
+                        }
+                    }
+                    selected
+                }
             };
 
             self.specs = (0..gpus.len())
@@ -269,6 +334,22 @@ mod tui_panic_filter_tests {
         let _ = std::panic::catch_unwind(|| panic!("dashboard panic probe"));
         assert_eq!(FORWARDED.load(Ordering::SeqCst), 1);
         keryx_miner::set_tui_active(false);
+    }
+
+    #[test]
+    fn auto_device_filter_skips_igpu_and_cpu_when_discrete_gpus_exist() {
+        use super::filter_auto_devices;
+        // Mixed rig: iGPU (dev 0, unified=true), CPU (dev 1, is_gpu=false), 2 discrete GPUs (2, 3)
+        let mixed = [(0usize, true, true), (1, false, true), (2, true, false), (3, true, false)];
+        assert_eq!(filter_auto_devices(&mixed), vec![2, 3]);
+
+        // APU-only host (no discrete GPUs): keeps the iGPU rather than returning empty
+        let apu_only = [(0usize, true, true), (1, false, true)];
+        assert_eq!(filter_auto_devices(&apu_only), vec![0]);
+
+        // CPU-only fallback: keeps original devices
+        let cpu_only = [(0usize, false, true)];
+        assert_eq!(filter_auto_devices(&cpu_only), vec![0]);
     }
 }
 

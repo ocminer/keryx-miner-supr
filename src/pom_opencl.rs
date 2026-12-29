@@ -891,6 +891,12 @@ pub fn vulkan_device_for_worker(gpu: usize) -> Result<i32, String> {
     let pci = device_pci_full(id).ok_or_else(|| format!("worker {gpu} exposes no PCI identity; refusing ambiguous Vulkan placement"))?;
     let device = crate::llama_engine_vk::ggml_device_for_pci(pci)
         .ok_or_else(|| format!("no Vulkan device matches OpenCL worker {gpu} at PCI {}; check Vulkan driver/device visibility", format_pci_location(pci)))?;
+    if crate::llama_engine_vk::ggml_device_is_discrete(device) == Some(false) {
+        return Err(format!(
+            "OpenCL worker {gpu} at PCI {} maps to a non-discrete/integrated Vulkan device {device}; integrated GPUs are not supported for Vulkan inference/mining",
+            format_pci_location(pci)
+        ));
+    }
     if let Some(pinned) = explicit_vulkan_device() {
         if pinned != device {
             return Err(format!("KERYX_LLAMA_VK_DEVICE={pinned} excludes worker {gpu}'s Vulkan device {device}; remove the single-device pin to serve every selected card"));
@@ -1107,6 +1113,10 @@ thread_local! {
 /// is idempotent, but suppressing duplicate reports avoids printing the same ready line on every
 /// `is_installed()` poll during the ten-second worker-registration grace period.
 static READY_REPORTED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// OpenCL device ids already reported as permanently unusable to `--wait-ready` (e.g. no matching
+/// Vulkan device on a rig capped at 8 Vulkan devices by Mesa RADV < 24.1, or an integrated GPU).
+static UNUSABLE_REPORTED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static PERMANENTLY_UNMAPPED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// Bind the calling mining thread to its GPU (cl_device_id as usize). Called once per GPU thread
 /// before the PoM loop so every card mines its own shares. AMD-only; NVIDIA's seam is untouched.
@@ -1140,6 +1150,26 @@ fn mark_bound_worker_ready(device_id: usize) {
     };
     if first_report {
         crate::wait_ready::mark_ready(key);
+    }
+}
+
+/// Report a permanently unrecoverable worker to `--wait-ready` so the remaining usable GPUs do
+/// not sit idle waiting for the 15-45 minute safety-valve timeout.
+fn mark_bound_worker_unusable(device_id: usize) {
+    let Some(key) = ready_key_for_bound(bound_dev(), device_id) else {
+        return;
+    };
+    let first_report = {
+        let mut reported = UNUSABLE_REPORTED.lock().unwrap_or_else(|p| p.into_inner());
+        if reported.contains(&device_id) {
+            false
+        } else {
+            reported.push(device_id);
+            true
+        }
+    };
+    if first_report {
+        crate::wait_ready::mark_unusable(key);
     }
 }
 
@@ -2057,8 +2087,42 @@ fn ensure_serving_worker() {
     let Some(id) = target_dev() else { return };
     let Some(gpu) = worker_ordinal(id) else { return };
     if device_paused(id) || is_installed() { return; }
+    if PERMANENTLY_UNMAPPED.lock().unwrap_or_else(|p| p.into_inner()).contains(&id) {
+        mark_bound_worker_unusable(id);
+        return;
+    }
     let Some((model, path, tier)) = TIER.lock().unwrap_or_else(|p| p.into_inner()).clone() else { return };
     let _selection = crate::llama_engine_vk::select_gpu(gpu);
+
+    // Fail fast on a worker that has no matching discrete Vulkan device (e.g., Mesa RADV < 24.1
+    // exposing only 8 of 12 cards, or an integrated GPU) so it does not spam retries or stall
+    // --wait-ready for the remaining healthy cards.
+    if crate::llama_engine_vk::sidecar_available() {
+        if let Err(reason) = vulkan_device_for_worker(gpu) {
+            let mut unmapped = PERMANENTLY_UNMAPPED.lock().unwrap_or_else(|p| p.into_inner());
+            if !unmapped.contains(&id) {
+                unmapped.push(id);
+                drop(unmapped);
+                log::error!(
+                    "PoM GPU {gpu}: {reason}; this card stays paused and will not block the remaining cards."
+                );
+                let cl_gpus = scoped_gpu_devices().len();
+                let vk_gpus = crate::llama_engine_vk::ggml_device_count();
+                if cl_gpus > 8 && vk_gpus == 8 {
+                    static MESA_HINT_LOGGED: AtomicBool = AtomicBool::new(false);
+                    if !MESA_HINT_LOGGED.swap(true, Ordering::Relaxed) {
+                        log::warn!(
+                            "PoM[opencl]: OpenCL sees {cl_gpus} GPU(s) but Vulkan only exposes 8 — Mesa RADV < 24.1 \
+                             has a hard-coded 8-device limit. Upgrade Mesa to >= 24.1 (or switch to AMDVLK) to mine \
+                             on all {cl_gpus} cards."
+                        );
+                    }
+                }
+            }
+            mark_bound_worker_unusable(id);
+            return;
+        }
+    }
 
     // Proving another card must never open this card's mining gate. The probe owns
     // the card lease and drains only its walk; low-RAM model staging is serialized.

@@ -45,10 +45,10 @@ fn first_reg() -> &'static OnceLock<Instant> {
     &T
 }
 
-/// (registered worker devices, devices with an installed walk)
-fn sets() -> &'static Mutex<(BTreeSet<u64>, BTreeSet<u64>)> {
-    static S: OnceLock<Mutex<(BTreeSet<u64>, BTreeSet<u64>)>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new((BTreeSet::new(), BTreeSet::new())))
+/// (registered worker devices, devices with an installed walk, devices permanently unusable)
+fn sets() -> &'static Mutex<(BTreeSet<u64>, BTreeSet<u64>, BTreeSet<u64>)> {
+    static S: OnceLock<Mutex<(BTreeSet<u64>, BTreeSet<u64>, BTreeSet<u64>)>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new((BTreeSet::new(), BTreeSet::new(), BTreeSet::new())))
 }
 
 static DEFAULT_TIMEOUT_SECS: AtomicU64 = AtomicU64::new(2700);
@@ -95,15 +95,18 @@ pub fn register_device(device_id: u64) {
 
 /// A card's walk table finished installing (idempotent). Called from the driver's `install`.
 pub fn mark_ready(device_id: u64) {
-    let (ready, total) = match sets().lock() {
+    let (ready, usable_total) = match sets().lock() {
         Ok(mut g) => {
+            g.2.remove(&device_id);
             g.1.insert(device_id);
-            (g.1.intersection(&g.0).count(), g.0.len())
+            let ready = g.1.intersection(&g.0).count();
+            let usable = g.0.difference(&g.2).count();
+            (ready, usable)
         }
         Err(_) => return,
     };
     if enabled() && !OPENED.load(Ordering::Relaxed) {
-        log::info!("--wait-ready: GPU {} is ready ({}/{} cards).", device_id, ready, total);
+        log::info!("--wait-ready: GPU {} is ready ({}/{} cards).", device_id, ready, usable_total);
     }
 }
 
@@ -114,6 +117,32 @@ pub fn mark_not_ready(device_id: u64) {
         if !OPENED.load(Ordering::Relaxed) {
             g.1.remove(&device_id);
         }
+    }
+}
+
+/// Mark a registered card as permanently unusable during startup (e.g. an OpenCL worker with no
+/// matching discrete Vulkan device on a rig capped at 8 Vulkan devices by Mesa RADV < 24.1).
+/// Keeps the remaining usable cards from idling until the 15-45 min safety-valve timeout.
+/// If EVERY registered card is unusable (`ready == 0`), the latch still stays closed so OPoI
+/// never declares an empty/broken rig.
+pub fn mark_unusable(device_id: u64) {
+    let (newly_marked, ready, usable_total) = match sets().lock() {
+        Ok(mut g) => {
+            g.1.remove(&device_id);
+            let inserted = g.2.insert(device_id);
+            let ready = g.1.intersection(&g.0).count();
+            let usable = g.0.difference(&g.2).count();
+            (inserted, ready, usable)
+        }
+        Err(_) => return,
+    };
+    if newly_marked && enabled() && !OPENED.load(Ordering::Relaxed) {
+        log::warn!(
+            "--wait-ready: GPU {} cannot initialize and will not hold the remaining cards ({}/{} usable cards ready).",
+            device_id,
+            ready,
+            usable_total
+        );
     }
 }
 
@@ -130,8 +159,15 @@ pub fn holds() -> bool {
         Ok(g) => g,
         Err(_) => return false,
     };
-    let missing: Vec<u64> = ready_sets.0.difference(&ready_sets.1).copied().collect();
+    let missing: Vec<u64> = ready_sets
+        .0
+        .iter()
+        .copied()
+        .filter(|id| !ready_sets.1.contains(id) && !ready_sets.2.contains(id))
+        .collect();
     let total = ready_sets.0.len();
+    let ready_count = ready_sets.1.intersection(&ready_sets.0).count();
+    let skipped_count = ready_sets.2.intersection(&ready_sets.0).count();
     // No worker registered YET. Startup itself (config, pool connect, plugin init) can take a
     // long time on the RAM-starved rigs this flag targets, so HOLD — only after a generous
     // window conclude that no GPU backend produced a worker and open, loudly. This must NOT latch
@@ -155,25 +191,36 @@ pub fn holds() -> bool {
     if first_reg().get().map_or(true, |t| t.elapsed().as_secs() < 10) {
         return true;
     }
-    if missing.is_empty() {
+    if missing.is_empty() && ready_count > 0 {
         if !OPENED.swap(true, Ordering::Relaxed) {
-            log::info!(
-                "--wait-ready: all {} cards are set up — starting mining and declaring OPoI \
-                 capabilities to the pool.",
-                total
-            );
+            if skipped_count == 0 {
+                log::info!(
+                    "--wait-ready: all {} cards are set up — starting mining and declaring OPoI \
+                     capabilities to the pool.",
+                    total
+                );
+            } else {
+                log::warn!(
+                    "--wait-ready: {}/{} cards are set up ({} skipped as unavailable) — starting \
+                     mining and declaring OPoI capabilities for the ready cards.",
+                    ready_count,
+                    total,
+                    skipped_count
+                );
+            }
         }
         return false;
     }
     if elapsed.as_secs() >= timeout_secs() {
         if !OPENED.swap(true, Ordering::Relaxed) {
             log::warn!(
-                "--wait-ready: timeout after {}s with card(s) {:?} still not ready — starting \
-                 with the {} that are. Raise KERYX_WAIT_READY_TIMEOUT_SECS if this rig simply \
-                 needs longer; check the staging errors above if a card is truly stuck.",
+                "--wait-ready: timeout after {}s with card(s) {:?} still not ready ({} skipped) — \
+                 starting with the {} that are. Raise KERYX_WAIT_READY_TIMEOUT_SECS if this rig \
+                 simply needs longer; check the staging errors above if a card is truly stuck.",
                 timeout_secs(),
                 missing,
-                total - missing.len()
+                skipped_count,
+                ready_count
             );
         }
         return false;
@@ -182,13 +229,26 @@ pub fn holds() -> bool {
     let now = elapsed.as_secs();
     let last = LAST_LOG_SECS.load(Ordering::Relaxed);
     if now >= last + 30 && LAST_LOG_SECS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-        log::info!(
-            "--wait-ready: {}/{} cards ready (waiting on {:?}) — mining and OPoI declaration \
-             held until all cards are set up.",
-            total - missing.len(),
-            total,
-            missing
-        );
+        if missing.is_empty() && ready_count == 0 {
+            log::warn!(
+                "--wait-ready: 0/{} cards ready ({} unavailable) — check driver/Vulkan errors above.",
+                total,
+                skipped_count
+            );
+        } else {
+            log::info!(
+                "--wait-ready: {}/{} cards ready (waiting on {:?}{}) — mining and OPoI declaration \
+                 held until usable cards are set up.",
+                ready_count,
+                total.saturating_sub(skipped_count),
+                missing,
+                if skipped_count > 0 {
+                    format!(", {skipped_count} skipped")
+                } else {
+                    String::new()
+                }
+            );
+        }
     }
     true
 }
@@ -209,14 +269,34 @@ mod tests {
         assert!(holds(), "no workers registered yet — must hold, never open early");
         register_device(0);
         register_device(1);
+        register_device(2);
+        // If ALL registered cards are marked unusable, ready_count == 0 so we must stay held.
+        mark_unusable(0);
+        mark_unusable(1);
+        mark_unusable(2);
+        {
+            let g = sets().lock().unwrap();
+            assert_eq!(g.1.intersection(&g.0).count(), 0);
+            assert_eq!(g.2.intersection(&g.0).count(), 3);
+        }
+        assert!(holds(), "zero ready cards must stay held even when all are unusable");
+        // Recover cards 0 and 1, keep card 2 permanently unusable (e.g. missing Vulkan device).
         mark_ready(0);
-        assert!(holds(), "one of two cards ready — must hold (grace window also active)");
+        assert!(holds(), "one of two usable cards ready — must hold (grace window also active)");
         mark_ready(1);
         mark_not_ready(0); // a second model's warmup evicts this walk during bring-up
         assert!(!sets().lock().unwrap().1.contains(&0));
         assert!(holds(), "an evicted startup walk must be installed again");
         mark_ready(0);
-        // Inside the 10 s startup grace the gate still holds even though all are ready.
+        {
+            let g = sets().lock().unwrap();
+            let missing: Vec<u64> =
+                g.0.iter().copied().filter(|id| !g.1.contains(id) && !g.2.contains(id)).collect();
+            assert!(missing.is_empty(), "permanently unusable card 2 must not remain missing");
+            assert_eq!(g.1.intersection(&g.0).count(), 2);
+            assert_eq!(g.2.intersection(&g.0).count(), 1);
+        }
+        // Inside the 10 s startup grace the gate still holds even though all usable cards are ready.
         assert!(holds(), "startup grace must hold the gate");
         // After the grace it opens (simulate by waiting out the grace in test time: the grace
         // is wall-clock; keep the test fast by only checking the latch path via OPENED).
