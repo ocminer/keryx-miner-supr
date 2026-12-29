@@ -77,9 +77,18 @@ if [[ -f ./libkeryx-llama-vk.so || -x ./llama-server ]]; then
     vk_ok=0
   fi
   if command -v vulkaninfo >/dev/null 2>&1; then
-    amdvk=$(timeout 15 vulkaninfo --summary 2>/dev/null | grep -iE 'deviceName.*(AMD|Radeon|RADV|Instinct)' | head -1 | sed 's/^[[:space:]]*//')
+    # The system vulkaninfo must run with the system Vulkan loader: with the package folder first in
+    # LD_LIBRARY_PATH it loads the bundled, older loader and ends without output on new distributions.
+    # A vulkaninfo that times out, fails or prints nothing proves nothing about the card: say so and let
+    # the miner's own inference self-test decide.
+    vkrc=0
+    vkout=$(LD_LIBRARY_PATH= timeout 15 vulkaninfo --summary 2>/dev/null) || vkrc=$?
+    amdvk=$(printf '%s\n' "$vkout" | grep -iE 'deviceName.*(AMD|Radeon|RADV|Instinct)' | head -1 | sed 's/^[[:space:]]*//')
     if [[ -n "$amdvk" ]]; then
       preflight "Vulkan preflight: AMD GPU visible to Vulkan ($amdvk)."
+    elif [[ "$vkrc" != 0 || -z "$vkout" ]]; then
+      preflight "note: 'vulkaninfo' gave no usable answer (exit $vkrc) — can't confirm AMD Vulkan visibility; the miner's own inference self-test decides."
+      vk_ok=2
     else
       preflight "WARNING: no AMD GPU visible to Vulkan — GPU inference is unavailable; mining will stop at the OPoI gate."
       vk_ok=0
