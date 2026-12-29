@@ -1,3 +1,29 @@
+# Keryx Miner Supr v0.19.6 — Radeon VII, Radeon Pro VII and Instinct MI50 mine up to 20 % faster
+
+AMD release on top of v0.19.5. NVIDIA mining and the NVIDIA inference engines are those of v0.19.5.
+Full H19 "First Contact" compatibility as before.
+
+## Highlights
+
+- **Radeon VII class is faster.** Measured on our pool with the release packages, tier 0, same card
+  and power limit, v0.19.5 against v0.19.6:
+
+  | Card | v0.19.5 | v0.19.6 | Gain |
+  |---|---|---|---|
+  | Radeon Pro VII 16 GB (190 W) | 574 kH/s | 679 kH/s | +18 % |
+  | Instinct MI50 (225 W) | 576 kH/s | 690 kH/s | +20 % |
+
+  Nothing to set: the miner picks the faster path by itself at start.
+- **HiveOS start message corrected.** On newer systems (for example Ubuntu 26.04) the AMD launcher
+  printed "no AMD GPU visible to Vulkan" although the card worked. Mining was not affected; the
+  message is right now.
+
+## Notes
+
+- Which package: `modern` = RTX 20 series and newer (driver 575 or newer), `legacy` = GTX 10 series,
+  Tesla V100 and newer (driver 550 or newer), `amd` = AMD cards.
+- NVIDIA users and RX 7000 / RX 9000 users on v0.19.5 do not need this update: their speed is the same.
+
 # Keryx Miner Supr v0.19.5 — AMD rigs with an integrated GPU or more than eight cards start mining at once
 
 Fix release for AMD rigs on top of v0.19.4. NVIDIA mining, the kernels and the inference engines are
